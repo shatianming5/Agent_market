@@ -301,9 +301,10 @@ def build_parser():
     # Agentic workflow (default). --legacy-loop restores the previous batch miner.
     m.add_argument("--legacy-loop", action="store_true",
                     help="run the legacy seed/py/LLM batch loop instead of the 5-stage agentic workflow")
-    m.add_argument("--agent", choices=["auto", "opencode", "hermes", "openai"], default="auto",
-                    help="[agentic] external agent; auto tries opencode then hermes and fails closed if neither exists")
-    m.add_argument("--model", default="", help="[agentic] agent model (opencode provider/model or Hermes model)")
+    m.add_argument("--agent", choices=["auto", "opencode", "hermes", "claude", "openai"], default="auto",
+                    help="[agentic] external agent; auto tries opencode then hermes and fails closed if neither exists "
+                         "(claude is never auto-picked)")
+    m.add_argument("--model", default="", help="[agentic] agent model (opencode provider/model, Hermes or Claude model)")
     m.add_argument("--opencode-mode", choices=["auto", "cli", "sdk"], default="cli")
     m.add_argument("--hermes-provider", default="")
     m.add_argument("--hermes-reasoning-effort", default="")

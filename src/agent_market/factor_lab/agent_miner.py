@@ -1,7 +1,7 @@
 """Per-loop external agent orchestration for the agentic factor workflow.
 
 Each loop gets ``iterations/loop_XXXX/context/prepare.json`` plus ``prompt.md``;
-the agent (``opencode`` / ``hermes`` CLI subprocess with ``cwd=loop_XXXX``, or
+the agent (``opencode`` / ``hermes`` / ``claude`` CLI subprocess with ``cwd=loop_XXXX``, or
 the OpenAI-compatible API) probes ideas with ``agent_probe`` and writes
 ``candidates.json``. Near-miss candidates get one directed repair through
 ``llm_miner_v2.build_refinement_prompt`` on the same agent channel.
@@ -9,6 +9,7 @@ the OpenAI-compatible API) probes ideas with ``agent_probe`` and writes
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -28,7 +29,8 @@ from .strategy_loop.config import (
     _prepare_hermes_run_home,
 )
 
-AGENT_CHOICES = ("auto", "opencode", "hermes", "openai")
+AGENT_CHOICES = ("auto", "opencode", "hermes", "claude", "openai")
+PROBE_PREFIX = f"{sys.executable} -m agent_market.factor_lab.agent_probe"
 CANDIDATES_SCHEMA = {
     "candidates": [
         {"name": "short_id", "expression": "DSL expression over listed columns",
@@ -48,7 +50,7 @@ def resolve_agent(cfg: MiningConfig) -> str:
         if not found:
             raise RuntimeError(
                 "agentic `mine` needs an external agent CLI but neither `opencode` nor `hermes` is on PATH. "
-                "Install one of them, pass `--agent openai` to use the OpenAI-compatible API, "
+                "Install one of them, pass `--agent claude` (Claude Code CLI) or `--agent openai` (OpenAI-compatible API), "
                 "or pass `--legacy-loop` for the previous batch miner."
             )
         agent = found[0]
@@ -63,6 +65,8 @@ def resolve_agent(cfg: MiningConfig) -> str:
             raise RuntimeError("OpenCode agent requires `opencode` on PATH (or OPENCODE_URL with --opencode-mode sdk)")
     if agent == "hermes" and not shutil.which("hermes"):
         raise RuntimeError("Hermes agent requires `hermes` on PATH")
+    if agent == "claude" and not shutil.which("claude"):
+        raise RuntimeError("Claude agent requires `claude` on PATH")
     return agent
 
 
@@ -71,7 +75,7 @@ def loop_dir(root: Path, loop: int) -> Path:
 
 
 def probe_command(context_path: Path) -> str:
-    return f'{sys.executable} -m agent_market.factor_lab.agent_probe --context {context_path} --expr "<EXPR>"'
+    return f'{PROBE_PREFIX} --context {context_path} --expr "<EXPR>"'
 
 
 def memory_examples(store: FactorMemoryStore, cfg: MiningConfig) -> Dict[str, List[Dict[str, Any]]]:
@@ -232,6 +236,20 @@ def run_agent(agent: str, workdir: Path, prompt: str, cfg: MiningConfig, *, run_
         if proc.returncode != 0:
             raise RuntimeError(f"Hermes CLI failed with exit code {proc.returncode}; see {response}")
         return text
+    if agent == "claude":
+        cmd = ["claude", "-p", prompt, "--max-turns", str(int(cfg.max_turns)),
+               # --restricted ignores user/project settings (owner's bypassPermissions default, hooks, plugins,
+               # CLAUDE.md) and confines file tools to cwd; dontAsk denies every tool call not allowed below.
+               "--restricted", "--strict-mcp-config", "--permission-mode", "dontAsk",
+               "--tools", "Read,Write,Edit,Glob,Grep,Bash"]
+        if cfg.agent_model:
+            cmd += ["--model", cfg.agent_model]
+        cmd += ["--allowedTools", "Read", "Write", "Edit", "Glob", "Grep", f"Bash({PROBE_PREFIX}:*)"]
+        proc = _run(cmd, workdir, os.environ, cfg)
+        response.write_text(proc.stdout or "", encoding="utf-8")
+        if proc.returncode != 0:
+            raise RuntimeError(f"claude CLI failed with exit code {proc.returncode}; see {response}")
+        return proc.stdout or ""
     env = _opencode_cli_env()
     model = cfg.agent_model or env.get("OPENCODE_MODEL", "")
     if cfg.opencode_mode in {"sdk", "auto"}:

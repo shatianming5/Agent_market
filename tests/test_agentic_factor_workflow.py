@@ -417,6 +417,47 @@ def test_auto_agent_falls_back_to_hermes_when_opencode_has_no_model(
     assert agent_miner.resolve_agent(mining.MiningConfig(agent="auto", agent_model="p/m")) == "opencode"
 
 
+def test_claude_agent_is_explicit_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(RuntimeError, match="`claude` on PATH"):
+        agent_miner.resolve_agent(mining.MiningConfig(agent="claude"))
+    (tmp_path / "claude").write_text("#!/bin/sh\n", encoding="utf-8")
+    (tmp_path / "claude").chmod(0o755)
+    assert agent_miner.resolve_agent(mining.MiningConfig(agent="claude")) == "claude"
+    with pytest.raises(RuntimeError, match="--agent claude"):  # auto never spends Claude quota silently
+        agent_miner.resolve_agent(mining.MiningConfig(agent="auto"))
+
+
+def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, len(calls) - 1, stdout=f"turn {len(calls)}")
+
+    monkeypatch.setattr(agent_miner.subprocess, "run", fake_run)
+    cfg = mining.MiningConfig(agent="claude", max_turns=7)
+    assert agent_miner.run_agent("claude", tmp_path, "PROMPT", cfg, run_id="r") == "turn 1"
+    cmd, kwargs = calls[0]
+    assert cmd[:3] == ["claude", "-p", "PROMPT"] and kwargs["cwd"] == str(tmp_path)
+    assert cmd[cmd.index("--max-turns") + 1] == "7" and "--model" not in cmd
+    assert {"--restricted", "--strict-mcp-config"} <= set(cmd) and "--mcp-config" not in cmd
+    assert cmd[cmd.index("--permission-mode") + 1] == "dontAsk"
+    assert not any("dangerously" in a or "bypass" in a.lower() for a in cmd)
+    assert cmd[cmd.index("--tools") + 1] == "Read,Write,Edit,Glob,Grep,Bash"
+    allowed = cmd[cmd.index("--allowedTools") + 1:]
+    assert allowed == ["Read", "Write", "Edit", "Glob", "Grep",
+                       f"Bash({sys.executable} -m agent_market.factor_lab.agent_probe:*)"]
+    assert agent_miner.probe_command(tmp_path / "p.json").startswith(allowed[-1][5:-3] + " ")
+    assert (tmp_path / "agent_response.txt").read_text(encoding="utf-8") == "turn 1"
+
+    with pytest.raises(RuntimeError, match="exit code 1"):
+        agent_miner.run_agent("claude", tmp_path, "PROMPT", mining.MiningConfig(agent_model="sonnet"), run_id="r")
+    cmd = calls[1][0]
+    assert cmd[cmd.index("--model") + 1] == "sonnet"
+    assert (tmp_path / "agent_response.txt").read_text(encoding="utf-8") == "turn 2"
+
+
 def test_holdout_audit_drops_rows_and_masks_labels_at_or_after_real_test3_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
