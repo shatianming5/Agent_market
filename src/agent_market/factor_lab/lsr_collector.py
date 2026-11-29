@@ -146,12 +146,12 @@ def parse_lsr_signal_row(row: Mapping[str, Any], *, default_updated_at: Any = No
 
 def collect_lsr_batch_snapshot(
     pairs: Sequence[str] | str, *, mode: str = "trader",
-    lsr_dir: Path | str | None = None, client: Any = None, chunk_size: int = 30,
+    lsr_dir: Path | str | None = None, client: Any = None, chunk_size: int = 10,
 ) -> dict[str, Any]:
-    """Fetch `/api/lsr/signals` in chunks and append deduplicated UTC history per pair."""
+    """Fetch `/api/lsr/signals` in <=10-symbol chunks and append deduplicated UTC history per pair."""
     mode_s, step = str(mode or "").strip().lower(), int(chunk_size)
-    if mode_s not in {"trader", "whale"} or step < 1:
-        raise ValueError(f"invalid mode={mode!r} or chunk_size={chunk_size!r}")
+    if mode_s not in {"trader", "whale"} or not (1 <= step <= 10):
+        raise ValueError(f"invalid mode={mode!r} or chunk_size={chunk_size!r} (must satisfy 1 <= chunk_size <= 10)")
 
     sym_to_pair: dict[str, str] = {}
     for item in ([p.strip() for p in pairs.split(",") if p.strip()] if isinstance(pairs, str) else pairs):

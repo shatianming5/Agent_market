@@ -68,7 +68,7 @@ def add_coinglass_parsers(sub) -> None:
     lc.add_argument("--pairs", default=None, help="comma-separated pairs (default: DEFAULT_PAIRS)")
     lc.add_argument("--mode", default="trader", choices=["trader", "whale"])
     lc.add_argument("--lsr-dir", default=None, help="override destination feather directory (default: user_data/data/lsr)")
-    lc.add_argument("--chunk-size", type=int, default=30)
+    lc.add_argument("--chunk-size", type=int, default=10, help="symbols per /api/lsr/signals batch (1..10)")
     lc.set_defaults(func=cmd_lsr_collect)
 
     lr = sub.add_parser("lsr-ranking", help="fetch denoised LSR anomaly ranking (filtering small-denominator & equity-perp noise)")

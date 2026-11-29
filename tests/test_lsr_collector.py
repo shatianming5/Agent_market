@@ -178,6 +178,8 @@ def test_collect_batch_found_false_idempotent_dedupe_and_causal_merge(tmp_path: 
         return out, {}
 
     client = _FakeCoinglassClient(_handler)
+    with pytest.raises(ValueError, match="chunk_size"):
+        collect_lsr_batch_snapshot(["BTC/USDT"], lsr_dir=lsr_dir, client=client, chunk_size=11)
     res1 = collect_lsr_batch_snapshot(["BTC/USDT", "INVALIDCOIN"], lsr_dir=lsr_dir, client=client)
     assert res1["saved_pairs"] == ["BTC/USDT"]
     assert res1["missing_symbols"] == ["INVALIDCOINUSDT"]
