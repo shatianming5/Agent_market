@@ -442,3 +442,69 @@ def test_holdout_audit_drops_rows_and_masks_labels_at_or_after_real_test3_end(
     leaky = panel["date"] + pd.Timedelta(hours=12) >= rt1
     assert panel.loc[leaky, "__fwd_ret__"].isna().all() and panel.loc[leaky, "__fwd_raw__"].isna().all()
     assert (panel.loc[~leaky, "__fwd_ret__"] == 0.5).all() and leaky.sum() == 2 * 12
+
+
+# Dollar ledger (factor_pnl): VAL3 pruning on pre-holdout rows, read-only REAL_TEST3 bill ---------------
+
+CHURN = "alpha_sig + 8 * noise_a"  # positive VAL3 gross that fees and slippage turn negative: a fee vampire
+
+
+def test_val3_dollar_ledger_prunes_fee_vampire_before_freeze_and_holdout_bill_is_export_only(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_market.factor_lab import factor_pnl
+
+    monkeypatch.setenv("FAKE_AGENT_PLAN", json.dumps({"1": [GOOD, CHURN], "repair": REPAIR}))
+    seen, real = [], factor_pnl.evaluate_factor_dollars
+
+    def spy(feature_panel, venue_panel, factors, cfg, **kw):
+        seen.append({"start": kw["trading_start"], "feature_max": feature_panel["date"].max(),
+                     "venue_max": venue_panel["date"].max(), "exprs": [f.expression for f in factors]})
+        return real(feature_panel, venue_panel, factors, cfg, **kw)
+
+    monkeypatch.setattr(factor_pnl, "evaluate_factor_dollars", spy)
+    wdir = env["state"] / "workflow"
+
+    selected = workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
+
+    assert [c.expression for c in selected] == [GOOD]
+    cut = pd.Timestamp(json.loads((wdir / "prepare.json").read_text())["cut"])
+    val, holdout = seen
+    # VAL3 pruning only ever touched rows before the pre-holdout cut (features and prices alike).
+    assert val["start"] == WINDOWS["val3"][0] and sorted(val["exprs"]) == sorted([GOOD, CHURN])
+    assert val["feature_max"] < cut and val["venue_max"] < cut
+    report = json.loads((wdir / "val_factor_pnl.json").read_text())
+    churn = next(r for r in report["factors"] if r["expression"] == CHURN)
+    assert churn["standalone_gross_pnl_usd"] > 0 > churn["standalone_net_pnl_usd"] and churn["marginal_net_usd"] < 0
+    assert churn["pnl_verdict"] == "fee_vampire" and report["pruned"] == [CHURN]
+    assert (wdir / "val_factor_pnl.md").exists()
+    # REAL_TEST3 bill runs on the frozen selection, strictly before real_test3[1].
+    assert holdout["start"] == WINDOWS["real_test3"][0] and holdout["exprs"] == [GOOD]
+    assert holdout["feature_max"] < pd.Timestamp(WINDOWS["real_test3"][1], tz="UTC")
+    assert (wdir / "holdout_factor_pnl.json").exists() and (wdir / "holdout_factor_pnl.md").exists()
+    exported = json.loads(env["expressions"].read_text())["expressions"]
+    assert [r["expression"] for r in exported] == [GOOD]
+    assert {"holdout_standalone_net_usd", "holdout_marginal_net_usd", "holdout_gross_usd", "holdout_friction_usd",
+            "holdout_max_dd_usd", "pnl_verdict"} <= set(exported[0])
+    summary = json.loads((env["state"] / "workflow_summary.json").read_text())
+    assert summary["val_pruned"] == [CHURN]
+    bills = set(summary["holdout_factor_pnl"]) & set(summary["val_factor_pnl"])
+    assert {"net_pnl_usd", "fee_usd", "funding_cost_usd"} <= bills
+    assert "REAL_TEST3 dollar bill" in (env["state"] / "workflow_summary.md").read_text()
+    memory = json.dumps(_memory(env))
+    assert "_usd" not in memory and "pnl_verdict" not in memory and "holdout_" not in memory
+
+    # With pruning off, REAL_TEST3 dollars still never filter or reorder the frozen selection.
+    seen.clear()
+    selected = workflow.run_agentic_factor_workflow(
+        _cfg(market, prune_vampire_factors=False, holdout_min_pass_rate=0.5), tag="unit", resume=True)
+
+    order = [c.expression for c in selected]
+    assert sorted(order) == sorted([GOOD, CHURN]) and [s["exprs"] for s in seen] == [order]
+    bill = {r["expression"]: r["pnl_verdict"]
+            for r in json.loads((wdir / "holdout_factor_pnl.json").read_text())["factors"]}
+    assert bill[CHURN] in factor_pnl.VAMPIRE_VERDICTS  # a REAL_TEST3 vampire, exported anyway
+    exported = json.loads(env["expressions"].read_text())["expressions"]
+    assert [r["expression"] for r in exported] == order
+    assert [r["pnl_verdict"] for r in exported] == [bill[e] for e in order]
+    assert "_usd" not in json.dumps(_memory(env))

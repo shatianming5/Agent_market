@@ -309,6 +309,12 @@ def build_parser():
                     help="[agentic] |rank corr| clustering gate for the diverse export")
     m.add_argument("--holdout-min-pass-rate", type=_pass_rate, default=0.7,
                     help="[agentic] share in (0, 1] of the frozen selection that must pass the REAL_TEST3 factor audit")
+    m.add_argument("--capital-usd", type=float, default=10000.0,
+                    help="[agentic] dollar ledger account size for val/holdout_factor_pnl")
+    m.add_argument("--min-notional-usd", type=float, default=10.0,
+                    help="[agentic] ledger skips orders below this notional; 0 disables")
+    m.add_argument("--no-prune-vampires", action="store_true",
+                    help="[agentic] keep VAL3 fee_vampire / loser factors in the frozen selection")
     m.set_defaults(func=cmd_mine)
 
     me = sub.add_parser("mine-export", help="export top-N from a mining checkpoint")

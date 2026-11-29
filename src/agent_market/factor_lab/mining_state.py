@@ -153,6 +153,9 @@ class MiningConfig:
     export_corr_gate: float = 0.65
     holdout_min_lift: float = 1.5
     holdout_min_pass_rate: float = 0.7  # share of the frozen selection that must pass the audit
+    capital_usd: float = 10000.0  # dollar ledger (factor_pnl) account size
+    min_notional_usd: float = 10.0  # orders below this notional are skipped in the ledger
+    prune_vampire_factors: bool = True  # drop VAL3 fee_vampire / loser factors before freezing
 
 
 @dataclass

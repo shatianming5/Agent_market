@@ -4,8 +4,10 @@
 2. generate  - per loop, an external agent reads prepare.json/prompt.md, probes, writes candidates.json.
 3. evaluate  - candidates are re-probed in-process (agent claims are ignored); near-misses get one
                directed repair; rejections become FactorMemory failure cards for the next loop.
-4. holdout   - diverse export (TRAIN3 + VAL3 only) freezes ``selected``; the whole selection then passes
-               or fails the REAL_TEST3 factor audit and portfolio gate (rank / LEAN / both).
+4. holdout   - diverse export (TRAIN3 + VAL3 only), then VAL3 dollar-ledger pruning of fee_vampire / loser
+               factors on the pre-holdout panel, freezes ``selected``; the whole selection then passes
+               or fails the REAL_TEST3 factor audit and portfolio gate (rank / LEAN / both). A REAL_TEST3
+               dollar bill (holdout_factor_pnl) is exported for reading only.
 5. publish   - only when every gate passes, all of ``selected``: freqai_expressions_<tag>.json, factor
                cards, FactorHub. Otherwise run-local diagnostics, status gate_failed, RuntimeError.
                FactorMemory only ever receives search-period (Stage 2/3) information.
@@ -22,7 +24,7 @@ from typing import Any, Dict, List, Mapping, Sequence
 from agent_market import paths as repo_paths
 from agent_market.factor_memory import FactorMemoryStore, _factor_signature
 
-from . import agent_miner, agent_probe, holdout_audit, mining
+from . import agent_miner, agent_probe, factor_pnl, holdout_audit, mining
 from .mining_state import CandidateRecord, MiningConfig
 
 TARGET_COL = "__fwd_ret__"
@@ -138,6 +140,38 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
     return stats
 
 
+BILL_KEYS = ("net_pnl_usd", "gross_pnl_usd", "fee_usd", "slippage_usd", "funding_cost_usd", "max_drawdown_usd",
+             "trades")
+
+
+def _holdout_dollars(row: Mapping[str, Any]) -> Dict[str, Any]:
+    return {"holdout_standalone_net_usd": row["standalone_net_pnl_usd"],
+            "holdout_marginal_net_usd": row["marginal_net_usd"], "holdout_gross_usd": row["standalone_gross_pnl_usd"],
+            "holdout_friction_usd": row["standalone_total_friction_usd"],
+            "holdout_max_dd_usd": row["standalone_max_drawdown_usd"], "pnl_verdict": row["pnl_verdict"]}
+
+
+def _bill(report: Mapping[str, Any]) -> Dict[str, Any]:
+    return {k: report["portfolio"][k] for k in BILL_KEYS} if report else {}
+
+
+def _prune_vampires(panel: Any, selected: List[CandidateRecord], cfg: MiningConfig, wdir: Path, tag: str
+                    ) -> tuple[List[CandidateRecord], Dict[str, Any]]:
+    """Drop VAL3 fee_vampire / loser factors, keeping at least the best by marginal dollars.
+
+    ``panel`` is the pre-holdout panel (rows < pre_holdout_cut), so no REAL_TEST3 row is ever read.
+    """
+    report = factor_pnl.mining_window_dollars(panel, selected, cfg, start=cfg.val3[0], end=cfg.val3[1])
+    verdict = {r["expression"]: r["pnl_verdict"] for r in report["factors"]}
+    kept = [c for c in selected if verdict[c.expression] not in factor_pnl.VAMPIRE_VERDICTS]
+    if not kept:
+        best = report["factors"][0]["expression"]
+        kept = [next(c for c in selected if c.expression == best)]
+    report["pruned"] = [c.expression for c in selected if c not in kept]
+    factor_pnl.write_factor_pnl(report, wdir, stem="val_factor_pnl", title=f"{tag} VAL3")
+    return kept, report
+
+
 def _summary_md(summary: Mapping[str, Any]) -> str:
     lines = [f"# Agentic factor workflow `{summary['tag']}`", "", f"- status: **{summary['status']}**",
              f"- agent: {summary['agent']}", f"- holdout (REAL_TEST3): {summary['real_test3']}",
@@ -148,6 +182,14 @@ def _summary_md(summary: Mapping[str, Any]) -> str:
         lines.append(f"- failed gates: {', '.join(summary['failed_gates'])}")
     if summary.get("expressions_file"):
         lines.append(f"- expressions: `{summary['expressions_file']}`")
+    if summary.get("val_pruned"):
+        lines.append(f"- VAL3 pruned (fee_vampire / loser): {', '.join(f'`{e}`' for e in summary['val_pruned'])}")
+    for key, label in (("val_factor_pnl", "VAL3"), ("holdout_factor_pnl", "REAL_TEST3")):
+        if summary.get(key):
+            b = summary[key]
+            lines.append(f"- {label} dollar bill: net ${b['net_pnl_usd']:,.2f} = gross ${b['gross_pnl_usd']:,.2f} "
+                         f"- fee ${b['fee_usd']:,.2f} - slippage ${b['slippage_usd']:,.2f} "
+                         f"- funding ${b['funding_cost_usd']:,.2f}; max dd ${b['max_drawdown_usd']:,.2f}")
     return "\n".join(lines) + "\n"
 
 
@@ -205,10 +247,18 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
             survivors, rank_cache, n=int(cfg.export_n), corr_gate=float(cfg.export_corr_gate), score_mode="portfolio",
             family_max=mining._family_limit_for_top_n(int(cfg.max_same_family_in_top40), int(cfg.export_n)),  # noqa: SLF001
         )
+    val_pnl: Dict[str, Any] = {}
+    if cfg.prune_vampire_factors and len(selected) > 1:
+        selected, val_pnl = _prune_vampires(panel, selected, cfg, wdir, tag)
     failed_gates: List[str] = []
     audit: Dict[str, Any] = {"status": holdout_audit.STATUS_FAILED, "n_passed": 0, "factors": []}
+    holdout_pnl: Dict[str, Any] = {}
     if selected:
         audit = holdout_audit.audit_factors(big, selected, cfg, out_dir=wdir, base_feats=usable or base_cols)
+        # Read-only REAL_TEST3 bill: exported, never used to filter or reorder `selected`, never sent to memory.
+        holdout_pnl = factor_pnl.mining_window_dollars(big, selected, cfg, start=cfg.real_test3[0],
+                                                       end=cfg.real_test3[1])
+        factor_pnl.write_factor_pnl(holdout_pnl, wdir, stem="holdout_factor_pnl", title=f"{tag} REAL_TEST3")
     if not survivors:
         failed_gates.append("mining_no_survivors")
     elif audit["status"] != holdout_audit.STATUS_PASSED:
@@ -229,6 +279,8 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         "n_survivors": len(survivors), "n_selected": len(selected), "n_audit_passed": audit["n_passed"],
         "portfolio_gate_mode": cfg.portfolio_gate, "portfolio_gate_status": gate["status"],
         "failed_gates": failed_gates, "workflow_dir": str(wdir), "expressions_file": "",
+        "val_pruned": val_pnl.get("pruned", []), "val_factor_pnl": _bill(val_pnl),
+        "holdout_factor_pnl": _bill(holdout_pnl),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     if failed_gates:
@@ -238,6 +290,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
                            f"diagnostics in {wdir}")
 
     audit_by_expr = {row["expression"]: row for row in audit["factors"]}
+    pnl_by_expr = {row["expression"]: row for row in holdout_pnl["factors"]}
     rows = []
     for i, cand in enumerate(selected):
         audit_row = audit_by_expr[cand.expression]
@@ -246,6 +299,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
             "hypothesis": cand.hypothesis, "orthogonality_claim": cand.orthogonality_claim,
             "val_ic": cand.oos_ic, "holdout_ic": cand.holdout_ic, "turnover": cand.turnover,
             "holdout_turnover": audit_row["turnover"], "holdout_exposure_r2": audit_row["exposure_r2"],
+            **_holdout_dollars(pnl_by_expr[cand.expression]),
         })
     out = repo_paths.user_data_root() / f"freqai_expressions_{tag}.json"
     manifest = mining.mining_lane_manifest(cfg)

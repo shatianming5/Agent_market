@@ -149,6 +149,9 @@ def cmd_mine(args):
         export_n=args.export_n,
         export_corr_gate=args.export_corr_gate,
         holdout_min_pass_rate=args.holdout_min_pass_rate,
+        capital_usd=args.capital_usd,
+        min_notional_usd=args.min_notional_usd,
+        prune_vampire_factors=not args.no_prune_vampires,
     )
     survivors = mining.mine(cfg, tag=args.tag, resume=args.resume)
     print(f"\n[mining] final: {len(survivors)} survivors")
