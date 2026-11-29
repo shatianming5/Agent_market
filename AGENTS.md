@@ -26,7 +26,7 @@
 ```bash
 pip install -c constraints.txt -r requirements-dev.txt && pip install --no-deps -e .   # 或 make install
 python scripts/factor_lab.py <subcommand>   # data | features | mine | validate | backtest | rank-export | rank-backtest | lean-* | strategy-loop* | rl | combo | deploy | hub
-make test       # 13 个测试文件（factor_lab + factor_hub，237 个用例）
+make test       # 14 个测试文件（factor_lab + factor_hub，244 个用例）
 make compile    # AST 编译检查
 make cli-help   # factor_lab CLI --help
 ```

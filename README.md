@@ -59,15 +59,18 @@ pip install --no-deps -e .
 python scripts/factor_lab.py --help
 python scripts/factor_lab.py data okx-futures
 python scripts/factor_lab.py features all
-python scripts/factor_lab.py mine --tag exp1 --rounds 50
+python scripts/factor_lab.py mine --tag exp1 --rounds 5 --agent opencode --model <provider/model>   # 5 阶段 Agentic workflow
+python scripts/factor_lab.py mine --tag exp1 --rounds 50 --legacy-loop   # 旧的进程内 LLM / 搜索循环
 python scripts/factor_lab.py validate user_data/freqai_expressions_exp1.json
 python scripts/factor_lab.py rank-backtest --tag exp1 --venue okx --top-k 3 --gross-cap 10
 ```
 
+`mine` 默认走 Agentic workflow，需要本机装有 `opencode` 或 `hermes`（或 `--agent openai`），否则在加载数据前报错；REAL_TEST3 gate 不过时不导出、不同步 Factor Hub，退出码非 0。详见 [Factor Lab 说明](docs/features/factor_lab/README.md#agentic-mine-workflow)。
+
 ## 测试
 
 ```bash
-make test        # tests/ 下 13 个测试文件（factor_lab + factor_hub，共 237 个用例）
+make test        # tests/ 下 14 个测试文件（factor_lab + factor_hub，共 244 个用例）
 make compile     # AST 编译检查
 make cli-help    # factor_lab CLI --help
 ```
