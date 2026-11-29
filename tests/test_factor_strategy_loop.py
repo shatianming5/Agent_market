@@ -4335,7 +4335,7 @@ def test_freqtrade_window_backtest_exports_stage_signals(tmp_path: Path, monkeyp
         captured["freqtrade_research_result"] = research_result
         return {"ok": True, "signal_dir": str(tmp_path)}
 
-    monkeypatch.setattr(strategy_loop_mod, "_resolve_factor_state", lambda tag: (None, None))
+    monkeypatch.setattr(strategy_loop_mod.config, "_resolve_factor_state", lambda tag: (None, None))
     monkeypatch.setattr(strategy_loop_mod.rank_portfolio, "rank_export", fake_rank_export)
     monkeypatch.setattr(StrategyLoopRunner, "_run_fixed_freqtrade_backtest", fake_freqtrade)
 
@@ -5963,7 +5963,7 @@ def test_rank_profile_repair_queue_adds_search_pair_focus_repairs(
         baseline_profile=str(tmp_path / "missing_optimized_profile.json"),
     )
     monkeypatch.setattr(
-        strategy_loop_mod,
+        strategy_loop_mod.repair,
         "_pair_pnl_order_from_signal_dir",
         lambda raw_signal_dir, anchor_profile: [
             ("DOT/USDT", -0.04),
