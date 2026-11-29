@@ -1,0 +1,275 @@
+"""Five-stage agentic factor-mining workflow (default for ``factor_lab.py mine``).
+
+1. prepare   - lane/window checks, agent resolution, pre-holdout panel (REAL_TEST3 cut off).
+2. generate  - per loop, an external agent reads prepare.json/prompt.md, probes, writes candidates.json.
+3. evaluate  - candidates are re-probed in-process (agent claims are ignored); near-misses get one
+               directed repair; rejections become FactorMemory failure cards for the next loop.
+4. holdout   - diverse export -> factor-level REAL_TEST3 audit -> portfolio gate (rank / LEAN / both).
+5. publish   - only when every gate passes: freqai_expressions_<tag>.json, factor cards, FactorHub.
+               Otherwise diagnostics are written, status is gate_failed and RuntimeError is raised.
+"""
+from __future__ import annotations
+
+import json
+import time
+from collections import Counter
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Sequence
+
+from agent_market import paths as repo_paths
+from agent_market.factor_memory import FactorMemoryStore, _factor_signature
+
+from . import agent_miner, agent_probe, holdout_audit, mining
+from .mining_state import CandidateRecord, MiningConfig
+
+TARGET_COL = "__fwd_ret__"
+
+
+def _write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+
+
+def _prepare_config(cfg: MiningConfig) -> None:
+    lane = mining._effective_lane(cfg)  # noqa: SLF001
+    cfg.evaluation_lane = lane.lane
+    cfg.timeframe = lane.timeframe
+    cfg.label_horizons = mining._effective_label_horizons(cfg)  # noqa: SLF001
+    cfg.embargo_bars = mining._effective_embargo_bars(cfg)  # noqa: SLF001
+    cfg.label_period = mining.primary_label_horizon(cfg.label_horizons, default=lane.label_horizons)
+    # The workflow is locked to TRAIN3 + VAL3 composite evaluation with exposure diagnostics.
+    cfg.eval_mode = "composite"
+    if str(cfg.purify_mode or "off") == "off":
+        cfg.purify_mode = "neutralized"
+
+
+def _record(row: Mapping[str, str], res: Mapping[str, Any], origin: str, loop: int) -> CandidateRecord:
+    cand = CandidateRecord(
+        expression=str(res["expression"]), origin=origin, loop_found=loop,
+        train_ic=float(res["train_ic"]), oos_ic=float(res["oos_ic"]), sign_agree=int(res["sign_agree"]),
+        combined=float(res["fitness"]), xs_ic=float(res["xs_ic"]), turnover=float(res["turnover"]),
+        cost_mult=float(res["cost_mult"]), stability_ic=float(res["oos_ic"]), fitness=float(res["fitness"]),
+        raw_ic=float(res["raw_ic"]), clean_ic=float(res["clean_ic"]), neutralized_ic=float(res["neutralized_ic"]),
+        residual_ic_ratio=float(res["residual_ic_ratio"]), exposure_r2=float(res["exposure_r2"]),
+        max_exposure_corr=float(res["max_exposure_corr"]), exposure_count=int(res["exposure_count"]),
+        hypothesis=str(row.get("hypothesis") or ""), orthogonality_claim=str(row.get("orthogonality_claim") or ""),
+    )
+    return mining.annotate_diversity(cand)
+
+
+def _failure_card(tag: str, cfg: MiningConfig, pairs: Sequence[str], *, expression: str, reasons: Sequence[str],
+                  stage: str, loop: int, metrics: Mapping[str, Any], name: str = "") -> Dict[str, Any]:
+    sig = _factor_signature(expression=expression, timeframe=cfg.timeframe, universe=list(pairs), target_col=TARGET_COL)
+    return {
+        "failure_id": f"{stage}:{sig[:24]}",
+        "run_id": tag,
+        "name": name or expression[:60],
+        "signature": sig,
+        "category": "factor_mining",
+        "subcategory": ",".join(reasons),
+        "timeframe": cfg.timeframe,
+        "universe": list(pairs),
+        "detail": {"expression": expression, "loop": loop, "stage": stage, "reasons": list(reasons),
+                   "timeframe": cfg.timeframe,
+                   "metrics": {k: metrics.get(k) for k in ("oos_ic", "raw_ic", "neutralized_ic", "exposure_r2",
+                                                           "residual_ic_ratio", "sign_agree", "max_corr_to_pool",
+                                                           "holdout_ic") if k in metrics}},
+        "repair_recipe": dict(metrics.get("repair_hints") or agent_probe.repair_hints(reasons, metrics)),
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig, resume: bool, panel, prepared: Dict[str, Any],
+              pairs: Sequence[str], survivors: List[CandidateRecord], evaluated: set, store: FactorMemoryStore,
+              rejection_stats: Mapping[str, int]) -> Counter:
+    ldir = agent_miner.loop_dir(root, loop)
+    cpath = ldir / "candidates.json"
+    if not resume:
+        for stale in (cpath, ldir / "repair" / "repair.json"):
+            stale.unlink(missing_ok=True)
+    ctx = agent_miner.write_context(
+        ldir, tag=tag, loop=loop, cfg=cfg, survivors=survivors,
+        memory=agent_miner.memory_examples(store, cfg), rejection_stats=rejection_stats, **prepared,
+    )
+    run_id = f"{tag}_loop{loop:04d}"
+    text = "" if cpath.exists() else agent_miner.run_agent(agent, ldir, (ldir / "prompt.md").read_text(encoding="utf-8"),
+                                                           cfg, run_id=run_id)
+    rows = agent_miner.read_candidates(cpath, response_text=text)
+    prober = agent_probe.Prober(ctx, panel=panel, cfg=cfg)
+    pending = [(row, prober.probe(row["expression"])) for row in rows if row["expression"] not in evaluated]
+    evaluated.update(r["expression"] for r, _ in pending)
+    near = [p for p in pending if p[1].get("near_miss")]
+    if near:
+        row, res = max(near, key=lambda p: abs(float(p[1].get("raw_ic", 0.0))))
+        repaired = agent_miner.repair_near_miss(agent, ldir, res, row, ctx, cfg, run_id=f"{run_id}_repair")
+        if repaired and repaired["expression"] not in evaluated:
+            evaluated.add(repaired["expression"])
+            pending.append((repaired, prober.probe(repaired["expression"])))
+
+    origin = f"agent:{agent}:loop{loop}"
+    stats: Counter = Counter()
+    failures, report = [], []
+    for row, res in pending:
+        if res["passes"]:
+            ranks = agent_probe.pool_rank_cache(panel, [res["expression"]], cfg)
+            dup = any(abs(mining._rank_corr(r, o)) >= float(cfg.hard_corr_gate)  # noqa: SLF001
+                      for r in ranks.values() for o in prober.pool_ranks.values() if len(o) == len(r))
+            if not dup:
+                survivors.append(_record(row, res, origin, loop))
+                prober.pool_ranks.update(ranks)
+                report.append({**row, "status": "accepted", "probe": res})
+                continue
+            res = {**res, "passes": False, "rejection_reasons": ["duplicate_corr"]}
+        stats.update(res["rejection_reasons"])
+        failures.append(_failure_card(tag, cfg, pairs, expression=res["expression"], name=row.get("name", ""),
+                                      reasons=res["rejection_reasons"], stage="mining", loop=loop, metrics=res))
+        report.append({**row, "status": "rejected", "probe": res})
+    survivors.sort(key=lambda c: mining._portfolio_key(c, "portfolio"), reverse=True)  # noqa: SLF001
+    del survivors[int(cfg.top_k):]
+    store.merge_payload({"failure_cards": failures})
+    store.save()
+    _write_json(ldir / "evaluation.json", {"loop": loop, "candidates": report, "rejection_stats": dict(stats)})
+    mining.save_state(tag, loop, survivors, evaluated, cfg, rejection_summary={"last_loop": dict(stats)})
+    print(f"[workflow] loop {loop}: {len(rows)} proposed, {sum(r['status'] == 'accepted' for r in report)} accepted, "
+          f"{len(survivors)} survivors", flush=True)
+    return stats
+
+
+def _summary_md(summary: Mapping[str, Any]) -> str:
+    lines = [f"# Agentic factor workflow `{summary['tag']}`", "", f"- status: **{summary['status']}**",
+             f"- agent: {summary['agent']}", f"- holdout (REAL_TEST3): {summary['real_test3']}",
+             f"- pre-holdout cut: {summary['pre_holdout_cut']}", f"- survivors: {summary['n_survivors']}",
+             f"- selected for audit: {summary['n_selected']}, passed factor audit: {summary['n_audit_passed']}",
+             f"- portfolio gate ({summary['portfolio_gate_mode']}): {summary['portfolio_gate_status']}"]
+    if summary.get("failed_gates"):
+        lines.append(f"- failed gates: {', '.join(summary['failed_gates'])}")
+    if summary.get("expressions_file"):
+        lines.append(f"- expressions: `{summary['expressions_file']}`")
+    return "\n".join(lines) + "\n"
+
+
+def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resume: bool = True) -> List[CandidateRecord]:
+    # Stage 1: prepare. Window and agent checks fail before any data is loaded.
+    _prepare_config(cfg)
+    holdout_audit.check_windows(cfg)
+    agent = agent_miner.resolve_agent(cfg)
+    root = mining.state_dir(tag)
+    wdir = root / "workflow"
+    wdir.mkdir(parents=True, exist_ok=True)
+    big, base_cols = mining.build_big(
+        timeframe=cfg.timeframe, label_bars=int(cfg.label_period), label_mode=cfg.label_mode,
+        pair_reference=cfg.pair_reference, data_dir=cfg.data_dir, data_venue=cfg.data_venue, pairs=cfg.pairs,
+        cache_dir=cfg.cache_dir, no_cache=cfg.no_cache,
+    )
+    panel_path = wdir / "pre_holdout_panel.feather"
+    holdout_audit.pre_holdout_panel(big, cfg).to_feather(panel_path)
+    panel = agent_probe.load_panel(panel_path)  # identical bytes to what the agent's probe reads
+    feature_stats = mining._feature_quality_stats(panel, base_cols)  # noqa: SLF001
+    usable = mining._llm_usable_feature_cols(base_cols, feature_stats, cfg)  # noqa: SLF001
+    pairs = sorted(str(p) for p in big["__pair__"].unique())
+    cut = str(holdout_audit.pre_holdout_cut(cfg))
+    prepared = {
+        "panel_path": panel_path, "panel_max_date": str(panel["date"].max()), "cut": cut,
+        "allowed_columns": sorted(set(base_cols) | {"open", "high", "low", "close", "volume"}),
+        "feature_stats": feature_stats, "usable_features": usable,
+    }
+    _write_json(wdir / "prepare.json", {"tag": tag, "agent": agent, "pairs": pairs, "rows": int(len(panel)),
+                                        "config": asdict(cfg), **prepared})
+    store = FactorMemoryStore(repo_paths.global_factor_memory_path())
+
+    # Stages 2-3: agent generation + deterministic re-evaluation, checkpointed per loop.
+    survivors: List[CandidateRecord] = []
+    evaluated: set = set()
+    start = 1
+    state = mining.load_state(tag) if resume else None
+    if state:
+        start, survivors, evaluated = state[0] + 1, state[1], state[2]
+        print(f"[workflow] resumed after loop {start - 1}: {len(survivors)} survivors", flush=True)
+    stats: Mapping[str, int] = {}
+    for loop in range(start, int(cfg.rounds) + 1):
+        stats = _run_loop(loop, root=root, agent=agent, tag=tag, cfg=cfg, resume=resume, panel=panel,
+                          prepared=prepared, pairs=pairs, survivors=survivors, evaluated=evaluated,
+                          store=store, rejection_stats=stats)
+
+    # Stage 4: diverse selection -> factor-level holdout audit -> portfolio gate.
+    selected: List[CandidateRecord] = []
+    if survivors:
+        rank_cache = agent_probe.pool_rank_cache(panel, [c.expression for c in survivors], cfg)
+        selected, _ = mining._select_diverse_export(  # noqa: SLF001
+            survivors, rank_cache, n=int(cfg.export_n), corr_gate=float(cfg.export_corr_gate), score_mode="portfolio",
+            family_max=mining._family_limit_for_top_n(int(cfg.max_same_family_in_top40), int(cfg.export_n)),  # noqa: SLF001
+        )
+    failed_gates: List[str] = []
+    passed: List[CandidateRecord] = []
+    audit_rows: List[Dict[str, Any]] = []
+    if selected:
+        audit = holdout_audit.audit_factors(big, selected, cfg, out_dir=wdir, base_feats=usable or base_cols)
+        passed, audit_rows = audit["passed_candidates"], audit["factors"]
+    if not survivors:
+        failed_gates.append("mining_no_survivors")
+    elif not passed:
+        failed_gates.append("factor_audit")
+    gate: Dict[str, Any] = {"mode": cfg.portfolio_gate, "status": "skipped", "failed_gates": []}
+    if passed:
+        cand_state = wdir / "holdout_candidates.json"
+        _write_json(cand_state, {"config": asdict(cfg), "survivors": [asdict(c) for c in passed]})
+        gate = holdout_audit.run_portfolio_gate(cfg, tag=tag, candidate_state=cand_state, pairs=pairs, out_dir=wdir)
+        failed_gates += [f"portfolio_{g}" for g in gate["failed_gates"]]
+    else:
+        _write_json(wdir / "portfolio_gate.json", {**gate, "reason": "no factor passed the holdout audit"})
+
+    # Stage 5: publish or fail closed.
+    summary: Dict[str, Any] = {
+        "tag": tag, "agent": agent, "status": "passed" if not failed_gates else "gate_failed",
+        "real_test3": list(cfg.real_test3), "pre_holdout_cut": cut, "loops": int(cfg.rounds),
+        "n_survivors": len(survivors), "n_selected": len(selected), "n_audit_passed": len(passed),
+        "portfolio_gate_mode": cfg.portfolio_gate, "portfolio_gate_status": gate["status"],
+        "failed_gates": failed_gates, "workflow_dir": str(wdir), "expressions_file": "",
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    if failed_gates:
+        failures = [
+            _failure_card(tag, cfg, pairs, expression=row["expression"], reasons=row["failed_checks"] or failed_gates,
+                          stage="holdout", loop=int(cfg.rounds), metrics=row)
+            for row in audit_rows
+        ]
+        store.merge_payload({"failure_cards": failures})
+        store.save()
+        _write_json(root / "workflow_summary.json", summary)
+        (root / "workflow_summary.md").write_text(_summary_md(summary), encoding="utf-8")
+        raise RuntimeError(f"agentic mining `{tag}` failed closed on gates: {', '.join(failed_gates)}; "
+                           f"diagnostics in {wdir}")
+
+    audit_by_expr = {row["expression"]: row for row in audit_rows}
+    rows = []
+    for i, cand in enumerate(passed):
+        audit_row = audit_by_expr[cand.expression]
+        rows.append({
+            **mining._candidate_export_row(cand, i),  # noqa: SLF001
+            "hypothesis": cand.hypothesis, "orthogonality_claim": cand.orthogonality_claim,
+            "val_ic": cand.oos_ic, "holdout_ic": cand.holdout_ic, "turnover": cand.turnover,
+            "holdout_turnover": audit_row["turnover"], "holdout_exposure_r2": audit_row["exposure_r2"],
+        })
+    out = repo_paths.user_data_root() / f"freqai_expressions_{tag}.json"
+    manifest = mining.mining_lane_manifest(cfg)
+    _write_json(out, {"version": f"lab-{tag}-agentic", "workflow": "agentic", "portfolio_gate": cfg.portfolio_gate,
+                      "real_test3": list(cfg.real_test3), **manifest, "intraday": manifest, "expressions": rows})
+    store.merge_payload({"factor_cards": [
+        {"card_id": f"{tag}:{row['name']}", "name": row["name"], "expression": row["expression"],
+         "hypothesis": row["hypothesis"], "timeframe": cfg.timeframe, "universe": pairs, "target_col": TARGET_COL,
+         "metrics": {"weighted_score": row["fitness"], "oos_ic": row["oos_ic"], "holdout_ic": row["holdout_ic"],
+                     "neutralized_ic": row["neutralized_ic"], "exposure_r2": row["exposure_r2"]},
+         "gate_pass": True, "run_id": tag, "category_tags": list(row["family_tags"])}
+        for row in rows
+    ]})
+    store.save()
+    from .deploy import sync_to_hub
+
+    hub = sync_to_hub(name=str(out), activate=False, deployment_name=f"mine_{tag}",
+                      notes=f"agentic workflow {tag} ({cfg.portfolio_gate} gate passed on REAL_TEST3)")
+    summary.update(expressions_file=str(out), n_exported=len(rows), factor_hub=hub)
+    _write_json(root / "workflow_summary.json", summary)
+    (root / "workflow_summary.md").write_text(_summary_md(summary), encoding="utf-8")
+    print(f"[workflow] passed: exported {len(rows)} factors -> {out}", flush=True)
+    return passed

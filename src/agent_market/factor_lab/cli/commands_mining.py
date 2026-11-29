@@ -135,6 +135,19 @@ def cmd_mine(args):
         lean_gate_risk_per_trade=args.lean_gate_risk_per_trade,
         lean_gate_leverage_cap=args.lean_gate_leverage_cap,
         lean_gate_recompute_corr=args.lean_gate_recompute_corr,
+        workflow_mode=not args.legacy_loop,
+        agent=args.agent,
+        agent_model=args.model,
+        opencode_mode=args.opencode_mode,
+        hermes_provider=args.hermes_provider,
+        hermes_reasoning_effort=args.hermes_reasoning_effort,
+        hermes_toolsets=args.hermes_toolsets,
+        hermes_yolo=args.hermes_yolo,
+        max_turns=args.max_turns,
+        stale_timeout=args.stale_timeout,
+        portfolio_gate=args.portfolio_gate,
+        export_n=args.export_n,
+        export_corr_gate=args.export_corr_gate,
     )
     survivors = mining.mine(cfg, tag=args.tag, resume=args.resume)
     print(f"\n[mining] final: {len(survivors)} survivors")

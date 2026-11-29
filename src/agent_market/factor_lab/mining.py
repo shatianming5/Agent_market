@@ -1118,7 +1118,11 @@ def _llm_generate(
         feature_glossary=feature_glossary,
         functions_doc=_format_allowed_functions()[:800],
         success_examples=prompt_good,
-        avoid_examples=[],
+        avoid_examples=[
+            FactorExample(name=f"r{i}", expression=str(r["expression"]), category=str(r.get("reason") or "rejected"),
+                          abs_ic=0.0, oos_ic=0.0)
+            for i, r in enumerate((rejection_summary or {}).get("recent", [])[-8:]) if r.get("expression")
+        ],
         failure_patterns=KNOWN_FAILURES[:3],
         round_idx=round_idx,
         request_count=cfg.llm_per_loop,
@@ -1141,6 +1145,10 @@ def _llm_generate(
 # ============================================================
 
 def mine(cfg: MiningConfig, tag: str = "default", resume: bool = True) -> List[CandidateRecord]:
+    if cfg.workflow_mode:
+        from .workflow import run_agentic_factor_workflow
+
+        return run_agentic_factor_workflow(cfg, tag=tag, resume=resume)
     random.seed(42); np.random.seed(42)
     lane = _effective_lane(cfg)
     cfg.evaluation_lane = lane.lane

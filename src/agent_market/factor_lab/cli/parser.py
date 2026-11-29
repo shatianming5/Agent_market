@@ -282,6 +282,24 @@ def build_parser():
     m.add_argument("--lean-gate-recompute-corr", action="store_true",
                     help="[lean gate] recompute rank-series correlations inside rank portfolio")
     m.add_argument("--no-resume", dest="resume", action="store_false", default=True)
+    # Agentic workflow (default). --legacy-loop restores the previous batch miner.
+    m.add_argument("--legacy-loop", action="store_true",
+                    help="run the legacy seed/py/LLM batch loop instead of the 5-stage agentic workflow")
+    m.add_argument("--agent", choices=["auto", "opencode", "hermes", "openai"], default="auto",
+                    help="[agentic] external agent; auto tries opencode then hermes and fails closed if neither exists")
+    m.add_argument("--model", default="", help="[agentic] agent model (opencode provider/model or Hermes model)")
+    m.add_argument("--opencode-mode", choices=["auto", "cli", "sdk"], default="cli")
+    m.add_argument("--hermes-provider", default="")
+    m.add_argument("--hermes-reasoning-effort", default="")
+    m.add_argument("--hermes-toolsets", default="terminal,file")
+    m.add_argument("--hermes-yolo", action="store_true")
+    m.add_argument("--max-turns", type=int, default=16)
+    m.add_argument("--stale-timeout", type=float, default=300.0)
+    m.add_argument("--portfolio-gate", choices=["both", "lean", "rank"], default="both",
+                    help="[agentic] mandatory REAL_TEST3 portfolio gate before export")
+    m.add_argument("--export-n", type=int, default=30, help="[agentic] max factors sent to the holdout audit/export")
+    m.add_argument("--export-corr-gate", type=float, default=0.65,
+                    help="[agentic] |rank corr| clustering gate for the diverse export")
     m.set_defaults(func=cmd_mine)
 
     me = sub.add_parser("mine-export", help="export top-N from a mining checkpoint")
