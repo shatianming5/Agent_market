@@ -32,7 +32,7 @@ git checkout archive/full-repo-f2fc12c
 
 - `src/agent_market/freqai/` — `factor_lab` 的 mining / features / rl / validation 等直接 import
 - `src/agent_market/factor_hub/` — 因子注册表（SQLite），`factor_lab` 的 `deploy` / `hub` 子命令使用
-- `src/agent_market/strategy_miner/`（仅 6 个文件：`__init__`、`_benchmark`、`agent_adapter`、`dtypes`、`knowledge_base`、`sandbox`）— `strategy_loop.py` 在函数内 import `_benchmark` / `dtypes` / `agent_adapter`
+- `src/agent_market/strategy_miner/`（仅 6 个文件：`__init__`、`_benchmark`、`agent_adapter`、`dtypes`、`knowledge_base`、`sandbox`）— `factor_lab/strategy_loop/` 在函数内 import `_benchmark` / `dtypes` / `agent_adapter`
 - `src/agent_market/factor_compiler/`（仅 `api_models.py` + `prompts/`）— `freqai/llm.py` 使用
 - `src/agent_market/microstructure/`（9 个文件：OHLCV 特征与 LOB / 成交（OFI、波动率等）特征模块）— `scripts/micro_features.py` 使用
 - `src/agent_market/agents/` — `freqai/llm.py`、`strategy_miner/agent_adapter.py` 使用
