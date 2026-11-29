@@ -63,14 +63,15 @@ python scripts/factor_lab.py mine --tag exp1 --rounds 5 --agent opencode --model
 python scripts/factor_lab.py mine --tag exp1 --rounds 50 --legacy-loop   # 旧的进程内 LLM / 搜索循环
 python scripts/factor_lab.py validate user_data/freqai_expressions_exp1.json
 python scripts/factor_lab.py rank-backtest --tag exp1 --venue okx --top-k 3 --gross-cap 10
+python scripts/factor_lab.py factor-pnl --expressions-file user_data/freqai_expressions_exp1.json --timeframe 4h   # 美元账单 + 单因子贡献
 ```
 
-`mine` 默认走 Agentic workflow，需要本机装有 `opencode` 或 `hermes`（或 `--agent openai`），否则在加载数据前报错；REAL_TEST3 gate 不过时不导出、不同步 Factor Hub，退出码非 0。详见 [Factor Lab 说明](docs/features/factor_lab/README.md#agentic-mine-workflow)。
+`mine` 默认走 Agentic workflow，需要本机装有 `opencode` 或 `hermes`（或 `--agent openai`），否则在加载数据前报错；REAL_TEST3 gate 不过时不导出、不同步 Factor Hub，退出码非 0。冻结前在 VAL3 上按美元账单剔除 `fee_vampire` / `loser` 因子（`--no-prune-vampires` 关闭），REAL_TEST3 美元账单（`workflow/holdout_factor_pnl.md`）只导出、不参与筛选。详见 [Factor Lab 说明](docs/features/factor_lab/README.md#agentic-mine-workflow)。
 
 ## 测试
 
 ```bash
-make test        # tests/ 下 14 个测试文件（factor_lab + factor_hub，共 248 个用例）
+make test        # tests/ 下 15 个测试文件（factor_lab + factor_hub，共 255 个用例）
 make compile     # AST 编译检查
 make cli-help    # factor_lab CLI --help
 ```
