@@ -89,6 +89,9 @@ def test_loop_lean_gate_schedule_runs_interval_and_final() -> None:
 
 def test_llm_required_stops_when_no_usable_llm_candidate(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(mining, "LAB_STATE", tmp_path / "factor_lab")
+    feat_file = tmp_path / "freqai_features_real.json"
+    feat_file.write_text(json.dumps({"features": []}), encoding="utf-8")
+    monkeypatch.setattr(mining, "FEATURE_FILE", feat_file)
     monkeypatch.setattr(mining, "_open_hub_client", lambda tag: None)
     dates = pd.date_range("2025-01-01", periods=400, freq="1h", tz="UTC")
     frame = pd.DataFrame(

@@ -17,7 +17,7 @@
 | 看功能说明 | [`docs/features/factor_lab/README.md`](docs/features/factor_lab/README.md) |
 | 人类入口 | [`README.md`](README.md) |
 
-**仅因运行时依赖保留的子包**（不是维护对象；后续解耦再拆分，改动前先扫 import）：`src/agent_market/freqai/`、`factor_hub/`、`strategy_miner/`、`factor_compiler/`、`microstructure/`、`agents/`，以及 `src/runner_fsm/`。`strategy_miner/__init__.py` eager import `.dtypes` / `.knowledge_base` / `.runner`，所以它和 `runner_fsm`、`runtime_preflight.py`、`portfolio_opt.py`、`config.py`、`cli_args.py`、`factor_compiler`、`agents` 必须一起保留。
+**仅因运行时依赖保留的子包**（不是维护对象；后续解耦再拆分，改动前先扫 import）：`src/agent_market/freqai/`、`factor_hub/`、`strategy_miner/`、`factor_compiler/`、`microstructure/`、`agents/`，以及 `src/runner_fsm/`。依赖闭包来自 `factor_lab/strategy_loop.py` 在函数内 import `strategy_miner._benchmark` / `strategy_miner.dtypes` / `strategy_miner.agent_adapter`，以及 `freqai/llm.py` → `agents.executor` / `factor_compiler` 这类链路；`agents.executor` 再 import `runner_fsm`，`strategy_miner.preflight` → `runtime_preflight.py` → `cli_args.py`，`strategy_miner._portfolio` → `portfolio_opt.py`，`microstructure` → `config.py`。`strategy_miner/__init__.py` 本身只 eager import `.dtypes` / `.knowledge_base`（`.runner` 经 `__getattr__` 懒加载）。
 
 ## 3. 主要命令
 

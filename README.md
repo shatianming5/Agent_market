@@ -33,7 +33,7 @@ git checkout archive/full-repo-f2fc12c
 
 - `src/agent_market/freqai/`
 - `src/agent_market/factor_hub/`
-- `src/agent_market/strategy_miner/`（`__init__` 会 eager import `.dtypes` / `.knowledge_base` / `.runner`，连带需要 `runner_fsm`、`factor_compiler`、`agents`）
+- `src/agent_market/strategy_miner/`（`strategy_loop.py` 在函数内 import `strategy_miner._benchmark` / `.dtypes` / `.agent_adapter`；`__init__` eager import 的只有 `.dtypes` / `.knowledge_base`，`.runner` 经 `__getattr__` 懒加载。`agent_adapter` → `agents.executor` → `runner_fsm`，`freqai/llm.py` → `agents` / `factor_compiler`）
 - `src/agent_market/factor_compiler/`
 - `src/agent_market/microstructure/`
 - `src/agent_market/agents/`

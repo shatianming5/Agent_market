@@ -1,6 +1,6 @@
 # Factor Lab 研究 CLI
 
-[返回主 README](../../../README.md) · [返回功能索引](../README.md)
+[返回主 README](../../../README.md)
 
 Factor Lab 是 crypto / Freqtrade 研究方向的统一 CLI，覆盖数据下载、特征合并、因子挖掘、验证、回测、rank portfolio、LEAN 桥接、RL、组合搜索和 Factor Hub。
 
@@ -89,7 +89,7 @@ deepresearch 本地审计只运行一次，`context.json` 保留晋升决定之�
 
 ## 依赖
 
-Factor Lab 需要完整依赖；只安装 server 最小依赖时会缺 `pandas`、训练库或 backtest 运行时。
+Factor Lab 完整功能需要完整依赖；只安装本分支最小依赖 `requirements-dev.txt`（`make install`）时够跑测试和 `--help`，但会缺训练库（如 `torch`）或 backtest 运行时（freqtrade）。
 
 ```bash
 pip install -c constraints.txt -r requirements-full.txt

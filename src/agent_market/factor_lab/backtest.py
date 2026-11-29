@@ -131,6 +131,7 @@ def train_window(w: Dict, tag: str, base_cfg: Dict = None,
         cfg["data"]["label_period"] = int(exit_label_period)
         cfg["output"]["model_dir"] = str(exit_dir)
         cfg_path = ROOT / "configs" / f"_lab_{tag}_exit.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
         cfg_path.write_text(json.dumps(cfg, indent=2))
         p = subprocess.run(
             [sys.executable, "scripts/train_pipeline.py", "--config", str(cfg_path)],
