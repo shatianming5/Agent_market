@@ -382,6 +382,29 @@ def cmd_rank_backtest(args):
     print(json.dumps(result, indent=2, default=str))
 
 
+def cmd_factor_pnl(args):
+    from agent_market.factor_lab.factor_pnl import run_factor_pnl
+
+    report = run_factor_pnl(
+        tag=args.tag, expressions_file=args.expressions_file, candidate_state=args.candidate_state,
+        capital_usd=args.capital_usd, min_notional_usd=args.min_notional_usd, venue=args.venue,
+        timeframe=args.timeframe, data_venue=args.data_venue, pairs=args.pairs, n=args.n,
+        risk_profile=args.risk_profile, start=args.start, end=args.end, fee_rate=args.fee_rate,
+        slippage=args.slippage, out_dir=args.out_dir, top_k=args.top_k, gross_cap=args.gross_cap,
+        net_cap=args.net_cap, single_pair_cap=args.single_pair_cap, side_mode=args.side_mode,
+        rebalance_hours=args.rebalance_hours, rebalance_minutes=args.rebalance_minutes,
+        leverage_cap=args.leverage_cap,
+    )
+    p = report["portfolio"]
+    print(f"portfolio net ${p['net_pnl_usd']:,.2f} = gross ${p['gross_pnl_usd']:,.2f} - fee ${p['fee_usd']:,.2f} "
+          f"- slippage ${p['slippage_usd']:,.2f} - funding ${p['funding_cost_usd']:,.2f}; "
+          f"max dd ${p['max_drawdown_usd']:,.2f}")
+    print(f"{'name':<6} {'standalone_net':>15} {'marginal_net':>13}  pnl_verdict  expression")
+    for r in report["factors"]:
+        print(f"{r['name']:<6} {r['standalone_net_pnl_usd']:>15,.2f} {r['marginal_net_usd']:>13,.2f}  "
+              f"{r['pnl_verdict']:<11}  {r['expression'][:60]}")
+    print(f"-> {report['output']}")
+
 def cmd_lean_export(args):
     manifest = lean_bridge.export_project(
         rank_artifact=args.rank_artifact,

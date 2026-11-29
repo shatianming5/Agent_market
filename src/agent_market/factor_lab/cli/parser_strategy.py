@@ -16,6 +16,7 @@ from .commands_mining import (
     cmd_lean_backtest,
     cmd_lean_compare,
     cmd_rank_sweep,
+    cmd_factor_pnl,
 )
 from .commands_strategy import (
     cmd_strategy_loop,
@@ -185,6 +186,37 @@ def add_strategy_parsers(sub):
                     help="skip rank-series recomputation for fast diagnostics")
     rb.set_defaults(pair_edge_leverage=None)
     rb.set_defaults(func=cmd_rank_backtest)
+
+    fp = sub.add_parser("factor-pnl", help="dollar P&L bill of a factor portfolio: fees, funding, standalone and "
+                                          "leave-one-out contribution per factor")
+    fp.add_argument("--tag", default="gpt54_purealpha_v2_full1000_fix1")
+    fp.add_argument("--expressions-file", default=None, help="freqai_expressions_<tag>.json (or any 'expressions' JSON)")
+    fp.add_argument("--candidate-state", default=None, help="mining checkpoint / holdout_candidates.json")
+    fp.add_argument("--capital-usd", type=float, default=10000.0)
+    fp.add_argument("--min-notional-usd", type=float, default=10.0,
+                    help="orders below this notional are skipped; 0 disables the rule")
+    fp.add_argument("--venue", default="okx", choices=FUTURES_VENUE_CHOICES)
+    fp.add_argument("--timeframe", default="1h", choices=["1m", "5m", "15m", "1h", "4h", "1d"])
+    fp.add_argument("--data-venue", default="auto", choices=DATA_VENUE_CHOICES,
+                    help="feature panel venue; auto inherits lane defaults")
+    fp.add_argument("--pairs", default=None,
+                    help="pair universe: default, auto/all, or comma-separated pairs; default inherits mining tag config")
+    fp.add_argument("--n", type=int, default=30, help="first N factors of the file, in file order (no selection gates)")
+    fp.add_argument("--risk-profile", default="aggressive", choices=["aggressive"])
+    fp.add_argument("--start", default="2025-12-01")
+    fp.add_argument("--end", default="2026-04-12")
+    fp.add_argument("--top-k", type=int, default=None)
+    fp.add_argument("--gross-cap", type=float, default=None)
+    fp.add_argument("--net-cap", type=float, default=None)
+    fp.add_argument("--single-pair-cap", type=float, default=None)
+    fp.add_argument("--side-mode", default=None, choices=["both", "long", "short"])
+    fp.add_argument("--rebalance-hours", type=int, default=None)
+    fp.add_argument("--rebalance-minutes", type=int, default=None)
+    fp.add_argument("--leverage-cap", type=float, default=None)
+    fp.add_argument("--fee-rate", type=float, default=None, help="per-side fee rate; default RiskConfig 0.0004")
+    fp.add_argument("--slippage", type=float, default=None, help="per-side slippage rate; default RiskConfig 0.0003")
+    fp.add_argument("--out-dir", default=None, help="default artifacts/factor_lab/factor_pnl/<tag>")
+    fp.set_defaults(func=cmd_factor_pnl)
 
     le = sub.add_parser("lean-export", help="export a local LEAN validation project from rank signals")
     le.add_argument("--rank-artifact", required=True,

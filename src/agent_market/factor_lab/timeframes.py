@@ -11,6 +11,7 @@ TIMEFRAME_MINUTES: dict[str, int] = {
     "15m": 15,
     "1h": 60,
     "4h": 240,
+    "1d": 1440,
 }
 
 
