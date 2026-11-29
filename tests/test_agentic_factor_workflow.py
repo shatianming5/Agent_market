@@ -1,0 +1,341 @@
+"""Agentic factor-mining workflow: leakage cut, probe CLI, fake agents, fail-closed gates, memory."""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from agent_market.factor_hub import db as hub_db
+from agent_market.factor_lab import agent_probe, holdout_audit, mine_lean_gate, mining, workflow
+from agent_market.factor_lab.lean_bridge import research_metrics_from_artifact
+
+# 24 pairs: the per-date exposure regression has 11 regressors, so 12 pairs would leave ~1 dof and
+# strip most of any factor's IC (residual_ic_ratio < the rank portfolio's 0.8 selection gate).
+TOKENS = ["BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "LINK", "AVAX", "DOT", "LTC", "BCH", "TRX",
+          "ATOM", "NEAR", "APT", "ARB", "OP", "FIL", "ETC", "UNI", "AAVE", "SUI", "INJ", "TIA"]
+GOOD = "alpha_sig"
+# Momentum-dominated mix: exposure_r2 ~0.99 > 0.90 gate, so it is rejected; its residual edge makes it a
+# near-miss, which triggers exactly one directed repair turn.
+BAD = "alpha_sig + 1000 * pct_change(close, 24)"
+REPAIR = "noise_a"  # the fake agent's "repair": honest noise, must be rejected too
+# 4h lane (horizon 3 bars, embargo 2) keeps the suite fast; every window holds >= 200 bars per pair.
+WINDOWS = {
+    "train3": ("2023-12-01", "2024-02-10"),
+    "val3": ("2024-02-10", "2024-03-25"),
+    "val_windows": (("2024-02-10", "2024-03-25"),),
+    "real_test3": ("2024-03-25", "2024-05-20"),  # each 3-slice needs >= 100 bars per pair
+}
+
+FAKE_AGENT = """#!{python}
+import json, os, subprocess, sys
+from pathlib import Path
+
+cwd = Path.cwd()
+with open(os.environ["FAKE_AGENT_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"agent": Path(sys.argv[0]).name, "argv": sys.argv[1:3], "cwd": str(cwd)}}) + "\\n")
+plan = json.loads(os.environ["FAKE_AGENT_PLAN"])
+if cwd.name == "repair":  # directed near-miss repair turn
+    (cwd / "repair.json").write_text(json.dumps({{"name": "rep", "expression": plan["repair"],
+                                                 "rationale": "drop the momentum exposure"}}), encoding="utf-8")
+    sys.exit(0)
+ctx_path = cwd / "context" / "prepare.json"
+exprs = plan[str(json.loads(ctx_path.read_text(encoding="utf-8"))["loop"])]
+cmd = [sys.executable, "-m", "agent_market.factor_lab.agent_probe", "--context", str(ctx_path)]
+for expr in exprs:
+    cmd += ["--expr", expr]
+out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+(cwd / "probe_output.json").write_text(out, encoding="utf-8")
+rows = [
+    {{"name": f"c{{i}}", "expression": r["expression"], "hypothesis": "synthetic lead-lag",
+      "orthogonality_claim": f"max_corr_to_pool={{r['max_corr_to_pool']:.2f}}", "family": r["family"]}}
+    for i, r in enumerate(json.loads(out)["results"])
+]
+(cwd / "candidates.json").write_text(json.dumps({{"candidates": rows}}), encoding="utf-8")
+print("wrote", len(rows), "candidates")
+"""
+
+FAKE_LEAN = """#!{python}
+import json, sys
+from pathlib import Path
+project = Path(sys.argv[2])
+(project / "backtests").mkdir(exist_ok=True)
+(project / "backtests" / "fake-summary.json").write_text(json.dumps({{"statistics": {{}}}}), encoding="utf-8")
+"""
+
+
+def _write_market(root: Path) -> Path:
+    rng = np.random.default_rng(7)
+    dates = pd.date_range("2023-12-01", "2024-05-22", freq="4h", tz="UTC", inclusive="left")
+    out = root / "data" / "okx" / "futures"
+    out.mkdir(parents=True)
+    for i, token in enumerate(TOKENS):
+        close = 100 * (1 + i * 0.1) * np.exp(np.cumsum(rng.normal(0, 0.004, len(dates))))
+        fwd = pd.Series(close).shift(-3).to_numpy() / close - 1.0
+        pd.DataFrame({
+            "date": dates, "open": close, "high": close * 1.001, "low": close * 0.999, "close": close,
+            "volume": rng.uniform(1e3, 2e3, len(dates)),
+            # Synthetic genuine edge: noisy view of the 3-bar forward return (the label horizon).
+            "alpha_sig": np.nan_to_num(fwd / 0.007) + rng.normal(0, 2.0, len(dates)),
+            **{f"noise_{c}": rng.normal(size=len(dates)) for c in "abcdefgh"},
+        }).to_feather(out / f"{token}_USDT_USDT-4h-futures.feather")
+    return out
+
+
+@pytest.fixture(scope="module")
+def market(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    root = tmp_path_factory.mktemp("agentic_market")
+    feature_file = root / "features.json"
+    feature_file.write_text('{"features": []}', encoding="utf-8")
+    return {"user_data": root / "user_data", "data_dir": _write_market(root / "user_data"),
+            "cache": root / "cache", "features": feature_file}
+
+
+@pytest.fixture
+def env(market: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("opencode", "hermes"):
+        path = bin_dir / name
+        path.write_text(FAKE_AGENT.format(python=sys.executable), encoding="utf-8")
+        path.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
+    monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(market["user_data"]))
+    monkeypatch.setenv("FACTOR_HUB_DB", str(tmp_path / "hub.db"))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes_src"))
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(tmp_path / "agent_calls.jsonl"))
+    monkeypatch.setenv("FAKE_AGENT_PLAN", json.dumps({"1": [BAD, GOOD], "2": ["zscore(noise_a)"], "repair": REPAIR}))
+    monkeypatch.setattr(hub_db, "DEFAULT_DB_PATH", tmp_path / "hub.db")
+    monkeypatch.setattr(mining, "LAB_STATE", tmp_path / "lab_state")
+    monkeypatch.setattr(mining, "FEATURE_FILE", market["features"])
+    monkeypatch.setattr(holdout_audit, "RANDOM_BASELINE_N", 4)  # production uses 20; keeps the suite fast
+    out_file = market["user_data"] / "freqai_expressions_unit.json"
+    out_file.unlink(missing_ok=True)
+    return {"tmp": tmp_path, "bin": bin_dir, "log": tmp_path / "agent_calls.jsonl", "expressions": out_file,
+            "state": tmp_path / "lab_state" / "mining" / "unit", "hub": tmp_path / "hub.db"}
+
+
+def _cfg(market: dict, **overrides) -> mining.MiningConfig:
+    base = dict(
+        timeframe="4h", data_venue="okx", data_dir=str(market["data_dir"]), pairs=",".join(f"{t}/USDT" for t in TOKENS),
+        cache_dir=str(market["cache"]), rounds=1, workflow_mode=True, agent="opencode", agent_model="fake/model",
+        portfolio_gate="rank",  # default portfolio thresholds: equity > 1.0, drawdown <= 25%, trades >= 80
+        **WINDOWS,
+    )
+    base.update(overrides)
+    return mining.MiningConfig(**base)
+
+
+def _calls(path: Path) -> list:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+# B1 --------------------------------------------------------------------------------------------
+
+def test_pre_holdout_panel_cuts_rows_and_masks_labels_that_reach_real_test3() -> None:
+    cfg = mining.MiningConfig(real_test3=("2024-01-05", "2024-01-10"), label_period=12, embargo_bars=6, timeframe="1h")
+    dates = pd.date_range("2024-01-01", "2024-01-08", freq="1h", tz="UTC")
+    big = pd.concat([pd.DataFrame({"date": dates, "__pair__": p, "x": 1.0, "__fwd_ret__": 0.5, "__fwd_raw__": 0.5})
+                     for p in ("A/USDT", "B/USDT")], ignore_index=True)
+    cut = holdout_audit.pre_holdout_cut(cfg)
+    assert cut == pd.Timestamp("2024-01-04 18:00", tz="UTC")  # rt0 - embargo_bars * 1h
+
+    panel = holdout_audit.pre_holdout_panel(big, cfg)
+
+    assert panel["date"].max() < cut
+    # The label at t looks to t + 12 bars; any label whose window reaches the cut is masked, which is
+    # stricter than the 6-bar embargo alone (embargo < label horizon on the 1h lane).
+    leaky = panel["date"] + pd.Timedelta(hours=12) >= cut
+    assert panel.loc[leaky, "__fwd_ret__"].isna().all() and panel.loc[leaky, "__fwd_raw__"].isna().all()
+    assert (panel.loc[~leaky, "__fwd_ret__"] == 0.5).all()
+    assert leaky.sum() == 2 * 12
+
+
+def test_window_overlap_and_missing_agent_fail_before_any_data_work(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mining, "build_big", lambda **_: pytest.fail("data must not be loaded"))
+    with pytest.raises(ValueError, match="real_test3"):
+        workflow.run_agentic_factor_workflow(_cfg(market, val3=("2024-02-10", "2024-04-01")), tag="unit")
+    monkeypatch.setenv("PATH", str(env["tmp"] / "empty"))
+    with pytest.raises(RuntimeError, match="--legacy-loop"):
+        workflow.run_agentic_factor_workflow(_cfg(market, agent="auto"), tag="unit")
+
+
+# B2 --------------------------------------------------------------------------------------------
+
+def test_agent_probe_cli_scores_on_pre_holdout_panel_only(env: dict, market: dict) -> None:
+    cfg = _cfg(market)
+    workflow._prepare_config(cfg)  # noqa: SLF001
+    big, base_cols = mining.build_big(timeframe="4h", label_bars=3, data_dir=cfg.data_dir, data_venue="okx",
+                                      pairs=cfg.pairs, cache_dir=cfg.cache_dir)
+    panel_path = env["tmp"] / "panel.feather"
+    holdout_audit.pre_holdout_panel(big, cfg).to_feather(panel_path)
+    stats = mining._feature_quality_stats(big, base_cols)  # noqa: SLF001
+    from dataclasses import asdict
+
+    ctx = env["tmp"] / "prepare.json"
+    ctx.write_text(json.dumps({"config": asdict(cfg), "panel_path": str(panel_path), "pool": [],
+                               "allowed_columns": base_cols + ["close"], "feature_stats": stats}), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-m", "agent_market.factor_lab.agent_probe", "--context", str(ctx),
+         "--expr", GOOD, "--expr", BAD, "--expr", "missing_col + 1"],
+        capture_output=True, text=True, check=True, cwd=env["tmp"],
+    )
+    payload = json.loads(proc.stdout)
+    good, bad, missing = payload["results"]
+
+    assert pd.Timestamp(payload["panel_max_date"]) < pd.Timestamp(cfg.real_test3[0], tz="UTC")
+    assert good["passes"] and good["oos_ic"] > 0.1 and good["exposure_r2"] < 0.9
+    assert not bad["passes"] and "high_exposure_r2" in bad["rejection_reasons"]
+    assert bad["repair_hints"]["mutation_hints"]
+    assert missing["rejection_reasons"] == ["invalid_expr"]
+
+
+# B3 --------------------------------------------------------------------------------------------
+
+def _assert_published(env: dict, *, gate_mode: str) -> None:
+    loop = env["state"] / "iterations" / "loop_0001"
+    for rel in ("context/prepare.json", "prompt.md", "agent_response.txt", "candidates.json", "probe_output.json",
+                "evaluation.json"):
+        assert (loop / rel).exists(), rel
+    ctx = json.loads((loop / "context" / "prepare.json").read_text())
+    assert pd.Timestamp(ctx["panel_max_date"]) < pd.Timestamp(WINDOWS["real_test3"][0], tz="UTC")
+    assert set(ctx["family_quota_gaps"]) == set(mining.DEFAULT_FAMILIES) and ctx["feature_dictionary"]
+    assert "agent_probe" in (loop / "prompt.md").read_text()
+    evaluation = json.loads((loop / "evaluation.json").read_text())
+    status = {row["expression"]: row["status"] for row in evaluation["candidates"]}
+    # BAD has |raw_ic| >= ic_gate but fails only on exposure: one directed repair turn ran in loop/repair.
+    assert status == {GOOD: "accepted", BAD: "rejected", REPAIR: "rejected"}
+    assert "residual" in (loop / "repair" / "refinement_prompt.md").read_text().lower()
+
+    wdir = env["state"] / "workflow"
+    for name in ("prepare.json", "pre_holdout_panel.feather", "holdout_validation.json", "holdout_factor_report.json",
+                 "holdout_exposure_report.json", "holdout_candidates.json"):
+        assert (wdir / name).exists(), name
+    factor_report = json.loads((wdir / "holdout_factor_report.json").read_text())
+    row = factor_report["factors"][0]
+    assert row["passes"] and row["holdout_ic"] > 0.1 and row["long_short_mean"] > 0
+    assert {"turnover", "autocorr_lag_1", "autocorr_lag_24", "exposure_r2", "ic_lift_vs_random"} <= set(row)
+    gate = json.loads((wdir / "portfolio_gate.json").read_text())
+    assert gate["mode"] == gate_mode and gate["status"] == "passed"
+    assert set(gate["gates"]) == ({"rank", "lean"} if gate_mode == "both" else {gate_mode})
+
+    summary = json.loads((env["state"] / "workflow_summary.json").read_text())
+    assert summary["status"] == "passed" and (env["state"] / "workflow_summary.md").exists()
+    exported = json.loads(env["expressions"].read_text())["expressions"]
+    assert [r["expression"] for r in exported] == [GOOD]
+    assert {"hypothesis", "orthogonality_claim", "train_ic", "oos_ic", "val_ic", "holdout_ic", "neutralized_ic",
+            "exposure_r2", "turnover", "primary_family", "sign_agree", "origin"} <= set(exported[0])
+    assert exported[0]["origin"].startswith("agent:") and exported[0]["holdout_ic"] > 0.1
+
+    memory = json.loads((env["tmp"] / "artifacts" / "control_plane" / "factor_memory" / "factor_memory.json").read_text())
+    assert [c["expression"] for c in memory["factor_cards"] if c["gate_pass"]] == [GOOD]
+    assert BAD in [c["detail"]["expression"] for c in memory["failure_cards"]]
+    with sqlite3.connect(env["hub"]) as conn:
+        assert [r[0] for r in conn.execute("SELECT expression FROM factors")] == [GOOD]
+        assert conn.execute("SELECT count(*) FROM deployments WHERE name = 'mine_unit'").fetchone()[0] == 1
+
+
+def _install_lean(env: dict, monkeypatch: pytest.MonkeyPatch, *, status: str = "ok") -> None:
+    lean = env["bin"] / "lean"
+    lean.write_text(FAKE_LEAN.format(python=sys.executable), encoding="utf-8")
+    lean.chmod(0o755)
+
+    def compare(*, rank_artifact, lean_result, output=None, timeframe=None):
+        research, _ = research_metrics_from_artifact(rank_artifact, timeframe=timeframe)
+        lean_metrics = {**research, "ending_open_positions": 0.0}
+        report = {
+            "status": status, "lean": lean_metrics, "research": research,
+            "metrics": {f: {"status": "ok", "research": research.get(f), "lean": research.get(f)}
+                        for f in ("final_equity", "max_drawdown", "trades", "orders", "turnover")},
+        }
+        if output:
+            Path(output).write_text(json.dumps(report, default=str), encoding="utf-8")
+        return report
+
+    monkeypatch.setattr(mine_lean_gate.lean_bridge, "compare_results", compare)
+
+
+def test_workflow_both_gates_with_hermes_and_lean(env: dict, market: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_lean(env, monkeypatch)
+
+    passed = workflow.run_agentic_factor_workflow(_cfg(market, agent="hermes", portfolio_gate="both"), tag="unit",
+                                                  resume=False)
+
+    assert [c.expression for c in passed] == [GOOD]
+    _assert_published(env, gate_mode="both")
+    calls = _calls(env["log"])
+    assert len(calls) == 2 and {c["agent"] for c in calls} == {"hermes"} and calls[0]["argv"][0] == "chat"
+    assert (env["state"] / "iterations" / "loop_0001" / "agent_response.txt").read_text().startswith("Hermes HERMES_HOME=")
+
+
+# B4 --------------------------------------------------------------------------------------------
+
+def test_workflow_fails_closed_without_export(env: dict, market: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    # One agent round, then resume=True re-runs only the holdout stages for each failing portfolio gate.
+    cases = [
+        ("rank", {"lean_gate_min_final_equity": 10.0}, "portfolio_rank"),  # 10x in eight weeks: unreachable
+        ("both", {}, "portfolio_lean"),  # rank passes, LEAN binary missing
+        ("lean", {}, "portfolio_lean"),  # LEAN runs but its comparison fails
+    ]
+    for i, (gate_mode, overrides, failed) in enumerate(cases):
+        if i == 2:
+            _install_lean(env, monkeypatch, status="failed")
+        with pytest.raises(RuntimeError, match=failed):
+            workflow.run_agentic_factor_workflow(_cfg(market, portfolio_gate=gate_mode, **overrides), tag="unit",
+                                                 resume=i > 0)
+
+        summary = json.loads((env["state"] / "workflow_summary.json").read_text())
+        assert summary["status"] == "gate_failed" and failed in summary["failed_gates"]
+        gate = json.loads((env["state"] / "workflow" / "portfolio_gate.json").read_text())
+        assert gate["mode"] == gate_mode and gate["status"] == "failed"
+        assert failed.split("_", 1)[1] in gate["failed_gates"]
+        assert not env["expressions"].exists()
+        assert not env["hub"].exists() or sqlite3.connect(env["hub"]).execute(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'factors'").fetchone()[0] == 0
+    assert len(_calls(env["log"])) == 2  # loop 1 + repair, only in the first run
+
+
+# B5 --------------------------------------------------------------------------------------------
+
+def test_rank_gate_publishes_and_failure_memory_reaches_next_round_and_resume_skips_agent(
+    env: dict, market: dict,
+) -> None:
+    passed = workflow.run_agentic_factor_workflow(_cfg(market, rounds=2), tag="unit", resume=False)
+
+    assert [c.expression for c in passed] == [GOOD]
+    _assert_published(env, gate_mode="rank")
+    it = env["state"] / "iterations"
+    assert [(c["agent"], c["argv"], c["cwd"]) for c in _calls(env["log"])] == [
+        ("opencode", ["run", "-m"], str(it / "loop_0001")), ("opencode", ["run", "-m"], str(it / "loop_0001" / "repair")),
+        ("opencode", ["run", "-m"], str(it / "loop_0002"))]  # loop 1 + its repair turn + loop 2
+
+    ctx2 = json.loads((env["state"] / "iterations" / "loop_0002" / "context" / "prepare.json").read_text())
+    assert BAD in [a["expression"] for a in ctx2["avoid_examples"]]
+    assert GOOD in [p["expression"] for p in ctx2["pool"]]
+    assert BAD in (env["state"] / "iterations" / "loop_0002" / "prompt.md").read_text()
+
+    env["expressions"].unlink()
+    passed = workflow.run_agentic_factor_workflow(_cfg(market, rounds=2), tag="unit", resume=True)
+
+    assert [c.expression for c in passed] == [GOOD]
+    assert len(_calls(env["log"])) == 3  # both loops were checkpointed; no new agent turns
+    assert env["expressions"].exists()
+
+
+def test_legacy_checkpoint_without_new_fields_still_loads(env: dict) -> None:
+    env["state"].mkdir(parents=True)
+    (env["state"] / "latest.json").write_text(json.dumps({
+        "loop": 3, "survivors": [{"expression": "close", "origin": "seed", "train_ic": 0.1}], "all_evaluated": ["close"],
+    }), encoding="utf-8")
+    loop, survivors, evaluated = mining.load_state("unit")
+    assert loop == 3 and survivors[0].holdout_ic == 0.0 and survivors[0].hypothesis == "" and evaluated == {"close"}
