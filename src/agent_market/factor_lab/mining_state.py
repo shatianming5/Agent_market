@@ -136,6 +136,22 @@ class MiningConfig:
     lean_gate_risk_per_trade: float = 0.08
     lean_gate_leverage_cap: float = 5.0
     lean_gate_recompute_corr: bool = False
+    # Agentic factor workflow (workflow.py). Off for direct MiningConfig() use;
+    # the `mine` CLI turns it on unless --legacy-loop is passed.
+    workflow_mode: bool = False
+    agent: str = "auto"
+    agent_model: str = ""
+    opencode_mode: str = "cli"
+    hermes_provider: str = ""
+    hermes_reasoning_effort: str = ""
+    hermes_toolsets: str = "terminal,file"
+    hermes_yolo: bool = False
+    max_turns: int = 16
+    stale_timeout: float = 300.0
+    portfolio_gate: str = "both"
+    export_n: int = 30
+    export_corr_gate: float = 0.65
+    holdout_min_lift: float = 1.5
 
 
 @dataclass
@@ -170,6 +186,10 @@ class CandidateRecord:
     exposure_count: int = 0
     purify_mode: str = "off"
     eval_cache_key: str = ""
+    # Agentic workflow metadata (empty/zero for legacy-loop candidates).
+    hypothesis: str = ""
+    orthogonality_claim: str = ""
+    holdout_ic: float = 0.0
 
 
 FUTURES_LEAN_VENUES = {"okx", "bybit", "binance"}

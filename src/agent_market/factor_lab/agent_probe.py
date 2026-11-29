@@ -1,0 +1,264 @@
+"""Deterministic pre-holdout factor probe for external mining agents.
+
+Usage (from inside an agent loop directory)::
+
+    python -m agent_market.factor_lab.agent_probe --context context/prepare.json \
+        --expr "z(feature_a) - z(feature_b)" [--expr ...] [--candidates-file candidates.json]
+
+The probe only reads the pre-truncated panel named in ``prepare.json``. That
+panel ends before ``real_test3[0]`` minus the embargo and its forward labels are
+masked wherever they would look past the cut, so REAL_TEST3 cannot leak into
+agent search. Evaluation is always the locked TRAIN3 + VAL3/val_windows
+composite mode. The workflow re-runs this same code in-process; an agent's own
+claims about metrics are never trusted.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import sys
+from dataclasses import fields
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+
+import numpy as np
+import pandas as pd
+
+from agent_market.factor_memory import _repair_recipe_from_failure_reasons
+
+from . import mining
+from .cache import panel_fingerprint
+from .mining_state import MiningConfig
+
+PROBE_VERSION = "factor-agent-probe-v1"
+_TUPLE_FIELDS = {"train", "oos", "train3", "val3", "real_test3", "label_horizons"}
+# Probe reasons -> factor_memory repair-recipe vocabulary.
+_MEMORY_REASON = {
+    "low_feature_coverage": "nan_ratio",
+    "duplicate_corr": "corr_to_library",
+    "nonpositive_fitness": "turnover",
+}
+_EXPOSURE_HINTS = {
+    "high_exposure_r2": (
+        "Exposure model explains most of this factor (exposure_r2={exposure_r2:.2f}, "
+        "max_exposure_corr={max_exposure_corr:.2f}); residualize against market/volatility/"
+        "momentum (ret_24, ret_72, relative_strength_24) or use a driver outside the exposure set."
+    ),
+    "low_residual_ratio": (
+        "Only {residual_ic_ratio:.2f} of the clean IC survives neutralization; the signal is mostly "
+        "exposure beta. Replace the dominant price-momentum/volatility term with an orthogonal driver."
+    ),
+}
+# A candidate with a strong raw or residual signal that failed only these gates is worth one repair attempt.
+NEAR_MISS_REASONS = frozenset({"high_exposure_r2", "low_residual_ratio", "nonpositive_fitness"})
+
+
+def config_from_dict(raw: Mapping[str, Any]) -> MiningConfig:
+    allowed = {f.name for f in fields(MiningConfig)}
+    kwargs: Dict[str, Any] = {}
+    for key, value in raw.items():
+        if key not in allowed:
+            continue
+        if key in _TUPLE_FIELDS and isinstance(value, list):
+            value = tuple(value)
+        elif key == "val_windows" and isinstance(value, list):
+            value = tuple(tuple(w) for w in value)
+        kwargs[key] = value
+    return MiningConfig(**kwargs)
+
+
+def load_panel(path: str | Path) -> pd.DataFrame:
+    panel = pd.read_feather(path)
+    panel["date"] = pd.to_datetime(panel["date"], utc=True)
+    # Hash once so every probe (agent subprocess or workflow) shares one eval-cache key for this panel.
+    panel.attrs["factor_lab_panel_fingerprint"] = panel_fingerprint(panel)
+    return panel
+
+
+def pool_rank_cache(panel: pd.DataFrame, expressions: Iterable[str], cfg: MiningConfig) -> Dict[str, np.ndarray]:
+    cache: Dict[str, np.ndarray] = {}
+    for expr in expressions:
+        metrics = mining.eval_ic(panel, expr, cfg, return_oos_series=True)
+        if metrics.get("status") == "ok" and "oos_series" in metrics:
+            ranks = mining._series_to_ranks(np.asarray(metrics["oos_series"], dtype=np.float64))  # noqa: SLF001
+            if ranks is not None:
+                cache[expr] = ranks
+    return cache
+
+
+def repair_hints(reasons: Sequence[str], metrics: Mapping[str, Any]) -> Dict[str, List[str]]:
+    memory_reasons = sorted({_MEMORY_REASON.get(r, "gate_fail") for r in reasons})
+    recipe = _repair_recipe_from_failure_reasons(memory_reasons)
+    values = {k: float(metrics.get(k, 0.0) or 0.0) for k in ("exposure_r2", "max_exposure_corr", "residual_ic_ratio")}
+    for reason in reasons:
+        if reason in _EXPOSURE_HINTS:
+            recipe["mutation_hints"].append(_EXPOSURE_HINTS[reason].format(**values))
+    return recipe
+
+
+def _unique(items: Iterable[str]) -> List[str]:
+    out: List[str] = []
+    for item in items:
+        if item and item not in out:
+            out.append(item)
+    return out
+
+
+def probe_expression(
+    panel: pd.DataFrame,
+    expr: str,
+    cfg: MiningConfig,
+    *,
+    allowed_columns: set[str],
+    feature_stats: Mapping[str, Mapping[str, Any]],
+    pool_ranks: Mapping[str, np.ndarray],
+) -> Dict[str, Any]:
+    expr = str(expr or "").strip()
+    out: Dict[str, Any] = {
+        "expression": expr,
+        "passes": False,
+        "status": "invalid",
+        "family": mining.primary_family(expr) if expr else "",
+        "family_tags": list(mining.infer_family_tags(expr)) if expr else [],
+        "max_corr_to_pool": 0.0,
+        "collision_expression": "",
+        "near_miss": False,
+    }
+    try:
+        ast.parse(expr, mode="eval")
+    except SyntaxError as exc:
+        out.update(rejection_reasons=["invalid_expr"], detail=f"syntax error: {exc.msg}")
+        out["repair_hints"] = repair_hints(out["rejection_reasons"], {})
+        return out
+    reason, detail = mining._feature_rejection_detail(  # noqa: SLF001
+        expr, allowed_columns=allowed_columns, feature_stats=dict(feature_stats), cfg=cfg,
+    )
+    if reason:
+        out.update(rejection_reasons=[reason], detail=detail)
+        out["repair_hints"] = repair_hints([reason], {})
+        return out
+
+    metrics = mining.eval_ic(panel, expr, cfg, return_oos_series=True)
+    if metrics.get("status") != "ok":
+        out.update(rejection_reasons=["invalid_expr"], detail=str(metrics.get("error") or metrics.get("status")))
+        out["repair_hints"] = repair_hints(["invalid_expr"], {})
+        return out
+
+    ranks = mining._series_to_ranks(np.asarray(metrics.get("oos_series", []), dtype=np.float64))  # noqa: SLF001
+    max_corr, collision = 0.0, ""
+    if ranks is not None:
+        for other, other_ranks in pool_ranks.items():
+            if other == expr or len(other_ranks) != len(ranks):
+                continue
+            corr = abs(mining._rank_corr(ranks, other_ranks))  # noqa: SLF001
+            if np.isfinite(corr) and corr > max_corr:
+                max_corr, collision = float(corr), other
+
+    oos_ic = float(metrics.get("oos_ic", 0.0) or 0.0)
+    reasons = list(metrics.get("reject_reasons") or [])
+    if abs(oos_ic) < float(cfg.ic_gate):
+        reasons.append("low_neutralized_ic")
+    if int(metrics.get("sign_agree", 0) or 0) < mining._effective_purify_sign_gate(panel, cfg):  # noqa: SLF001
+        reasons.append("sign_instability")
+    if float(metrics.get("fitness", 0.0) or 0.0) <= 0.0:
+        reasons.append("nonpositive_fitness")
+    reasons += [
+        r for r in mining._pure_residual_rejection_reasons(metrics, cfg)  # noqa: SLF001
+        if r in {"low_residual_ratio", "high_exposure_r2"}
+    ]
+    if max_corr >= float(cfg.hard_corr_gate):
+        reasons.append("duplicate_corr")
+    reasons = _unique(reasons)
+
+    raw_ic = float(metrics.get("raw_ic", oos_ic) or 0.0)
+    out.update({
+        "status": "ok",
+        "passes": not reasons,
+        "train_ic": float(metrics.get("train_ic", 0.0) or 0.0),
+        "oos_ic": oos_ic,
+        "val_ic": oos_ic,
+        "raw_ic": raw_ic,
+        "clean_ic": float(metrics.get("clean_ic", 0.0) or 0.0),
+        "neutralized_ic": float(metrics.get("neutralized_ic", 0.0) or 0.0),
+        "residual_ic_ratio": float(metrics.get("residual_ic_ratio", 0.0) or 0.0),
+        "exposure_r2": float(metrics.get("exposure_r2", 0.0) or 0.0),
+        "max_exposure_corr": float(metrics.get("max_exposure_corr", 0.0) or 0.0),
+        "exposure_count": int(metrics.get("exposure_count", 0) or 0),
+        "sign_agree": int(metrics.get("sign_agree", 0) or 0),
+        "n_pairs": int(metrics.get("n_pairs", 0) or 0),
+        "turnover": float(metrics.get("turnover", 0.0) or 0.0),
+        "xs_ic": float(metrics.get("xs_ic", 0.0) or 0.0),
+        "cost_mult": float(metrics.get("cost_mult", 1.0) or 1.0),
+        "fitness": float(metrics.get("fitness", 0.0) or 0.0),
+        "max_corr_to_pool": max_corr,
+        "collision_expression": collision,
+        "rejection_reasons": reasons,
+        "repair_hints": repair_hints(reasons, metrics),
+        "near_miss": bool(reasons) and max(abs(raw_ic), abs(oos_ic)) >= float(cfg.ic_gate)
+        and set(reasons) <= NEAR_MISS_REASONS,
+    })
+    return out
+
+
+class Prober:
+    """Loads a prepare.json context once and probes expressions against it."""
+
+    def __init__(self, context: Mapping[str, Any], *, panel: Optional[pd.DataFrame] = None,
+                 cfg: Optional[MiningConfig] = None) -> None:
+        self.context = dict(context)
+        self.cfg = cfg or config_from_dict(self.context["config"])
+        self.panel = panel if panel is not None else load_panel(self.context["panel_path"])
+        self.allowed_columns = set(self.context.get("allowed_columns") or [])
+        self.feature_stats = dict(self.context.get("feature_stats") or {})
+        pool = [str(row.get("expression") or "") for row in self.context.get("pool") or []]
+        self.pool_ranks = pool_rank_cache(self.panel, [p for p in pool if p], self.cfg)
+
+    def probe(self, expr: str) -> Dict[str, Any]:
+        return probe_expression(
+            self.panel, expr, self.cfg,
+            allowed_columns=self.allowed_columns,
+            feature_stats=self.feature_stats,
+            pool_ranks=self.pool_ranks,
+        )
+
+
+def _expressions_from_file(path: str) -> List[str]:
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    rows = payload.get("candidates", []) if isinstance(payload, Mapping) else payload
+    return [str(r.get("expression") if isinstance(r, Mapping) else r) for r in rows]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="python -m agent_market.factor_lab.agent_probe",
+        description="Probe factor expressions on the pre-holdout panel (TRAIN3 + VAL3 composite; REAL_TEST3 is never loaded).",
+    )
+    p.add_argument("--context", required=True, help="loop context/prepare.json written by the agentic mining workflow")
+    p.add_argument("--expr", action="append", default=[], help="factor expression to probe (repeatable)")
+    p.add_argument("--candidates-file", default=None,
+                   help='JSON file with {"candidates": [{"expression": ...}]} to probe as well')
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    exprs = list(args.expr)
+    if args.candidates_file:
+        exprs += _expressions_from_file(args.candidates_file)
+    if not exprs:
+        print("agent_probe: pass at least one --expr or --candidates-file", file=sys.stderr)
+        return 2
+    context = json.loads(Path(args.context).read_text(encoding="utf-8"))
+    prober = Prober(context)
+    payload = {
+        "version": PROBE_VERSION,
+        "panel_max_date": str(prober.panel["date"].max()),
+        "results": [prober.probe(e) for e in exprs],
+    }
+    print(json.dumps(payload, indent=2, default=float))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
