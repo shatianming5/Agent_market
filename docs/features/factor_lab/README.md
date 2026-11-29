@@ -8,7 +8,7 @@ Factor Lab 是 crypto / Freqtrade 研究方向的统一 CLI，覆盖数据下载
 
 | 位置 | 用途 |
 |---|---|
-| `scripts/factor_lab.py` | 统一 CLI |
+| `scripts/factor_lab.py` | 统一 CLI（实现在 `src/agent_market/factor_lab/cli/`） |
 | `src/agent_market/factor_lab/` | 研究核心模块 |
 | `user_data/freqai_expressions*.json` | 因子表达式库 |
 | `artifacts/factor_lab/` | Factor Lab 状态和中间产物 |
