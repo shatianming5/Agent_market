@@ -434,6 +434,96 @@ def resolve_consensus_brake(
     raise TypeError(f"unsupported consensus_brake payload: {type(payload).__name__}")
 
 
+def _apply_panel_consensus_brake(
+    signals: pd.DataFrame,
+    brake_or_path: RiskBrakeDecision | Mapping[str, Any] | str | Path | None,
+    *,
+    timeframe: str,
+    base_net_cap: float,
+) -> Tuple[pd.DataFrame, Optional[Dict[str, Any]]]:
+    """Apply either a static consensus brake or a time-series causal ``history`` brake log."""
+    if brake_or_path is None or brake_or_path == "" or signals.empty:
+        return signals, None
+    raw_payload: Any = brake_or_path
+    if isinstance(brake_or_path, (str, Path)):
+        path = repo_paths.resolve_repo_path(str(brake_or_path))
+        if not path.exists():
+            return signals, None
+        raw_payload = json.loads(path.read_text(encoding="utf-8-sig"))
+
+    if isinstance(raw_payload, Mapping) and isinstance(raw_payload.get("history"), list) and raw_payload["history"]:
+        entries: List[Tuple[pd.Timestamp, Any]] = []
+        for item in raw_payload["history"]:
+            if not isinstance(item, Mapping) or not item.get("timestamp"):
+                continue
+            ts = pd.Timestamp(item["timestamp"])
+            ts_utc = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+            entry_brake = resolve_consensus_brake(item.get("brake") if "brake" in item else item)
+            if entry_brake is not None:
+                entries.append((ts_utc, entry_brake))
+        entries.sort(key=lambda pair: pair[0])
+        if entries:
+            tf_delta = pd.Timedelta(minutes=timeframe_minutes(normalize_timeframe(timeframe)))
+            out = signals.copy()
+            out["date"] = pd.to_datetime(out["date"], utc=True).dt.as_unit("ns")
+            clamped_bars = adv_total = active_brake_bars = 0
+            before_nets: List[float] = []
+            after_nets: List[float] = []
+            for bar_dt, idx in out.groupby("date", sort=True).groups.items():
+                bar_close = pd.Timestamp(bar_dt) + tf_delta
+                matched = None
+                for snap_ts, snap_brake in entries:
+                    if snap_ts <= bar_close:
+                        matched = snap_brake
+                    else:
+                        break
+                sub = out.loc[idx]
+                before_net = float(pd.to_numeric(sub["rp_target_weight"], errors="coerce").fillna(0.0).sum())
+                before_nets.append(before_net)
+                if matched is None:
+                    after_nets.append(before_net)
+                    continue
+                active_brake_bars += 1
+                sub_adj, sub_rep = apply_consensus_brake_to_signals(
+                    sub,
+                    matched,
+                    base_net_cap=float(base_net_cap),
+                    weight_col="rp_target_weight",
+                )
+                assert isinstance(sub_adj, pd.DataFrame)
+                out.loc[idx, "rp_target_weight"] = sub_adj["rp_target_weight"].to_numpy()
+                if "rp_side" in out.columns and "rp_side" in sub_adj.columns:
+                    out.loc[idx, "rp_side"] = sub_adj["rp_side"].to_numpy()
+                after_nets.append(float(pd.to_numeric(sub_adj["rp_target_weight"], errors="coerce").fillna(0.0).sum()))
+                clamped_bars += int(sub_rep.get("clamped_bars", 0))
+                adv_total += int(sub_rep.get("adverse_capped_rows", 0))
+            n = len(before_nets)
+            return out, {
+                "mode": "causal_history",
+                "history_entries": len(entries),
+                "active_brake_bars": active_brake_bars,
+                "total_bars": n,
+                "clamped_bars": clamped_bars,
+                "adverse_capped_rows": adv_total,
+                "before_avg_net": float(sum(before_nets) / n) if n else 0.0,
+                "after_avg_net": float(sum(after_nets) / n) if n else 0.0,
+                "before_max_abs_net": float(max((abs(x) for x in before_nets), default=0.0)),
+                "after_max_abs_net": float(max((abs(x) for x in after_nets), default=0.0)),
+            }
+
+    resolved_brake = resolve_consensus_brake(raw_payload)
+    if resolved_brake is None:
+        return signals, None
+    clamped_df, brake_summary = apply_consensus_brake_to_signals(
+        signals,
+        resolved_brake,
+        base_net_cap=float(base_net_cap),
+        weight_col="rp_target_weight",
+    )
+    assert isinstance(clamped_df, pd.DataFrame)
+    return clamped_df, brake_summary
+
+
 def _apply_panel_lsr_crowding(
     signals: pd.DataFrame,
     feature_panel: pd.DataFrame,
@@ -538,17 +628,12 @@ def evaluate_live_rank_panel(
             damp_factor=float(lsr_crowding_damp),
         )
 
-    brake_summary: Optional[Dict[str, Any]] = None
-    resolved_brake = resolve_consensus_brake(consensus_brake)
-    if resolved_brake is not None:
-        clamped_df, brake_summary = apply_consensus_brake_to_signals(
-            signals,
-            resolved_brake,
-            base_net_cap=float(risk_cfg.net_cap),
-            weight_col="rp_target_weight",
-        )
-        assert isinstance(clamped_df, pd.DataFrame)
-        signals = clamped_df
+    signals, brake_summary = _apply_panel_consensus_brake(
+        signals,
+        consensus_brake,
+        timeframe=tf,
+        base_net_cap=float(risk_cfg.net_cap),
+    )
 
     report = {
         "timeframe": tf,

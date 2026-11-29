@@ -388,6 +388,7 @@ def test_shadow_step_incremental_idempotence_and_zero_drift_reconcile(
     t_end = fx["dates"][51].isoformat()
 
     monkeypatch.delenv("COINGLASS_API_KEY", raising=False)
+    monkeypatch.setattr("agent_market.factor_lab.coinglass_client._read_dotenv", lambda _p: {})
     step1 = run_shadow_step(
         shadow_id="unit_shadow",
         ft_config=fx["cfg_path"],
@@ -407,9 +408,11 @@ def test_shadow_step_incremental_idempotence_and_zero_drift_reconcile(
         score_threshold=0.0,
         apply_lsr_crowding=True,
         refresh_lsr=True,
+        refresh_consensus_brake=True,
         shadow_root=shadow_root,
     )
     assert step1["refresh"]["lsr"] == "skipped_missing_api_key"
+    assert step1["refresh"]["consensus_brake"] == "skipped_missing_api_key"
     assert step1["new_bars_evaluated"] == 6
     assert step1["total_bars_tracked"] == 6
 
@@ -566,3 +569,187 @@ def test_shadow_step_holds_back_incomplete_leading_bar_and_preserves_overlays(
     assert rec["reconciled"] is True
     assert rec["drift"]["equity_drift_usd"] == pytest.approx(0.0, abs=1e-6)
     assert rec["drift"]["position_match_rate"] == pytest.approx(1.0)
+
+
+def test_arm3_16coin_config_defaults_causal_brake_history_and_funding_snap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_market.factor_lab.rank_portfolio_models import snap_funding_timestamp
+
+    # 1. Production 16-coin Arm 3 config & factor spec sanity
+    prod_cfg = assert_zero_key_dry_run_config(DEFAULT_SHADOW_CONFIG)
+    wl = prod_cfg["exchange"]["pair_whitelist"]
+    assert len(wl) == 16
+    scfg = prod_cfg["factor_lab_shadow"]
+    assert scfg["rebalance_hours"] == 8
+    assert scfg["score_threshold"] == pytest.approx(1.1)
+    assert scfg["leverage_cap"] == pytest.approx(3.0)
+    assert scfg["apply_lsr_crowding"] is True
+    factors, meta = load_live_selected_factors(selected_factors_file=scfg["selected_factors_file"])
+    assert len(factors) == 1
+    assert factors[0].name == "vol_adj_trend_42"
+    assert meta["count"] == 1
+
+    # 2. Gate +1s funding timestamp snapping
+    assert snap_funding_timestamp("2026-11-29T08:00:01Z") == pd.Timestamp("2026-11-29T08:00:00Z")
+    assert snap_funding_timestamp("2026-11-29T15:59:58Z") == pd.Timestamp("2026-11-29T16:00:00Z")
+    assert snap_funding_timestamp("2026-11-29T09:00:00Z") == pd.Timestamp("2026-11-29T09:00:00Z")
+
+    # 3. Config-driven defaults + score_threshold/leverage_cap plumbing + causal brake history + --reset
+    fx = _make_synthetic_fixture(tmp_path, timeframe="1h", n_bars=56)
+    monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(fx["udir"]))
+    # Stamp funding rows with +1s Gate-style jitter and distinct rate so snapping is exercised
+    for pair in fx["pairs"]:
+        sym = pair.split("/")[0]
+        pf = fx["fund_dir"] / f"{sym}_USDT-funding.feather"
+        fdf = pd.read_feather(pf)
+        fdf["date"] = pd.to_datetime(fdf["date"], utc=True) + pd.Timedelta(seconds=1)
+        fdf["funding_rate"] = 0.0005
+        fdf.to_feather(pf)
+
+    brake_path = tmp_path / "causal_brake.json"
+    cfg_obj = json.loads(fx["cfg_path"].read_text(encoding="utf-8"))
+    cfg_obj["factor_lab_shadow"] = {
+        "expressions_file": str(fx["expr_path"]),
+        "cg_dir": str(fx["cg_dir"]),
+        "lsr_dir": str(fx["lsr_dir"]),
+        "funding_dir": str(fx["fund_dir"]),
+        "rebalance_hours": 2,
+        "side_mode": "both",
+        "top_k": 1,
+        "gross_cap": 1.2,
+        "net_cap": 1.0,
+        "single_pair_cap": 0.6,
+        "leverage_cap": 3.0,
+        "edge_mode": "off",
+        "score_threshold": 1.1,
+        "apply_lsr_crowding": True,
+        "lsr_crowding_damp": 0.5,
+        "consensus_brake_file": str(brake_path),
+    }
+    fx["cfg_path"].write_text(json.dumps(cfg_obj, indent=2), encoding="utf-8")
+
+    shadow_root = tmp_path / "arm3_cfg_shadow"
+    t_start = fx["dates"][42].isoformat()
+    t_mid = fx["dates"][48].isoformat()
+    t_end = fx["dates"][55].isoformat()
+
+    # Step 1: no brake file yet -> unbraked, using purely config-driven factor_lab_shadow defaults
+    s1 = run_shadow_step(
+        shadow_id="cfg_driven",
+        ft_config=fx["cfg_path"],
+        trading_start=t_start,
+        as_of=t_mid,
+        shadow_root=shadow_root,
+    )
+    assert s1["risk_config"]["min_abs_score_z"] == pytest.approx(1.1)
+    assert s1["risk_config"]["leverage_cap"] == pytest.approx(3.0)
+    assert s1["apply_lsr_crowding"] is True
+
+    # Write causal brake history entry AFTER t_mid close (t_mid + 1h + 5m) so bars <= t_mid stay unbraked,
+    # while bars >= dates[49] (close = dates[49] + 1h >= dates[48] + 1h05m? dates[49]+1h = dates[50], so >= dates[49]) get braked!
+    snap_after_mid = (fx["dates"][48] + pd.Timedelta(hours=1, minutes=5)).isoformat()
+    brake_path.write_text(
+        json.dumps(
+            {
+                "updated_at": snap_after_mid,
+                "brake": {"max_net_long_scale": 0.35, "max_net_short_scale": 0.40},
+                "history": [
+                    {
+                        "timestamp": snap_after_mid,
+                        "brake": {"max_net_long_scale": 0.35, "max_net_short_scale": 0.40},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    s2 = run_shadow_step(
+        shadow_id="cfg_driven",
+        ft_config=fx["cfg_path"],
+        as_of=t_end,
+        shadow_root=shadow_root,
+    )
+    assert s2["new_bars_evaluated"] == 7
+
+    rec = reconcile_shadow_vs_backtest("cfg_driven", tolerance_usd=0.01, shadow_root=shadow_root)
+    assert rec["reconciled"] is True
+    assert rec["drift"]["equity_drift_usd"] == pytest.approx(0.0, abs=1e-6)
+    assert rec["drift"]["position_match_rate"] == pytest.approx(1.0)
+    assert rec["batch_eval_report"]["consensus_brake"]["mode"] == "causal_history"
+
+    # Mutating pair_whitelist without --reset must fail loudly, then succeed cleanly with reset=True
+    cfg_obj["exchange"]["pair_whitelist"] = ["BTC/USDT:USDT", "ETH/USDT:USDT"]
+    fx["cfg_path"].write_text(json.dumps(cfg_obj, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="--reset"):
+        run_shadow_step(shadow_id="cfg_driven", ft_config=fx["cfg_path"], as_of=t_end, shadow_root=shadow_root)
+
+    s_reset = run_shadow_step(
+        shadow_id="cfg_driven",
+        ft_config=fx["cfg_path"],
+        trading_start=t_start,
+        as_of=t_end,
+        reset=True,
+        shadow_root=shadow_root,
+    )
+    assert s_reset["pairs"] == ["BTC/USDT", "ETH/USDT"]
+
+    # 4. download_okx_futures preserves older local history across narrow tail refreshes and drops confirm=="0"
+    from agent_market.factor_lab import data as data_mod
+
+    okx_tmp = tmp_path / "okx_preserve"
+    okx_tmp.mkdir()
+    early_dates = pd.date_range("2026-06-15 04:00:00", periods=4, freq="4h", tz="UTC")
+    early_df = pd.DataFrame(
+        {
+            "date": early_dates,
+            "open": [100.0, 101.0, 102.0, 103.0],
+            "high": [101.0, 102.0, 103.0, 104.0],
+            "low": [99.0, 100.0, 101.0, 102.0],
+            "close": [100.5, 101.5, 102.5, 103.5],
+            "volume": [10.0, 11.0, 12.0, 13.0],
+        }
+    )
+    early_df.to_feather(okx_tmp / "BTC_USDT_USDT-4h-futures.feather")
+
+    t_closed_ms = int(pd.Timestamp("2026-10-20 00:00:00Z").value // 1_000_000)
+    t_unclosed_ms = int(pd.Timestamp("2026-10-20 04:00:00Z").value // 1_000_000)
+
+    class _FakeOKXResp:
+        status_code = 200
+        def raise_for_status(self) -> None: pass
+        def json(self) -> dict:
+            return {
+                "code": "0",
+                "data": [
+                    [str(t_unclosed_ms), "111", "112", "110", "111.5", "20", "0", "0", "0"],
+                    [str(t_closed_ms), "110", "111", "109", "110.5", "19", "0", "0", "1"],
+                ],
+            }
+
+    class _FakeOKXSession:
+        headers: dict = {}
+        calls: int = 0
+        def get(self, *args: Any, **kwargs: Any) -> Any:
+            self.calls += 1
+            if self.calls == 1:
+                return _FakeOKXResp()
+            r = _FakeOKXResp()
+            r.json = lambda: {"code": "0", "data": []}  # type: ignore[method-assign]
+            return r
+
+    monkeypatch.setattr("agent_market.factor_lab.data.requests.Session", _FakeOKXSession)
+    counts = data_mod.download_okx_futures(
+        start="2026-10-15",
+        end="2026-10-21",
+        pairs=["BTC/USDT"],
+        timeframe="4h",
+        sleep_s=0.0,
+        data_dir=okx_tmp,
+        prepare_auxiliary_files=False,
+    )
+    merged_okx = pd.read_feather(okx_tmp / "BTC_USDT_USDT-4h-futures.feather")
+    assert counts["BTC/USDT"] == 5  # 4 preserved June rows + 1 confirmed Oct row (confirm=="0" dropped!)
+    assert merged_okx["date"].min() == pd.Timestamp("2026-06-15 04:00:00Z")
+    assert merged_okx["date"].max() == pd.Timestamp("2026-10-20 00:00:00Z")

@@ -572,33 +572,48 @@ def download_okx_futures(
             bar_ms=bar_ms,
             pair_start_dates=pair_start_dates,
         )
+        now_utc = pd.Timestamp.now(tz="UTC")
+        bar_delta = pd.Timedelta(milliseconds=int(bar_ms))
+        effective_end = min(pd.Timestamp(end, tz="UTC"), now_utc.floor(bar_delta))
         existing = None
         if out.exists():
             try:
-                existing = _normalize_ohlcv_frame(pd.read_feather(out), start=start, end=end)
+                existing = _normalize_ohlcv_frame(pd.read_feather(out), start="1970-01-01", end="2100-01-01")
+                if not existing.empty:
+                    existing = existing.loc[existing["date"] + bar_delta <= now_utc].reset_index(drop=True)
             except Exception:
                 existing = None
         if existing is not None and not existing.empty:
             max_dt = existing["date"].max()
             min_dt = existing["date"].min()
+            has_gaps = _has_regular_bar_gaps(existing, bar_ms=bar_ms)
             if (
-                min_dt <= pd.Timestamp(pair_start_ms, unit="ms", tz="UTC") + pd.Timedelta(milliseconds=bar_ms)
-                and max_dt >= pd.Timestamp(end, tz="UTC") - pd.Timedelta(milliseconds=bar_ms)
+                not has_gaps
+                and min_dt <= pd.Timestamp(pair_start_ms, unit="ms", tz="UTC") + bar_delta
+                and max_dt >= effective_end - bar_delta
             ):
+                _write_feather_atomic(existing, out)
                 results[pair] = int(existing.shape[0])
                 print(f"[{sym} {timeframe}] already complete: {len(existing):,} bars")
                 continue
+            fetch_floor_ms = (
+                max(pair_start_ms, int(max_dt.value // 1_000_000) - 2 * int(bar_ms))
+                if (not has_gaps and min_dt <= pd.Timestamp(pair_start_ms, unit="ms", tz="UTC") + bar_delta)
+                else pair_start_ms
+            )
+        else:
+            fetch_floor_ms = pair_start_ms
 
         print(f"[{sym} {timeframe}] {inst_id}", flush=True)
         all_rows = {}
         cursor = end_ms
         last_log = time.time()
-        while cursor > pair_start_ms:
+        while cursor > fetch_floor_ms:
             try:
                 r = session.get(
                     "https://www.okx.com/api/v5/market/history-candles",
                     params={"instId": inst_id, "bar": bar, "limit": 300,
-                            "before": str(pair_start_ms), "after": str(cursor)},
+                            "before": str(fetch_floor_ms), "after": str(cursor)},
                     timeout=20,
                 )
                 r.raise_for_status()
@@ -610,8 +625,10 @@ def download_okx_futures(
                 if not items:
                     break
                 for row in items:
+                    if len(row) >= 9 and str(row[8]) == "0":
+                        continue
                     ts = int(row[0])
-                    if start_ms <= ts < end_ms:
+                    if start_ms <= ts < end_ms and ts + int(bar_ms) <= int(now_utc.value // 1_000_000):
                         all_rows[ts] = row
                 oldest = min(int(r[0]) for r in items)
                 cursor = oldest if oldest < cursor else (cursor - bar_ms)
@@ -641,7 +658,7 @@ def download_okx_futures(
             df[c] = pd.to_numeric(df[c], errors="coerce")
         df = _normalize_ohlcv_frame(df, start=start, end=end)
         if existing is not None and not existing.empty:
-            df = _normalize_ohlcv_frame(pd.concat([existing, df], ignore_index=True), start=start, end=end)
+            df = _normalize_ohlcv_frame(pd.concat([existing, df], ignore_index=True), start="1970-01-01", end="2100-01-01")
         _write_feather_atomic(df, out)
         results[pair] = int(len(df))
         if df.empty:
@@ -1068,11 +1085,12 @@ def download_funding(
 
         if not all_rows:
             results[pair] = 0; continue
+        from .rank_portfolio_models import snap_funding_timestamp
         df = pd.DataFrame(
             [{"ts": t, "funding_rate": all_rows[t]} for t in sorted(all_rows.keys())]
         )
-        df["date"] = pd.to_datetime(df["ts"], unit="s", utc=True)
-        df = df[["date", "funding_rate"]].reset_index(drop=True)
+        df["date"] = pd.to_datetime(df["ts"], unit="s", utc=True).map(snap_funding_timestamp)
+        df = df[["date", "funding_rate"]].drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
         df.to_feather(out)
         results[pair] = len(df)
         print(f"    {len(df)} rows")

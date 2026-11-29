@@ -27,8 +27,12 @@ def cmd_shadow_step(args) -> None:
         trading_start=args.trading_start,
         as_of=args.as_of,
         max_new_bars=args.max_new_bars,
+        reset=args.reset,
         refresh_ohlcv=args.refresh_ohlcv,
         refresh_lsr=args.refresh_lsr,
+        refresh_consensus_brake=args.refresh_consensus_brake,
+        consensus_symbols=args.consensus_symbols,
+        consensus_anchor_symbol=args.consensus_anchor_symbol,
         apply_lsr_crowding=args.lsr_crowding_filter,
         lsr_crowding_damp=args.lsr_crowding_damp,
         consensus_brake_file=args.consensus_brake_file,
@@ -79,8 +83,12 @@ def add_shadow_parsers(sub) -> None:
     ss.add_argument("--trading-start", default=None, help="UTC start timestamp/date for shadow tracking")
     ss.add_argument("--as-of", default=None, help="optional UTC cutoff timestamp for deterministic replay/step")
     ss.add_argument("--max-new-bars", type=int, default=None)
+    ss.add_argument("--reset", action="store_true", help="reset persisted shadow state/signals/orders before running")
     ss.add_argument("--refresh-ohlcv", action="store_true", help="fetch latest closed public OKX futures candles first")
     ss.add_argument("--refresh-lsr", action="store_true", help="collect fresh LSR batch snapshot when COINGLASS_API_KEY is set")
+    ss.add_argument("--refresh-consensus-brake", action="store_true", help="fetch & append causal Layer 3 KOL consensus brake snapshot")
+    ss.add_argument("--consensus-symbols", default=None, help="comma-separated symbols for consensus-brake refresh")
+    ss.add_argument("--consensus-anchor-symbol", default=None, help="anchor symbol for macro risk brake (default: BTC)")
     ss.add_argument("--lsr-crowding-filter", action="store_true", default=None)
     ss.add_argument("--lsr-crowding-damp", type=float, default=None)
     ss.add_argument("--consensus-brake-file", default=None, help="optional Layer 3 consensus brake JSON path")

@@ -1,0 +1,18 @@
+{
+  "version": "lowfreq_16coin_arm3_frozen_v1",
+  "description": "16-coin 4h smoothed volatility-adjusted trend factor (Arm 3 holdout winner; 8h rebalance, |z|>=1.1, top_k=2, gross_cap=1.5, single_pair_cap=0.5, leverage_cap=3.0)",
+  "factors": [
+    {
+      "name": "vol_adj_trend_42",
+      "expression": "ema(pct_change(close, 6), 18) / (roll_std(pct_change(close, 1), 42) + 1e-9)",
+      "direction": 1.0,
+      "weight": 1.0,
+      "ensemble_score": 0.027498776667951638,
+      "neutralized_ic": 0.027498776667951638,
+      "oos_ic": 0.027498776667951638,
+      "residual_ic_ratio": 1.0,
+      "sign_agree": 6,
+      "primary_family": "volatility"
+    }
+  ]
+}

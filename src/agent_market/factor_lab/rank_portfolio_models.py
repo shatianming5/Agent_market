@@ -19,6 +19,14 @@ ALLOWED_LEVERAGES = (10, 8, 5, 3, 2, 1)
 FUTURES_VENUES = {"okx", "bybit", "binance"}
 
 
+def snap_funding_timestamp(ts: Any, *, max_drift_sec: float = 300.0) -> pd.Timestamp:
+    """Snap near-boundary funding timestamps (e.g. Gate.io 08:00:01Z) to exact 8h UTC instants."""
+    t = pd.Timestamp(ts)
+    t = t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+    snapped = t.round("8h")
+    return snapped if abs((t - snapped).total_seconds()) <= float(max_drift_sec) else t
+
+
 @dataclass
 class RiskConfig:
     profile: str = RISK_PROFILE_AGGRESSIVE

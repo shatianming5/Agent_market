@@ -7,13 +7,14 @@ against an independent full-window batch ``factor_pnl.simulate_dollar_ledger`` b
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -22,17 +23,21 @@ import pandas as pd
 from agent_market import paths as repo_paths
 from agent_market.freqtrade_preflight import assert_raw_ohlcv
 
-from . import data as data_mod
+from . import consensus_overlay, data as data_mod
 from .coinglass_client import CoinglassClient
 from .factor_pnl import simulate_dollar_ledger
 from .live_evaluator import (
     evaluate_live_rank_panel,
     load_live_selected_factors,
-    resolve_consensus_brake,
 )
 from .lsr_collector import collect_lsr_batch_snapshot
 from .paths import FUNDING_DIR
-from .rank_portfolio_models import RISK_PROFILE_AGGRESSIVE, RiskConfig, _normalize_pair
+from .rank_portfolio_models import (
+    RISK_PROFILE_AGGRESSIVE,
+    RiskConfig,
+    _normalize_pair,
+    snap_funding_timestamp,
+)
 from .rank_portfolio_signals import _market_data_path
 from .timeframes import normalize_timeframe
 
@@ -242,7 +247,7 @@ def _load_shadow_funding_panel(
             df = pd.read_feather(pf)
             df["date"] = pd.to_datetime(df["date"], utc=True)
             for ts, rate in zip(df["date"], df["funding_rate"]):
-                panel[(norm, pd.Timestamp(ts))] = float(rate)
+                panel[(norm, snap_funding_timestamp(ts))] = float(rate)
         except Exception:
             continue
     return panel
@@ -278,8 +283,12 @@ def run_shadow_step(
     trading_start: Optional[str] = None,
     as_of: Optional[str] = None,
     max_new_bars: Optional[int] = None,
+    reset: bool = False,
     refresh_ohlcv: bool = False,
     refresh_lsr: bool = False,
+    refresh_consensus_brake: bool = False,
+    consensus_symbols: Optional[str] = None,
+    consensus_anchor_symbol: Optional[str] = None,
     apply_lsr_crowding: Optional[bool] = None,
     lsr_crowding_damp: Optional[float] = None,
     consensus_brake_file: Optional[str | Path] = None,
@@ -320,39 +329,67 @@ def run_shadow_step(
     state_path = out_dir / "shadow_state.json"
     sig_path = out_dir / "shadow_signals.feather"
     orders_path = out_dir / "shadow_orders.jsonl"
+    shadow_cfg = cfg_payload.get("factor_lab_shadow") if isinstance(cfg_payload.get("factor_lab_shadow"), Mapping) else {}
+
+    if reset:
+        for p_clean in (state_path, sig_path, orders_path, out_dir / "consensus_brake.json"):
+            if p_clean.exists():
+                p_clean.unlink()
+
     prev_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else None
-    eff_cg_dir = str(cg_dir) if cg_dir is not None else (prev_state.get("cg_dir") if prev_state else None)
-    eff_lsr_dir = str(lsr_dir) if lsr_dir is not None else (prev_state.get("lsr_dir") if prev_state else None)
-    eff_funding_dir = str(funding_dir) if funding_dir is not None else (prev_state.get("funding_dir") if prev_state else None)
+    if prev_state is not None and pairs is None and set(prev_state.get("pairs") or ()) != set(pair_list):
+        raise ValueError(
+            f"shadow_id={shadow_id!r} persisted pairs {prev_state.get('pairs')} differ from config pairs {pair_list}; "
+            "pass --reset (or a new --shadow-id) to start a clean shadow book"
+        )
+    eff_cg_dir = str(cg_dir) if cg_dir is not None else (prev_state.get("cg_dir") if prev_state else shadow_cfg.get("cg_dir"))
+    eff_lsr_dir = str(lsr_dir) if lsr_dir is not None else (prev_state.get("lsr_dir") if prev_state else shadow_cfg.get("lsr_dir"))
+    eff_funding_dir = (
+        str(funding_dir) if funding_dir is not None else (prev_state.get("funding_dir") if prev_state else shadow_cfg.get("funding_dir"))
+    )
     eff_apply_crowding = (
         bool(apply_lsr_crowding)
         if apply_lsr_crowding is not None
-        else (bool(prev_state.get("apply_lsr_crowding", False)) if prev_state else False)
+        else (
+            bool(prev_state.get("apply_lsr_crowding", False))
+            if prev_state
+            else bool(shadow_cfg.get("apply_lsr_crowding", False))
+        )
     )
     eff_crowding_damp = (
         float(lsr_crowding_damp)
         if lsr_crowding_damp is not None
-        else (float(prev_state.get("lsr_crowding_damp", 0.5)) if prev_state else 0.5)
+        else (
+            float(prev_state.get("lsr_crowding_damp", 0.5))
+            if prev_state
+            else float(shadow_cfg.get("lsr_crowding_damp", 0.5))
+        )
     )
+    cfg_brake_default = shadow_cfg.get("consensus_brake_file")
     eff_brake_file = (
         str(consensus_brake_file)
         if consensus_brake_file is not None
-        else (prev_state.get("consensus_brake_file") if prev_state else None)
+        else (
+            prev_state.get("consensus_brake_file")
+            if prev_state
+            else (str(cfg_brake_default) if cfg_brake_default else None)
+        )
     )
 
-    refresh_report: Dict[str, Any] = {"ohlcv": "skipped", "lsr": "skipped"}
+    refresh_report: Dict[str, Any] = {"ohlcv": "skipped", "lsr": "skipped", "consensus_brake": "skipped"}
     if refresh_ohlcv:
         now_utc = datetime.now(timezone.utc)
         start_dl = (now_utc - timedelta(days=45)).strftime("%Y-%m-%d")
         end_dl = (now_utc + timedelta(days=1)).strftime("%Y-%m-%d")
         if venue == "okx":
-            dl_counts = data_mod.download_okx_futures(
-                start=start_dl,
-                end=end_dl,
-                pairs=pair_list,
-                timeframe=tf,
-                data_dir=resolved_data_dir or data_mod.OKX_FUTURES_DIR,
-            )
+            with redirect_stdout(sys.stderr):
+                dl_counts = data_mod.download_okx_futures(
+                    start=start_dl,
+                    end=end_dl,
+                    pairs=pair_list,
+                    timeframe=tf,
+                    data_dir=resolved_data_dir or data_mod.OKX_FUTURES_DIR,
+                )
             refresh_report["ohlcv"] = dl_counts
         else:
             refresh_report["ohlcv"] = f"unsupported_live_refresh_venue:{venue}"
@@ -364,6 +401,43 @@ def run_shadow_step(
         except (ValueError, RuntimeError) as exc:
             if "COINGLASS_API_KEY" in str(exc):
                 refresh_report["lsr"] = "skipped_missing_api_key"
+            else:
+                raise
+
+    if refresh_consensus_brake:
+        try:
+            client = CoinglassClient()
+            syms = consensus_symbols or str(shadow_cfg.get("consensus_symbols") or "BTC,ETH,SOL,DOGE,BNB")
+            anchor = consensus_anchor_symbol or str(shadow_cfg.get("consensus_anchor_symbol") or "BTC")
+            fetched = consensus_overlay.fetch_consensus_signals(symbols=syms, client=client)
+            brake_dec = consensus_overlay.compute_macro_risk_brake(fetched, anchor_symbol=anchor)
+            if not eff_brake_file:
+                eff_brake_file = str(out_dir / "consensus_brake.json")
+            brake_path = repo_paths.resolve_repo_path(eff_brake_file)
+            brake_path.parent.mkdir(parents=True, exist_ok=True)
+            prev_brake_doc: Dict[str, Any] = {}
+            if brake_path.exists():
+                try:
+                    loaded_doc = json.loads(brake_path.read_text(encoding="utf-8-sig"))
+                    if isinstance(loaded_doc, dict):
+                        prev_brake_doc = loaded_doc
+                except Exception:
+                    prev_brake_doc = {}
+            hist = list(prev_brake_doc.get("history")) if isinstance(prev_brake_doc.get("history"), list) else []
+            snap_ts = datetime.now(timezone.utc).isoformat()
+            hist.append({"timestamp": snap_ts, "brake": brake_dec.to_dict()})
+            brake_doc = {
+                "updated_at": snap_ts,
+                "brake": brake_dec.to_dict(),
+                "requested_symbols": fetched.get("requested_symbols", []),
+                "missing_symbols": fetched.get("missing_symbols", []),
+                "history": hist,
+            }
+            brake_path.write_text(json.dumps(brake_doc, indent=2, default=str), encoding="utf-8")
+            refresh_report["consensus_brake"] = brake_dec.to_dict()
+        except (ValueError, RuntimeError) as exc:
+            if "COINGLASS_API_KEY" in str(exc):
+                refresh_report["consensus_brake"] = "skipped_missing_api_key"
             else:
                 raise
 
@@ -401,30 +475,41 @@ def run_shadow_step(
             max_factors=int(f_cfg.get("max_factors", max_factors)),
         )
     else:
+        eff_expr = expressions_file if expressions_file is not None else shadow_cfg.get("expressions_file")
+        eff_sf = selected_factors_file if selected_factors_file is not None else shadow_cfg.get("selected_factors_file")
+        eff_tag = tag if tag is not None else shadow_cfg.get("tag")
+        eff_max_f = int(shadow_cfg.get("max_factors", max_factors)) if max_factors == 30 and "max_factors" in shadow_cfg else int(max_factors)
         factors, factor_meta = load_live_selected_factors(
-            expressions_file=expressions_file,
-            selected_factors_file=selected_factors_file,
-            tag=tag,
-            max_factors=max_factors,
+            expressions_file=eff_expr,
+            selected_factors_file=eff_sf,
+            tag=eff_tag,
+            max_factors=eff_max_f,
         )
+        def _cfg_or(arg: Any, key: str, cast: Any) -> Any:
+            if arg is not None:
+                return cast(arg)
+            val = shadow_cfg.get(key)
+            return cast(val) if val is not None else None
+
         risk_cfg = RiskConfig.from_profile(
-            risk_profile,
+            str(shadow_cfg.get("risk_profile") or risk_profile),
             timeframe=tf,
-            rebalance_hours=rebalance_hours,
-            side_mode=side_mode,
-            top_k=top_k,
-            gross_cap=gross_cap,
-            net_cap=net_cap,
-            single_pair_cap=single_pair_cap,
-            edge_mode=edge_mode,
-            min_abs_score_z=score_threshold,
-            risk_per_trade=risk_per_trade,
-            leverage_cap=leverage_cap,
+            rebalance_hours=_cfg_or(rebalance_hours, "rebalance_hours", int),
+            side_mode=_cfg_or(side_mode, "side_mode", str),
+            top_k=_cfg_or(top_k, "top_k", int),
+            gross_cap=_cfg_or(gross_cap, "gross_cap", float),
+            net_cap=_cfg_or(net_cap, "net_cap", float),
+            single_pair_cap=_cfg_or(single_pair_cap, "single_pair_cap", float),
+            edge_mode=_cfg_or(edge_mode, "edge_mode", str),
+            min_abs_score_z=_cfg_or(score_threshold, "score_threshold", float),
+            risk_per_trade=_cfg_or(risk_per_trade, "risk_per_trade", float),
+            leverage_cap=_cfg_or(leverage_cap, "leverage_cap", float),
         )
         cap = float(capital_usd if capital_usd is not None else (cfg_payload.get("dry_run_wallet") or 10000.0))
         min_notional = float(min_notional_usd)
-        if trading_start:
-            ts_s = pd.Timestamp(trading_start)
+        eff_start_raw = trading_start or shadow_cfg.get("trading_start")
+        if eff_start_raw:
+            ts_s = pd.Timestamp(eff_start_raw)
             eff_start_ts = ts_s.tz_localize("UTC") if ts_s.tzinfo is None else ts_s.tz_convert("UTC")
         else:
             default_idx = max(0, len(all_dates) - 24)
@@ -449,10 +534,10 @@ def run_shadow_step(
         dict(prev_state["factor_spec"])
         if prev_state is not None
         else {
-            "expressions_file": str(expressions_file) if expressions_file is not None else None,
-            "selected_factors_file": str(selected_factors_file) if selected_factors_file is not None else None,
-            "tag": str(tag) if tag is not None else None,
-            "max_factors": int(max_factors),
+            "expressions_file": str(eff_expr) if eff_expr is not None else None,
+            "selected_factors_file": str(eff_sf) if eff_sf is not None else None,
+            "tag": str(eff_tag) if eff_tag is not None else None,
+            "max_factors": int(eff_max_f),
         }
     )
 
@@ -699,7 +784,7 @@ def reconcile_shadow_vs_backtest(
         funding_dir=state.get("funding_dir"),
         apply_lsr_crowding=bool(state.get("apply_lsr_crowding", False)),
         lsr_crowding_damp=float(state.get("lsr_crowding_damp", 0.5)),
-        consensus_brake=resolve_consensus_brake(state.get("consensus_brake_file")),
+        consensus_brake=state.get("consensus_brake_file"),
     )
     batch_signals["date"] = pd.to_datetime(batch_signals["date"], utc=True).dt.as_unit("ns")
 

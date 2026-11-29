@@ -16,7 +16,7 @@ from .timeframes import manifest_matches_profile, normalize_timeframe
 from .rank_portfolio_models import (  # noqa: F401
     DEFAULT_TAG, RISK_PROFILE_AGGRESSIVE, ALLOWED_LEVERAGES, FUTURES_VENUES, RiskConfig,
     SelectionConfig, SelectedFactor, AccountRiskStatus, AccountRiskController, _safe_float,
-    _normalize_pair, _parse_pair_list,
+    _normalize_pair, _parse_pair_list, snap_funding_timestamp,
 )
 from .rank_portfolio_selection import (  # noqa: F401
     _candidate_from_row, load_candidates, _ic_for_direction, _residual_ratio, _factor_score,
@@ -234,7 +234,7 @@ def _load_funding_panel(pairs: Iterable[str]) -> Dict[Tuple[str, pd.Timestamp], 
             df["date"] = pd.to_datetime(df["date"], utc=True)
             norm = raw_pair.upper().replace(" ", "")
             for ts, rate in zip(df["date"], df["funding_rate"]):
-                panel[(norm, ts)] = float(rate)
+                panel[(norm, snap_funding_timestamp(ts))] = float(rate)
         except Exception:
             pass
     return panel

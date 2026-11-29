@@ -3,7 +3,7 @@
   "trading_mode": "futures",
   "margin_mode": "isolated",
   "dry_run": true,
-  "max_open_trades": 6,
+  "max_open_trades": 16,
   "stake_currency": "USDT",
   "stake_amount": "unlimited",
   "tradable_balance_ratio": 1,
@@ -28,7 +28,19 @@
       "BTC/USDT:USDT",
       "ETH/USDT:USDT",
       "SOL/USDT:USDT",
-      "DOGE/USDT:USDT"
+      "XRP/USDT:USDT",
+      "DOGE/USDT:USDT",
+      "ADA/USDT:USDT",
+      "AVAX/USDT:USDT",
+      "LINK/USDT:USDT",
+      "DOT/USDT:USDT",
+      "BNB/USDT:USDT",
+      "SUI/USDT:USDT",
+      "LTC/USDT:USDT",
+      "NEAR/USDT:USDT",
+      "APT/USDT:USDT",
+      "ARB/USDT:USDT",
+      "OP/USDT:USDT"
     ],
     "pair_blacklist": [],
     "ccxt_config": {
@@ -56,5 +68,22 @@
     "order_book_top": 1
   },
   "user_data_dir": "user_data",
-  "strategy": "ELRankPortfolioLeverageStrategy"
+  "strategy": "ELRankPortfolioLeverageStrategy",
+  "factor_lab_shadow": {
+    "selected_factors_file": "user_data/selected_factors_arm3_16coin_8h.json",
+    "rebalance_hours": 8,
+    "side_mode": "both",
+    "top_k": 2,
+    "gross_cap": 1.5,
+    "net_cap": 1.0,
+    "single_pair_cap": 0.5,
+    "leverage_cap": 3.0,
+    "edge_mode": "off",
+    "score_threshold": 1.1,
+    "apply_lsr_crowding": true,
+    "lsr_crowding_damp": 0.5,
+    "consensus_brake_file": "artifacts/factor_lab/shadow/okx_4h_shadow/consensus_brake.json",
+    "consensus_symbols": "BTC,ETH,SOL,DOGE,BNB",
+    "consensus_anchor_symbol": "BTC"
+  }
 }

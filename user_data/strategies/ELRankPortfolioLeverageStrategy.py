@@ -217,7 +217,6 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
         from agent_market.factor_lab.live_evaluator import (
             evaluate_live_rank_panel,
             load_live_selected_factors,
-            resolve_consensus_brake,
         )
         from agent_market.factor_lab.rank_portfolio_models import RISK_PROFILE_AGGRESSIVE, RiskConfig
 
@@ -225,13 +224,17 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
         if not panel:
             return pd.DataFrame()
 
+        raw_scfg = (self.config or {}).get("factor_lab_shadow") if isinstance(self.config, dict) else None
+        shadow_cfg: Dict[str, Any] = dict(raw_scfg) if isinstance(raw_scfg, dict) else {}
+        shadow_cfg_items = tuple(sorted((str(k), repr(v)) for k, v in shadow_cfg.items()))
+
         key_items = []
         for p_name in sorted(panel):
             sub = panel[p_name]
             max_ts = pd.to_datetime(sub["date"], utc=True).max()
             key_items.append((p_name, int(len(sub)), int(max_ts.value) if pd.notna(max_ts) else -1))
         rp_env_items = tuple(sorted((k, v) for k, v in os.environ.items() if k.startswith("RP_")))
-        brake_env_path = os.environ.get("RP_CONSENSUS_BRAKE_FILE") or ""
+        brake_env_path = os.environ.get("RP_CONSENSUS_BRAKE_FILE") or str(shadow_cfg.get("consensus_brake_file") or "")
         brake_mtime = -1
         if brake_env_path:
             try:
@@ -242,38 +245,71 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
         cache_key = (
             self.timeframe,
             rp_env_items,
+            shadow_cfg_items,
             brake_mtime,
             tuple(key_items),
         )
         base_pair = str(pair).split(":")[0]
         if self._live_cache_key != cache_key:
-            expr_file = os.environ.get("RP_EXPRESSIONS_FILE") or None
-            sf_file = os.environ.get("RP_SELECTED_FACTORS_FILE") or None
-            tag = os.environ.get("RP_TAG") or None
-            max_factors = int(self._env_float("RP_MAX_FACTORS", 30.0))
+            expr_file = os.environ.get("RP_EXPRESSIONS_FILE") or shadow_cfg.get("expressions_file") or None
+            sf_file = os.environ.get("RP_SELECTED_FACTORS_FILE") or shadow_cfg.get("selected_factors_file") or None
+            tag = os.environ.get("RP_TAG") or shadow_cfg.get("tag") or None
+            max_factors_default = float(shadow_cfg.get("max_factors", 30.0))
+            max_factors = int(self._env_float("RP_MAX_FACTORS", max_factors_default))
             factors, factor_meta = load_live_selected_factors(
                 expressions_file=expr_file,
                 selected_factors_file=sf_file,
                 tag=tag,
                 max_factors=max_factors,
             )
-            profile = (os.environ.get("RP_RISK_PROFILE") or RISK_PROFILE_AGGRESSIVE).strip() or RISK_PROFILE_AGGRESSIVE
-            gross_env = os.environ.get("RP_GROSS_CAP")
-            top_k_env = os.environ.get("RP_TOP_K")
-            net_cap_env = os.environ.get("RP_NET_CAP")
-            single_cap_env = os.environ.get("RP_SINGLE_PAIR_CAP")
-            rebal_min_env = os.environ.get("RP_REBALANCE_MINUTES")
+            profile = (
+                os.environ.get("RP_RISK_PROFILE")
+                or str(shadow_cfg.get("risk_profile") or RISK_PROFILE_AGGRESSIVE)
+            ).strip() or RISK_PROFILE_AGGRESSIVE
+
+            def _opt_float(env_key: str, cfg_key: str) -> Optional[float]:
+                raw = os.environ.get(env_key)
+                if raw not in (None, ""):
+                    return float(raw)
+                val = shadow_cfg.get(cfg_key)
+                return float(val) if val is not None else None
+
+            def _opt_int(env_key: str, cfg_key: str) -> Optional[int]:
+                raw = os.environ.get(env_key)
+                if raw not in (None, ""):
+                    return int(raw)
+                val = shadow_cfg.get(cfg_key)
+                return int(val) if val is not None else None
+
+            def _opt_str(env_key: str, cfg_key: str) -> Optional[str]:
+                raw = os.environ.get(env_key)
+                if raw not in (None, ""):
+                    return str(raw)
+                val = shadow_cfg.get(cfg_key)
+                return str(val) if val is not None else None
+
+            rebal_min = _opt_int("RP_REBALANCE_MINUTES", "rebalance_minutes")
+            rebal_hrs = _opt_int("RP_REBALANCE_HOURS", "rebalance_hours") if rebal_min is None else None
             risk_cfg = RiskConfig.from_profile(
                 profile,
                 timeframe=self.timeframe,
-                gross_cap=float(gross_env) if gross_env not in (None, "") else None,
-                top_k=int(top_k_env) if top_k_env not in (None, "") else None,
-                net_cap=float(net_cap_env) if net_cap_env not in (None, "") else None,
-                single_pair_cap=float(single_cap_env) if single_cap_env not in (None, "") else None,
-                rebalance_minutes=int(rebal_min_env) if rebal_min_env not in (None, "") else None,
+                gross_cap=_opt_float("RP_GROSS_CAP", "gross_cap"),
+                net_cap=_opt_float("RP_NET_CAP", "net_cap"),
+                top_k=_opt_int("RP_TOP_K", "top_k"),
+                single_pair_cap=_opt_float("RP_SINGLE_PAIR_CAP", "single_pair_cap"),
+                side_mode=_opt_str("RP_SIDE_MODE", "side_mode"),
+                min_abs_score_z=_opt_float("RP_SCORE_THRESHOLD", "score_threshold"),
+                rebalance_hours=rebal_hrs,
+                rebalance_minutes=rebal_min,
+                risk_per_trade=_opt_float("RP_RISK_PER_TRADE", "risk_per_trade"),
+                leverage_cap=_opt_float("RP_MAX_LEVERAGE", "leverage_cap"),
+                edge_mode=_opt_str("RP_EDGE_MODE", "edge_mode"),
+                edge_lookback_hours=_opt_int("RP_EDGE_LOOKBACK_HOURS", "edge_lookback_hours"),
+                edge_min_periods=_opt_int("RP_EDGE_MIN_PERIODS", "edge_min_periods"),
+                edge_deadband=_opt_float("RP_EDGE_DEADBAND", "edge_deadband"),
             )
 
-            trading_start_raw = os.environ.get("RP_TRADING_START") or None
+            trading_start_raw = os.environ.get("RP_TRADING_START") or shadow_cfg.get("trading_start") or None
             if trading_start_raw:
                 trading_start = pd.Timestamp(trading_start_raw, tz="UTC") if pd.Timestamp(trading_start_raw).tzinfo is None else pd.Timestamp(trading_start_raw).tz_convert("UTC")
             else:
@@ -282,7 +318,7 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
                     self._anchor_trading_start = pd.Timestamp(earliest)
                 trading_start = self._anchor_trading_start
 
-            brake_source: Any = os.environ.get("RP_CONSENSUS_BRAKE_FILE") or None
+            brake_source: Any = os.environ.get("RP_CONSENSUS_BRAKE_FILE") or shadow_cfg.get("consensus_brake_file") or None
             if brake_source is None:
                 l_scale = os.environ.get("RP_CONSENSUS_MAX_NET_LONG_SCALE")
                 s_scale = os.environ.get("RP_CONSENSUS_MAX_NET_SHORT_SCALE")
@@ -291,18 +327,20 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
                         "max_net_long_scale": float(l_scale) if l_scale not in (None, "") else 1.0,
                         "max_net_short_scale": float(s_scale) if s_scale not in (None, "") else 1.0,
                     }
+            crowding_default = bool(shadow_cfg.get("apply_lsr_crowding", False))
+            damp_default = float(shadow_cfg.get("lsr_crowding_damp", 0.5))
             signals, eval_report = evaluate_live_rank_panel(
                 panel,
                 selected_factors=factors,
                 risk_cfg=risk_cfg,
                 timeframe=self.timeframe,
                 trading_start=trading_start,
-                cg_dir=os.environ.get("RP_CG_DIR") or None,
-                lsr_dir=os.environ.get("RP_LSR_DIR") or None,
-                funding_dir=os.environ.get("RP_FUNDING_DIR") or None,
-                apply_lsr_crowding=self._env_bool("RP_LSR_CROWDING_FILTER", False),
-                lsr_crowding_damp=self._env_float("RP_LSR_CROWDING_DAMP", 0.5),
-                consensus_brake=resolve_consensus_brake(brake_source),
+                cg_dir=os.environ.get("RP_CG_DIR") or shadow_cfg.get("cg_dir") or None,
+                lsr_dir=os.environ.get("RP_LSR_DIR") or shadow_cfg.get("lsr_dir") or None,
+                funding_dir=os.environ.get("RP_FUNDING_DIR") or shadow_cfg.get("funding_dir") or None,
+                apply_lsr_crowding=self._env_bool("RP_LSR_CROWDING_FILTER", crowding_default),
+                lsr_crowding_damp=self._env_float("RP_LSR_CROWDING_DAMP", damp_default),
+                consensus_brake=brake_source,
             )
             eval_report["factor_source"] = factor_meta
             keep = [

@@ -122,7 +122,8 @@ deepresearch 本地审计只运行一次，`context.json` 保留晋升决定之�
 | `artifacts/rank_portfolio/<tag>/signals/` | rank portfolio per-pair 信号 |
 | `artifacts/factor_lab/factor_pnl/<tag>/` | `factor-pnl` 美元账单 |
 | `artifacts/factor_lab/shadow/<shadow_id>/` | `shadow-step` / `shadow-reconcile` 影子盘状态、逐 K 线信号与净值对账单 |
-| `user_data/config_okx_futures_shadow_dryrun.json` | OKX 永续零密钥 `dry_run=true`（`$10,000` 虚拟资金）影子盘配置 |
+| `user_data/selected_factors_arm3_16coin_8h.json` | 16 币种 `4h` 降频平滑趋势因子冻结规格（`Arm 3: vol_adj_trend_42`） |
+| `user_data/config_okx_futures_shadow_dryrun.json` | OKX 16 币种永续零密钥 `dry_run=true`（`$10,000` 虚拟资金、`8h` 调仓、`|z|>=1.1`、LSR 拥挤度衰减 + KOL 共识刹车）影子盘默认配置 |
 
 ### 实时逐 K 线自求值与零密钥影子盘（`live_evaluator` + `shadow_trading`）
 
