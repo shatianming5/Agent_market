@@ -93,6 +93,18 @@ def cmd_data(args):
             print(json.dumps([str(path) for path in paths], indent=2))
     elif args.source == "funding":
         data.download_funding(start=args.start or "2023-04-12", end=args.end or "2026-04-18")
+    elif args.source == "coinglass":
+        from agent_market.factor_lab import coinglass_history
+        res = coinglass_history.download_coinglass_history(
+            pairs=args.pairs,
+            timeframe=args.timeframe,
+            exchange=args.exchange,
+            start=args.start,
+            end=args.end,
+            cg_dir=Path(args.data_dir) if args.data_dir else None,
+            sleep_s=args.sleep,
+        )
+        print(json.dumps(res, indent=2))
 
 
 def cmd_features(args):
@@ -122,6 +134,28 @@ def cmd_features(args):
     if "ohlcv_micro" in kinds:
         print("\n=== merge ohlcv_micro ==="); r = features.merge_ohlcv_micro(**feature_kwargs)
         for k, v in r.items(): print(f"  {k}: {v}")
+    if "cg" in kinds:
+        from agent_market.factor_lab import coinglass_history
+        print("\n=== merge coinglass (OI / funding / liquidation) ===")
+        r = coinglass_history.merge_coinglass_features(
+            pairs=args.pairs,
+            data_dir=args.data_dir,
+            cg_dir=getattr(args, "cg_dir", None),
+            timeframe=getattr(args, "timeframe", "1h") or "1h",
+            include_mtf4h=not getattr(args, "no_cg_mtf4h", False),
+        )
+        for k, v in r.items(): print(f"  {k}: {v}")
+    if "lsr" in kinds:
+        from agent_market.factor_lab import lsr_collector
+        print("\n=== merge lsr snapshots ===")
+        r = lsr_collector.merge_lsr_features(
+            pairs=args.pairs,
+            data_dir=args.data_dir,
+            lsr_dir=getattr(args, "lsr_dir", None),
+            timeframe=getattr(args, "timeframe", "1h") or "1h",
+            max_staleness_hours=getattr(args, "lsr_max_staleness_hours", 12.0),
+        )
+        for k, v in r.items(): print(f"  {k}: {v}")
     if "microstructure" in kinds:
         if not args.microstructure_parquet or not args.microstructure_target:
             raise SystemExit("--microstructure-parquet and --microstructure-target are required for kind=microstructure")
@@ -137,6 +171,15 @@ def cmd_features(args):
 
 
 def cmd_features_restore(args):
+    tf = getattr(args, "timeframe", "1h") or "1h"
+    if args.kind == "cg":
+        from agent_market.factor_lab import coinglass_history
+        print(json.dumps(coinglass_history.restore_coinglass_backup(pairs=args.pairs, data_dir=args.data_dir, timeframe=tf), indent=2))
+        return
+    if args.kind == "lsr":
+        from agent_market.factor_lab import lsr_collector
+        print(json.dumps(lsr_collector.restore_lsr_backup(pairs=args.pairs, data_dir=args.data_dir, timeframe=tf), indent=2))
+        return
     features.restore_backups(kind=args.kind, pairs=args.pairs, data_dir=args.data_dir)
 
 

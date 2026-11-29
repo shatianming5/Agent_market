@@ -209,7 +209,13 @@ def merge_lsr_features(
     for raw_pair in resolve_pairs(pairs, data_dir=ohlcv_root, timeframe=tf):
         _, pair = _normalize_pair(raw_pair)
         sanitized = pair.replace("/", "_")
-        p_ohlcv, p_lsr = ohlcv_root / f"{sanitized}-{tf}.feather", snap_root / f"{sanitized}-lsr.feather"
+        p_ohlcv = ohlcv_root / f"{sanitized}-{tf}.feather"
+        if not p_ohlcv.exists():
+            fut_tok = f"{sanitized}_USDT" if sanitized.endswith("_USDT") else sanitized
+            fut_cand = ohlcv_root / f"{fut_tok}-{tf}-futures.feather"
+            if fut_cand.exists():
+                p_ohlcv = fut_cand
+        p_lsr = snap_root / f"{sanitized}-lsr.feather"
         if not p_ohlcv.exists() or not p_lsr.exists():
             results[pair] = "missing"
             continue
@@ -300,4 +306,30 @@ def apply_lsr_crowding_filter(
     return out
 
 
-__all__ = ["LSR_COLS", "apply_lsr_crowding_filter", "collect_lsr_batch_snapshot", "fetch_filtered_lsr_ranking", "merge_lsr_features", "parse_lsr_signal_row"]
+def restore_lsr_backup(
+    pairs: Sequence[str] | str | None = None, *, data_dir: Path | str | None = None, timeframe: str = "1h",
+) -> dict[str, str]:
+    """Restore per-pair OHLCV feathers from *.feather.pre_lsr.bak snapshots."""
+    import shutil
+    tf = str(timeframe or "1h").strip().lower()
+    ohlcv_root = Path(data_dir) if data_dir is not None else (repo_paths.user_data_root() / "data" / "kucoin")
+    restored: dict[str, str] = {}
+    for raw_pair in resolve_pairs(pairs, data_dir=ohlcv_root, timeframe=tf):
+        _, pair = _normalize_pair(raw_pair)
+        sanitized = pair.replace("/", "_")
+        target = ohlcv_root / f"{sanitized}-{tf}.feather"
+        if not target.exists():
+            fut_tok = f"{sanitized}_USDT" if sanitized.endswith("_USDT") else sanitized
+            fut_cand = ohlcv_root / f"{fut_tok}-{tf}-futures.feather"
+            if fut_cand.exists():
+                target = fut_cand
+        bak = target.with_suffix(".feather.pre_lsr.bak")
+        if bak.exists():
+            shutil.copy2(bak, target)
+            restored[pair] = "restored"
+        else:
+            restored[pair] = "missing"
+    return restored
+
+
+__all__ = ["LSR_COLS", "apply_lsr_crowding_filter", "collect_lsr_batch_snapshot", "fetch_filtered_lsr_ranking", "merge_lsr_features", "parse_lsr_signal_row", "restore_lsr_backup"]

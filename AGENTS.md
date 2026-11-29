@@ -25,8 +25,8 @@
 
 ```bash
 pip install -c constraints.txt -r requirements-dev.txt && pip install --no-deps -e .   # 或 make install
-python scripts/factor_lab.py <subcommand>   # data | features | mine | validate | backtest | rank-export | rank-backtest | factor-pnl | lean-* | strategy-loop* | rl | combo | deploy | hub
-make test       # 15 个测试文件（factor_lab + factor_hub，255 个用例）
+python scripts/factor_lab.py <subcommand>   # data | features | mine | validate | backtest | rank-export | rank-backtest | factor-pnl | lsr-collect | lsr-ranking | consensus-brake | lean-* | strategy-loop* | rl | combo | deploy | hub
+make test       # 19 个测试文件（factor_lab + factor_hub，269 个用例）
 make compile    # AST 编译检查
 make cli-help   # factor_lab CLI --help
 ```
@@ -37,6 +37,7 @@ make cli-help   # factor_lab CLI --help
 |---|---|
 | `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL` | LLM provider（OpenAI 兼容） |
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | 兼容别名 |
+| `COINGLASS_API_KEY` / `COINGLASS_BASE_URL` | Coinglass v4 / LSR 网关认证（`X-API-Key` 请求头，默认 `https://vip2.coinglass.site`） |
 | `AGENT_MARKET_ARTIFACTS_ROOT` / `AGENT_MARKET_USER_DATA_ROOT` | 重定向 artifacts / user_data（测试隔离用） |
 
 `.env` 是当前生效的本地配置，不提交；不要从 `.env.*.bak` 读凭据。

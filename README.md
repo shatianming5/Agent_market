@@ -58,12 +58,18 @@ pip install --no-deps -e .
 ```bash
 python scripts/factor_lab.py --help
 python scripts/factor_lab.py data okx-futures
+python scripts/factor_lab.py data coinglass --timeframe 1h --exchange Binance   # Coinglass OI / funding / liquidation history
+python scripts/factor_lab.py data coinglass --timeframe 4h --exchange Binance
+python scripts/factor_lab.py lsr-collect --mode trader                          # LSR 聪明钱/巨鲸自选池快照落盘
 python scripts/factor_lab.py features all
+python scripts/factor_lab.py features cg lsr                                    # 严格无前视合并 Coinglass (含4h MTF) 与 LSR 特征
 python scripts/factor_lab.py mine --tag exp1 --rounds 5 --agent opencode --model <provider/model>   # 5 阶段 Agentic workflow
 python scripts/factor_lab.py mine --tag exp1 --rounds 50 --legacy-loop   # 旧的进程内 LLM / 搜索循环
 python scripts/factor_lab.py validate user_data/freqai_expressions_exp1.json
 python scripts/factor_lab.py rank-backtest --tag exp1 --venue okx --top-k 3 --gross-cap 10
 python scripts/factor_lab.py factor-pnl --expressions-file user_data/freqai_expressions_exp1.json --timeframe 4h   # 美元账单 + 单因子贡献
+python scripts/factor_lab.py lsr-ranking --sort delta_30m_abs --limit 20        # 去噪 LSR 异动排行榜
+python scripts/factor_lab.py consensus-brake --symbols BTC,ETH,SOL --with-funding-arb  # KOL 大周期风控刹车 + 费率套利扫描
 ```
 
 `mine` 默认走 Agentic workflow，需要本机装有 `opencode` 或 `hermes`（或 `--agent openai`），否则在加载数据前报错；REAL_TEST3 gate 不过时不导出、不同步 Factor Hub，退出码非 0。冻结前在 VAL3 上按美元账单剔除 `fee_vampire` / `loser` 因子（`--no-prune-vampires` 关闭），REAL_TEST3 美元账单（`workflow/holdout_factor_pnl.md`）只导出、不参与筛选。详见 [Factor Lab 说明](docs/features/factor_lab/README.md#agentic-mine-workflow)。
@@ -71,7 +77,7 @@ python scripts/factor_lab.py factor-pnl --expressions-file user_data/freqai_expr
 ## 测试
 
 ```bash
-make test        # tests/ 下 15 个测试文件（factor_lab + factor_hub，共 255 个用例）
+make test        # tests/ 下 19 个测试文件（factor_lab + factor_hub，共 269 个用例）
 make compile     # AST 编译检查
 make cli-help    # factor_lab CLI --help
 ```

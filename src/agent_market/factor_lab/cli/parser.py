@@ -63,6 +63,7 @@ from .commands_mining import (
     cmd_mine_lean_gate,
 )
 from .common import FUTURES_VENUE_CHOICES, DATA_VENUE_CHOICES, MINING_DATA_VENUE_CHOICES, _default_lean_bin
+from .commands_coinglass import add_coinglass_parsers
 from .parser_strategy import add_strategy_parsers
 
 
@@ -87,8 +88,9 @@ def build_parser():
 
     # data
     d = sub.add_parser("data", help="download raw data")
-    d.add_argument("source", choices=["kucoin", "okx-futures", "bybit-futures", "binance-futures", "okx-universe", "funding"])
-    d.add_argument("--timeframe", choices=["1m", "5m", "15m", "1h", "4h"], default="1h")
+    d.add_argument("source", choices=["kucoin", "okx-futures", "bybit-futures", "binance-futures", "okx-universe", "funding", "coinglass"])
+    d.add_argument("--timeframe", choices=["1m", "5m", "15m", "1h", "4h", "1d"], default="1h")
+    d.add_argument("--exchange", default="Binance", help="[coinglass] futures exchange name (default: Binance)")
     d.add_argument("--pairs", default=None,
                    help="comma-separated pair list, e.g. BTC/USDT,ETH/USDT; use 'all' for all discoverable futures symbols")
     d.add_argument("--universe", default=None,
@@ -110,9 +112,15 @@ def build_parser():
 
     # features
     f = sub.add_parser("features", help="merge engineered features")
-    f.add_argument("kinds", nargs="+", choices=["all", "mtf4h", "xs", "pair", "funding", "micro", "ohlcv_micro", "microstructure"])
+    f.add_argument("kinds", nargs="+", choices=["all", "mtf4h", "xs", "pair", "funding", "micro", "ohlcv_micro", "microstructure", "cg", "lsr"])
     f.add_argument("--data-dir", default=None,
-                   help="directory containing spot OHLCV feathers (default: user_data/data/kucoin)")
+                   help="directory containing OHLCV feathers (default: user_data/data/kucoin)")
+    f.add_argument("--timeframe", default="1h", choices=["1m", "5m", "15m", "1h", "4h", "1d"],
+                   help="[cg/lsr] target OHLCV timeframe (default: 1h)")
+    f.add_argument("--cg-dir", default=None, help="[cg] override Coinglass feather directory")
+    f.add_argument("--no-cg-mtf4h", action="store_true", help="[cg] skip 4h Coinglass MTF merge on 1h panel")
+    f.add_argument("--lsr-dir", default=None, help="[lsr] override LSR snapshot feather directory")
+    f.add_argument("--lsr-max-staleness-hours", type=float, default=12.0, help="[lsr] max backward merge_asof staleness hours")
     f.add_argument("--pairs", default="auto",
                    help="comma-separated pairs, 'auto' to discover from data-dir, or 'default'")
     f.add_argument("--pair-reference", default="BTC/USDT",
@@ -131,7 +139,8 @@ def build_parser():
     f.set_defaults(func=cmd_features)
 
     fr = sub.add_parser("features-restore", help="restore feather backups")
-    fr.add_argument("kind", choices=["mtf", "xs", "pair", "funding", "micro", "ohlcv_micro", "microstructure"])
+    fr.add_argument("kind", choices=["mtf", "xs", "pair", "funding", "micro", "ohlcv_micro", "microstructure", "cg", "lsr"])
+    fr.add_argument("--timeframe", default="1h", choices=["1m", "5m", "15m", "1h", "4h", "1d"])
     fr.add_argument("--data-dir", default=None,
                     help="directory containing spot OHLCV feathers (default: user_data/data/kucoin)")
     fr.add_argument("--pairs", default="auto",
@@ -549,5 +558,6 @@ def build_parser():
     b.set_defaults(func=cmd_backtest)
 
     add_strategy_parsers(sub)
+    add_coinglass_parsers(sub)
 
     return p

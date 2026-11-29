@@ -217,6 +217,33 @@ def _engineer_mtf4h(cg4_raw: pd.DataFrame, *, max_date: pd.Timestamp) -> pd.Data
     return out.loc[has_cg4 & (out["date"] <= max_date)].reset_index(drop=True)
 
 
+def _resolve_target_feather(ohlcv_root: Path, sanitized: str, tf: str) -> Path:
+    spot = ohlcv_root / f"{sanitized}-{tf}.feather"
+    if spot.exists():
+        return spot
+    fut_token = f"{sanitized}_USDT" if sanitized.endswith("_USDT") else sanitized
+    for cand in (ohlcv_root / f"{fut_token}-{tf}-futures.feather", ohlcv_root / f"{sanitized}-{tf}-futures.feather"):
+        if cand.exists():
+            return cand
+    return spot
+
+
+def _discover_any_pairs(pairs: Sequence[str] | str | None, *, ohlcv_root: Path, tf: str) -> list[str]:
+    if isinstance(pairs, str) and pairs.strip().lower() == "auto" and ohlcv_root.exists():
+        found = resolve_pairs("auto", data_dir=ohlcv_root, timeframe=tf)
+        fut_suffix = f"-{tf}-futures.feather"
+        fut_pairs = []
+        for p in sorted(ohlcv_root.glob(f"*{fut_suffix}")):
+            stem = p.name[: -len(fut_suffix)]
+            if stem.endswith("_USDT_USDT"):
+                stem = stem[:-5]
+            fut_pairs.append(stem.replace("_", "/"))
+        if fut_pairs and not list(ohlcv_root.glob(f"*-{tf}.feather")):
+            return fut_pairs
+        return found
+    return resolve_pairs(pairs, data_dir=ohlcv_root, timeframe=tf)
+
+
 def merge_coinglass_features(
     pairs: Sequence[str] | str | None = None, *, data_dir: Path | str | None = None,
     cg_dir: Path | str | None = None, timeframe: str = "1h", include_mtf4h: bool = True,
@@ -226,9 +253,9 @@ def merge_coinglass_features(
     ohlcv_root = Path(data_dir) if data_dir is not None else _default_ohlcv_dir()
     cg_root = Path(cg_dir) if cg_dir is not None else default_coinglass_dir()
     results: dict[str, str] = {}
-    for raw_pair in resolve_pairs(pairs, data_dir=ohlcv_root, timeframe=tf):
+    for raw_pair in _discover_any_pairs(pairs, ohlcv_root=ohlcv_root, tf=tf):
         canon_pair, sanitized, _ = _normalize_pair(raw_pair)
-        p_target, p_cg = ohlcv_root / f"{sanitized}-{tf}.feather", cg_root / f"{sanitized}-{tf}-cg.feather"
+        p_target, p_cg = _resolve_target_feather(ohlcv_root, sanitized, tf), cg_root / f"{sanitized}-{tf}-cg.feather"
         if not p_target.exists() or not p_cg.exists():
             results[canon_pair] = "missing"
             continue
@@ -267,9 +294,9 @@ def restore_coinglass_backup(
     tf, _ = _timeframe_delta(timeframe)
     ohlcv_root = Path(data_dir) if data_dir is not None else _default_ohlcv_dir()
     restored: dict[str, str] = {}
-    for raw_pair in resolve_pairs(pairs, data_dir=ohlcv_root, timeframe=tf):
+    for raw_pair in _discover_any_pairs(pairs, ohlcv_root=ohlcv_root, tf=tf):
         canon_pair, sanitized, _ = _normalize_pair(raw_pair)
-        target = ohlcv_root / f"{sanitized}-{tf}.feather"
+        target = _resolve_target_feather(ohlcv_root, sanitized, tf)
         bak = target.with_suffix(".feather.pre_cg.bak")
         if bak.exists():
             shutil.copy2(bak, target)

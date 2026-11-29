@@ -18,9 +18,12 @@ Factor Lab 是 crypto / Freqtrade 研究方向的统一 CLI，覆盖数据下载
 
 | 子命令 | 功能 |
 |---|---|
-| `data` | 下载 KuCoin / OKX / Bybit / Binance / funding 数据 |
-| `features` | 合并 mtf4h、cross-sectional、pair、funding、micro、ohlcv_micro 特征 |
-| `features-restore` | 恢复 feature feather 备份 |
+| `data` | 下载 KuCoin / OKX / Bybit / Binance / funding / Coinglass（OI、资金费率、爆仓历史）数据 |
+| `features` | 合并 mtf4h、cross-sectional、pair、funding、micro、ohlcv_micro、cg（Coinglass 1h+4h 衍生品特征）、lsr（聪明钱快照特征） |
+| `features-restore` | 恢复 feature feather 备份（含 `cg`、`lsr`） |
+| `lsr-collect` | 批量拉取自选池 LSR 聪明钱/巨鲸快照并幂等追加至 `user_data/data/lsr/*.feather` |
+| `lsr-ranking` | 分页拉取 LSR 异动榜并过滤小分母碎单与非加密/美股永续噪音 |
+| `consensus-brake` | 计算 KOL 大周期共识净敞口风控刹车（`RiskBrakeDecision`）及跨所资金费率套利扫描 |
 | `mine` | 默认：5 阶段 Agentic 因子挖掘 workflow（见下文）；`--legacy-loop`：旧的 IC / 组合 / LLM / LEAN gate 迭代循环 |
 | `mine-export` | 导出挖掘结果 Top-N |
 | `mine-lean-gate` | 对挖掘候选做 LEAN gate |
@@ -109,6 +112,8 @@ deepresearch 本地审计只运行一次，`context.json` 保留晋升决定之�
 |---|---|
 | `user_data/data/kucoin/*.feather` | KuCoin spot OHLCV |
 | `user_data/data/okx/futures/*-futures.feather` | OKX futures OHLCV |
+| `user_data/data/coinglass/*-cg.feather` | Coinglass 历史持仓 / 资金费率 / 多空爆仓序列 |
+| `user_data/data/lsr/*-lsr.feather` | LSR 批量自选池聪明钱与巨鲸历史累积快照 |
 | `user_data/freqai_expressions.json` | 当前部署因子库 |
 | `user_data/freqai_expressions_<tag>.json` | 因子库快照 |
 | `artifacts/factor_lab/<subcmd>/` | 挖掘、验证、报告等产物 |
