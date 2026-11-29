@@ -44,6 +44,18 @@ from .rank_portfolio_selection import _candidate_from_row, load_candidates, sele
 from .rank_portfolio_signals import build_rank_signals, compute_ensemble_scores
 from .timeframes import normalize_timeframe, timeframe_minutes
 
+_LIVE_EXTRA_LSR_MAP: tuple[tuple[str, str], ...] = (
+    ("long_profit_share", "lsr_long_profit_share"),
+    ("whale_long_profit_share", "lsr_whale_long_profit_share"),
+    ("whale_short_profit_share", "lsr_whale_short_profit_share"),
+    ("oi_mcap_ratio", "lsr_oi_mcap_ratio"),
+    ("whale_delta_4h", "lsr_whale_delta_4h"),
+)
+_ALL_LIVE_LSR_COLS: tuple[str, ...] = (
+    *LSR_COLS,
+    *(dst for _, dst in _LIVE_EXTRA_LSR_MAP),
+)
+
 # Strictly pre-holdout / OOS causal IC keys; never read *_rt3_* or *real_test* or *holdout*.
 _CAUSAL_IC_KEYS: tuple[str, ...] = (
     "neutralized_ic",
@@ -381,11 +393,11 @@ def enrich_pair_ohlcv_in_memory(
         lsr = lsr.loc[lsr["date"] <= max_close].sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
         if not lsr.empty:
             lsr_small = pd.DataFrame({"__bar_close__": lsr["date"]})
-            for src_col, dst_col in _LSR_SOURCE_MAP:
+            for src_col, dst_col in (*_LSR_SOURCE_MAP, *_LIVE_EXTRA_LSR_MAP):
                 col_name = src_col if src_col in lsr.columns else dst_col
                 lsr_small[dst_col] = pd.to_numeric(lsr[col_name], errors="coerce") if col_name in lsr.columns else np.nan
             work = pd.merge_asof(
-                work.drop(columns=[c for c in LSR_COLS if c in work.columns]).assign(__bar_close__=(work["date"] + tf_delta).dt.as_unit("ns")),
+                work.drop(columns=[c for c in _ALL_LIVE_LSR_COLS if c in work.columns]).assign(__bar_close__=(work["date"] + tf_delta).dt.as_unit("ns")),
                 lsr_small,
                 on="__bar_close__",
                 direction="backward",

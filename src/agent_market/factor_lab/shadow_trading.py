@@ -31,7 +31,7 @@ from .live_evaluator import (
     resolve_consensus_brake,
 )
 from .lsr_collector import collect_lsr_batch_snapshot
-from .rank_portfolio import _load_funding_panel
+from .paths import FUNDING_DIR
 from .rank_portfolio_models import RISK_PROFILE_AGGRESSIVE, RiskConfig, _normalize_pair
 from .rank_portfolio_signals import _market_data_path
 from .timeframes import normalize_timeframe
@@ -222,6 +222,32 @@ def _load_raw_ohlcv_panel(
     return panel
 
 
+def _load_shadow_funding_panel(
+    pairs: Sequence[str],
+    *,
+    funding_dir: Optional[str | Path] = None,
+) -> Dict[Tuple[str, pd.Timestamp], float]:
+    """Load 8h funding rates honoring ``funding_dir`` or ``AGENT_MARKET_USER_DATA_ROOT``."""
+    f_root = Path(funding_dir) if funding_dir is not None else (repo_paths.user_data_root() / "data" / "funding")
+    if not f_root.exists() and funding_dir is None:
+        f_root = FUNDING_DIR
+    panel: Dict[Tuple[str, pd.Timestamp], float] = {}
+    for raw_pair in pairs:
+        norm = _normalize_pair(raw_pair).upper().replace(" ", "")
+        sym = norm.split("/")[0]
+        pf = f_root / f"{sym}_USDT-funding.feather"
+        if not pf.exists():
+            continue
+        try:
+            df = pd.read_feather(pf)
+            df["date"] = pd.to_datetime(df["date"], utc=True)
+            for ts, rate in zip(df["date"], df["funding_rate"]):
+                panel[(norm, pd.Timestamp(ts))] = float(rate)
+        except Exception:
+            continue
+    return panel
+
+
 def _resolve_venue_data_dir(cfg: Mapping[str, Any], venue: str, data_dir_override: Optional[str | Path]) -> Optional[Path]:
     if data_dir_override is not None:
         return repo_paths.resolve_repo_path(str(data_dir_override))
@@ -254,8 +280,8 @@ def run_shadow_step(
     max_new_bars: Optional[int] = None,
     refresh_ohlcv: bool = False,
     refresh_lsr: bool = False,
-    apply_lsr_crowding: bool = False,
-    lsr_crowding_damp: float = 0.5,
+    apply_lsr_crowding: Optional[bool] = None,
+    lsr_crowding_damp: Optional[float] = None,
     consensus_brake_file: Optional[str | Path] = None,
     capital_usd: Optional[float] = None,
     min_notional_usd: float = 10.0,
@@ -295,6 +321,24 @@ def run_shadow_step(
     sig_path = out_dir / "shadow_signals.feather"
     orders_path = out_dir / "shadow_orders.jsonl"
     prev_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else None
+    eff_cg_dir = str(cg_dir) if cg_dir is not None else (prev_state.get("cg_dir") if prev_state else None)
+    eff_lsr_dir = str(lsr_dir) if lsr_dir is not None else (prev_state.get("lsr_dir") if prev_state else None)
+    eff_funding_dir = str(funding_dir) if funding_dir is not None else (prev_state.get("funding_dir") if prev_state else None)
+    eff_apply_crowding = (
+        bool(apply_lsr_crowding)
+        if apply_lsr_crowding is not None
+        else (bool(prev_state.get("apply_lsr_crowding", False)) if prev_state else False)
+    )
+    eff_crowding_damp = (
+        float(lsr_crowding_damp)
+        if lsr_crowding_damp is not None
+        else (float(prev_state.get("lsr_crowding_damp", 0.5)) if prev_state else 0.5)
+    )
+    eff_brake_file = (
+        str(consensus_brake_file)
+        if consensus_brake_file is not None
+        else (prev_state.get("consensus_brake_file") if prev_state else None)
+    )
 
     refresh_report: Dict[str, Any] = {"ohlcv": "skipped", "lsr": "skipped"}
     if refresh_ohlcv:
@@ -316,7 +360,7 @@ def run_shadow_step(
     if refresh_lsr:
         try:
             client = CoinglassClient()
-            refresh_report["lsr"] = collect_lsr_batch_snapshot(pair_list, lsr_dir=lsr_dir, client=client)
+            refresh_report["lsr"] = collect_lsr_batch_snapshot(pair_list, lsr_dir=eff_lsr_dir, client=client)
         except (ValueError, RuntimeError) as exc:
             if "COINGLASS_API_KEY" in str(exc):
                 refresh_report["lsr"] = "skipped_missing_api_key"
@@ -329,9 +373,16 @@ def run_shadow_step(
         as_of_ts = ts_tmp.tz_localize("UTC") if ts_tmp.tzinfo is None else ts_tmp.tz_convert("UTC")
 
     raw_panel = _load_raw_ohlcv_panel(pair_list, venue=venue, timeframe=tf, data_dir=resolved_data_dir, as_of=as_of_ts)
-    all_dates = sorted({ts for df in raw_panel.values() for ts in pd.to_datetime(df["date"], utc=True)})
+    missing_pairs = [p for p in pair_list if p not in raw_panel]
+    if missing_pairs:
+        raise FileNotFoundError(f"missing OHLCV feathers for configured shadow pairs: {missing_pairs}")
+    # Only commit complete cross-section bars where every configured pair has closed that bar.
+    common_max_ts = min(pd.to_datetime(df["date"], utc=True).max() for df in raw_panel.values())
+    raw_panel = {p: df.loc[df["date"] <= common_max_ts].reset_index(drop=True) for p, df in raw_panel.items()}
+    date_sets = [set(pd.to_datetime(df["date"], utc=True)) for df in raw_panel.values()]
+    all_dates = sorted(set.intersection(*date_sets)) if date_sets else []
     if not all_dates:
-        raise ValueError("no closed OHLCV bars available for shadow step")
+        raise ValueError("no closed OHLCV bars available across all shadow pairs")
 
     if prev_state is not None:
         risk_dict = dict(prev_state["risk_config"])
@@ -427,12 +478,12 @@ def run_shadow_step(
         "RP_EDGE_MIN_PERIODS": str(risk_cfg.edge_min_periods),
         "RP_EDGE_DEADBAND": str(risk_cfg.edge_deadband),
         "RP_TRADING_START": eff_start_ts.isoformat(),
-        "RP_CG_DIR": str(cg_dir) if cg_dir is not None else None,
-        "RP_LSR_DIR": str(lsr_dir) if lsr_dir is not None else None,
-        "RP_FUNDING_DIR": str(funding_dir) if funding_dir is not None else None,
-        "RP_LSR_CROWDING_FILTER": "1" if apply_lsr_crowding else "0",
-        "RP_LSR_CROWDING_DAMP": str(lsr_crowding_damp),
-        "RP_CONSENSUS_BRAKE_FILE": str(consensus_brake_file) if consensus_brake_file is not None else None,
+        "RP_CG_DIR": eff_cg_dir,
+        "RP_LSR_DIR": eff_lsr_dir,
+        "RP_FUNDING_DIR": eff_funding_dir,
+        "RP_LSR_CROWDING_FILTER": "1" if eff_apply_crowding else "0",
+        "RP_LSR_CROWDING_DAMP": str(eff_crowding_damp),
+        "RP_CONSENSUS_BRAKE_FILE": eff_brake_file,
     }
 
     new_slices: List[pd.DataFrame] = []
@@ -527,7 +578,10 @@ def run_shadow_step(
     if combined.empty:
         raise ValueError("shadow signals panel is empty after step")
 
-    funding_map = _load_funding_panel(sorted(combined["pair"].astype(str).unique()))
+    funding_map = _load_shadow_funding_panel(
+        sorted(combined["pair"].astype(str).unique()),
+        funding_dir=eff_funding_dir,
+    )
     ledger = simulate_dollar_ledger(
         combined,
         risk_cfg,
@@ -560,12 +614,12 @@ def run_shadow_step(
         "timeframe": tf,
         "pairs": list(raw_panel.keys()),
         "data_dir": str(resolved_data_dir) if resolved_data_dir is not None else None,
-        "cg_dir": str(cg_dir) if cg_dir is not None else None,
-        "lsr_dir": str(lsr_dir) if lsr_dir is not None else None,
-        "funding_dir": str(funding_dir) if funding_dir is not None else None,
-        "apply_lsr_crowding": bool(apply_lsr_crowding),
-        "lsr_crowding_damp": float(lsr_crowding_damp),
-        "consensus_brake_file": str(consensus_brake_file) if consensus_brake_file is not None else None,
+        "cg_dir": eff_cg_dir,
+        "lsr_dir": eff_lsr_dir,
+        "funding_dir": eff_funding_dir,
+        "apply_lsr_crowding": eff_apply_crowding,
+        "lsr_crowding_damp": eff_crowding_damp,
+        "consensus_brake_file": eff_brake_file,
         "trading_start": eff_start_ts.isoformat(),
         "latest_evaluated_bar": latest_ts.isoformat(),
         "new_bars_evaluated": len(candidate_dates),
@@ -649,7 +703,10 @@ def reconcile_shadow_vs_backtest(
     )
     batch_signals["date"] = pd.to_datetime(batch_signals["date"], utc=True).dt.as_unit("ns")
 
-    funding_map = _load_funding_panel(sorted(shadow_signals["pair"].astype(str).unique()))
+    funding_map = _load_shadow_funding_panel(
+        sorted(shadow_signals["pair"].astype(str).unique()),
+        funding_dir=state.get("funding_dir"),
+    )
     shadow_ledger = simulate_dollar_ledger(
         shadow_signals,
         risk_cfg,

@@ -34,13 +34,17 @@ def _load_freqtrade_cli_module():
     return mod
 
 
-def _load_strategy_cls():
+def _load_strategy_mod():
     strat_path = Path(__file__).resolve().parents[1] / "user_data" / "strategies" / "ELRankPortfolioLeverageStrategy.py"
     spec = importlib.util.spec_from_file_location("test_el_rank_strat_mod", strat_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.ELRankPortfolioLeverageStrategy
+    return mod
+
+
+def _load_strategy_cls():
+    return _load_strategy_mod().ELRankPortfolioLeverageStrategy
 
 
 def _make_synthetic_fixture(tmp_path: Path, *, timeframe: str = "1h", n_bars: int = 80):
@@ -97,24 +101,23 @@ def _make_synthetic_fixture(tmp_path: Path, *, timeframe: str = "1h", n_bars: in
         )
         cg_4h.to_feather(cg_dir / f"{sanitized}-4h-cg.feather")
 
-        # LSR sidecar: make BTC heavily short-whale crowded if long, and SOL heavily long-whale crowded if short
-        whale_ratio = 5.0 if pair == "SOL/USDT" else (0.15 if pair == "BTC/USDT" else 1.0)
+        # LSR sidecar: make every pair simultaneously crowded on both sides if wrong-way so whichever pair wins gets damped
         lsr_df = pd.DataFrame(
             {
                 "date": dates + pd.Timedelta(minutes=30),
                 "symbol": sym,
                 "pair": pair,
                 "ratio": np.full(n_bars, 1.1),
-                "ratio_30m": np.full(n_bars, 1.3 if pair == "SOL/USDT" else 0.7),
+                "ratio_30m": np.full(n_bars, 1.3 if idx >= 2 else 0.7),
                 "delta_30m": np.full(n_bars, 0.05),
                 "delta_4h": np.full(n_bars, 0.10),
-                "whale_ratio": np.full(n_bars, whale_ratio),
+                "whale_ratio": np.full(n_bars, 5.0 if idx >= 2 else 0.15),
                 "whale_delta_30m": np.full(n_bars, 0.02),
                 "whale_delta_4h": np.full(n_bars, 0.08),
                 "long_profit_share": np.full(n_bars, 0.5),
                 "short_profit_share": np.full(n_bars, 0.5),
-                "whale_long_profit_share": np.full(n_bars, 0.90 if pair == "SOL/USDT" else 0.40),
-                "whale_short_profit_share": np.full(n_bars, 0.92 if pair == "BTC/USDT" else 0.40),
+                "whale_long_profit_share": np.full(n_bars, 0.90 if idx >= 2 else 0.40),
+                "whale_short_profit_share": np.full(n_bars, 0.92 if idx < 2 else 0.40),
                 "oi_mcap_ratio": np.full(n_bars, 0.04),
                 "fresh_vs_stock_log_ratio": np.full(n_bars, 0.1),
                 "ov_lag_seconds": np.zeros(n_bars),
@@ -267,12 +270,46 @@ def test_live_evaluator_enriches_sidecars_without_contaminating_raw_ohlcv(tmp_pa
     )
 
     assert report["scores"]["used_factor_count"] == 4
+    assert report["lsr_crowding_damped_rows"] > 0
     assert report["consensus_brake"] is not None
     net_by_date = signals.groupby("date")["rp_target_weight"].sum()
     assert float(net_by_date.max()) <= 0.4 + 1e-9
 
     # Raw OHLCV feathers on disk remain strictly 6 columns
     assert_raw_ohlcv(fx["udir"])
+
+
+def test_fallback_stoploss_from_open_matches_freqtrade_math() -> None:
+    fn = _load_strategy_mod()._fallback_stoploss_from_open  # noqa: SLF001
+    p0 = 100.0
+    lev = 5.0
+    open_stop = -0.20  # 20% leveraged loss => 4% price move against entry
+
+    # Long: stop fixed at P0 * (1 - 0.04) = 96.0 across entry, adverse, and profitable moves
+    for p_cur in (100.0, 98.0, 110.0):
+        cur_profit = lev * (p_cur - p0) / p0
+        sl = fn(open_stop, cur_profit, is_short=False, leverage=lev)
+        assert sl > 0.0
+        implied_stop_price = p_cur * (1.0 - sl / lev)
+        assert implied_stop_price == pytest.approx(96.0, rel=1e-9)
+
+    # Breached long stop (P = 95 < 96) clamps to 0.0
+    assert fn(open_stop, lev * (95.0 - p0) / p0, is_short=False, leverage=lev) == 0.0
+    # Zero-price singularity
+    assert fn(open_stop, -lev, is_short=False, leverage=lev) == 1.0
+
+    # Short: stop fixed at P0 * (1 + 0.04) = 104.0 across entry, adverse (+2%), and >=100% leveraged profit (-20% => +1.0)
+    for p_cur in (100.0, 102.0, 80.0):
+        cur_profit = lev * (p0 - p_cur) / p0
+        sl = fn(open_stop, cur_profit, is_short=True, leverage=lev)
+        assert sl > 0.0
+        implied_stop_price = p_cur * (1.0 + sl / lev)
+        assert implied_stop_price == pytest.approx(104.0, rel=1e-9)
+
+    # Breached short stop (P = 105 > 104) clamps to 0.0
+    assert fn(open_stop, lev * (p0 - 105.0) / p0, is_short=True, leverage=lev) == 0.0
+    # Zero-price singularity on short (P <= 0 => current_profit >= lev)
+    assert fn(open_stop, lev, is_short=True, leverage=lev) == 1.0
 
 
 def test_strategy_auto_falls_back_from_stale_static_to_live_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -453,3 +490,79 @@ def test_shadow_reconcile_detects_non_causal_full_sample_z_lookahead(
     )
     rec = reconcile_shadow_vs_backtest("leaky_test", tolerance_usd=0.01, shadow_root=shadow_root)
     assert rec["drift"]["weight_max_abs_diff"] > 0.0 or not rec["reconciled"]
+
+
+def test_shadow_step_holds_back_incomplete_leading_bar_and_preserves_overlays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fx = _make_synthetic_fixture(tmp_path, timeframe="1h", n_bars=48)
+    # Deliberately point AGENT_MARKET_USER_DATA_ROOT away from fx["udir"] on step2 to prove persisted dirs work
+    other_udir = tmp_path / "empty_user_data"
+    other_udir.mkdir()
+    monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(other_udir))
+
+    # Truncate ETH/SOL/DOGE by 1 bar so BTC is 1 bar ahead (partial cross-section on dates[-1])
+    for p in ("ETH/USDT", "SOL/USDT", "DOGE/USDT"):
+        p_path = fx["fut_dir"] / f"{p.replace('/', '_')}_USDT-1h-futures.feather"
+        full_df = pd.read_feather(p_path)
+        full_df.iloc[:-1].reset_index(drop=True).to_feather(p_path)
+
+    brake_file = tmp_path / "step_brake.json"
+    brake_file.write_text(
+        json.dumps({"brake": {"max_net_long_scale": 0.35, "max_net_short_scale": 1.0}}),
+        encoding="utf-8",
+    )
+    shadow_root = tmp_path / "partial_bar_shadow"
+
+    step1 = run_shadow_step(
+        shadow_id="partial_guard",
+        ft_config=fx["cfg_path"],
+        expressions_file=fx["expr_path"],
+        cg_dir=fx["cg_dir"],
+        lsr_dir=fx["lsr_dir"],
+        funding_dir=fx["fund_dir"],
+        trading_start=fx["dates"][40].isoformat(),
+        rebalance_hours=1,
+        side_mode="both",
+        top_k=1,
+        gross_cap=1.5,
+        net_cap=1.0,
+        single_pair_cap=1.0,
+        edge_mode="off",
+        score_threshold=0.0,
+        apply_lsr_crowding=True,
+        lsr_crowding_damp=0.5,
+        consensus_brake_file=brake_file,
+        shadow_root=shadow_root,
+    )
+    # Must stop at dates[-2] (7 complete bars: 40..46), NOT commit BTC's lone dates[-1]
+    assert step1["latest_evaluated_bar"] == fx["dates"][-2].isoformat()
+    assert step1["total_bars_tracked"] == 7
+
+    # Now backfill the 48th bar on ETH/SOL/DOGE and call step2 WITHOUT repeating sidecar dirs or overlay flags
+    btc_full = pd.read_feather(fx["fut_dir"] / "BTC_USDT_USDT-1h-futures.feather")
+    for idx, p in enumerate(("ETH/USDT", "SOL/USDT", "DOGE/USDT"), start=1):
+        p_path = fx["fut_dir"] / f"{p.replace('/', '_')}_USDT-1h-futures.feather"
+        cur = pd.read_feather(p_path)
+        tail = btc_full.iloc[[-1]].copy()
+        tail["close"] = float(cur["close"].iloc[-1]) * (1.0 + 0.002 * idx)
+        tail["open"] = float(cur["close"].iloc[-1])
+        tail["high"] = max(float(tail["open"].iloc[0]), float(tail["close"].iloc[0])) * 1.001
+        tail["low"] = min(float(tail["open"].iloc[0]), float(tail["close"].iloc[0])) * 0.999
+        pd.concat([cur, tail], ignore_index=True).to_feather(p_path)
+
+    step2 = run_shadow_step(
+        shadow_id="partial_guard",
+        ft_config=fx["cfg_path"],
+        shadow_root=shadow_root,
+    )
+    assert step2["new_bars_evaluated"] == 1
+    assert step2["latest_evaluated_bar"] == fx["dates"][-1].isoformat()
+    assert step2["apply_lsr_crowding"] is True
+    assert step2["consensus_brake_file"] == str(brake_file)
+    assert step2["cg_dir"] == str(fx["cg_dir"])
+
+    rec = reconcile_shadow_vs_backtest("partial_guard", tolerance_usd=0.01, shadow_root=shadow_root)
+    assert rec["reconciled"] is True
+    assert rec["drift"]["equity_drift_usd"] == pytest.approx(0.0, abs=1e-6)
+    assert rec["drift"]["position_match_rate"] == pytest.approx(1.0)

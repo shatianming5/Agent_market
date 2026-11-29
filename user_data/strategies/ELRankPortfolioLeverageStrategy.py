@@ -9,6 +9,28 @@ import numpy as np
 import pandas as pd
 from pandas import DataFrame
 
+def _fallback_stoploss_from_open(
+    open_relative_stop: float,
+    current_profit: float,
+    is_short: bool = False,
+    leverage: float = 1.0,
+) -> float:
+    """Exact Freqtrade ``stoploss_from_open`` math when ``freqtrade`` is not installed."""
+    _open_relative_stop = -abs(float(open_relative_stop))
+    lev = max(1.0, float(leverage or 1.0))
+    if is_short:
+        denom = 1.0 - float(current_profit) / lev
+        if denom <= 0.0:
+            return 1.0
+        stoploss = -1.0 + (1.0 - _open_relative_stop / lev) / denom
+    else:
+        denom = 1.0 + float(current_profit) / lev
+        if denom <= 0.0:
+            return 1.0
+        stoploss = 1.0 - (1.0 + _open_relative_stop / lev) / denom
+    return max(float(stoploss * lev), 0.0)
+
+
 try:
     from freqtrade.strategy import IStrategy, stoploss_from_open
 except ModuleNotFoundError:  # Allows direct import/testing in factor-lab-venv without freqtrade installed
@@ -16,18 +38,7 @@ except ModuleNotFoundError:  # Allows direct import/testing in factor-lab-venv w
         def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
             self.config: Dict[str, Any] = dict(config or {})
 
-    def stoploss_from_open(  # type: ignore[misc]
-        open_relative_stop: float,
-        current_profit: float,
-        is_short: bool = False,
-        leverage: float = 1.0,
-    ) -> float:
-        lev = max(1.0, float(leverage or 1.0))
-        if (not is_short and current_profit <= -1.0) or (is_short and current_profit >= 1.0):
-            return 1.0
-        if is_short:
-            return -1.0 + (1.0 - current_profit / lev - open_relative_stop / lev) / max(1e-12, 1.0 - current_profit / lev)
-        return 1.0 - (1.0 + open_relative_stop / lev) / max(1e-12, 1.0 + current_profit / lev)
+    stoploss_from_open = _fallback_stoploss_from_open  # type: ignore[assignment]
 
 
 def _inject_project_paths() -> Path:
@@ -219,13 +230,19 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
             sub = panel[p_name]
             max_ts = pd.to_datetime(sub["date"], utc=True).max()
             key_items.append((p_name, int(len(sub)), int(max_ts.value) if pd.notna(max_ts) else -1))
+        rp_env_items = tuple(sorted((k, v) for k, v in os.environ.items() if k.startswith("RP_")))
+        brake_env_path = os.environ.get("RP_CONSENSUS_BRAKE_FILE") or ""
+        brake_mtime = -1
+        if brake_env_path:
+            try:
+                bp = _paths().resolve_repo_path(brake_env_path)
+                brake_mtime = bp.stat().st_mtime_ns if bp.exists() else -1
+            except Exception:
+                brake_mtime = -1
         cache_key = (
             self.timeframe,
-            os.environ.get("RP_EXPRESSIONS_FILE", ""),
-            os.environ.get("RP_SELECTED_FACTORS_FILE", ""),
-            os.environ.get("RP_TAG", ""),
-            os.environ.get("RP_CONSENSUS_BRAKE_FILE", ""),
-            os.environ.get("RP_LSR_CROWDING_FILTER", ""),
+            rp_env_items,
+            brake_mtime,
             tuple(key_items),
         )
         base_pair = str(pair).split(":")[0]
@@ -241,6 +258,7 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
                 max_factors=max_factors,
             )
             profile = (os.environ.get("RP_RISK_PROFILE") or RISK_PROFILE_AGGRESSIVE).strip() or RISK_PROFILE_AGGRESSIVE
+            gross_env = os.environ.get("RP_GROSS_CAP")
             top_k_env = os.environ.get("RP_TOP_K")
             net_cap_env = os.environ.get("RP_NET_CAP")
             single_cap_env = os.environ.get("RP_SINGLE_PAIR_CAP")
@@ -248,6 +266,7 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
             risk_cfg = RiskConfig.from_profile(
                 profile,
                 timeframe=self.timeframe,
+                gross_cap=float(gross_env) if gross_env not in (None, "") else None,
                 top_k=int(top_k_env) if top_k_env not in (None, "") else None,
                 net_cap=float(net_cap_env) if net_cap_env not in (None, "") else None,
                 single_pair_cap=float(single_cap_env) if single_cap_env not in (None, "") else None,

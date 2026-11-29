@@ -1,4 +1,4 @@
-"""factor_lab CLI subparsers from rank-export through hub (rank portfolio, LEAN, strategy loop, rank-sweep, rl, combo, deploy, hub)."""
+"""factor_lab CLI subparsers from rank-export through shadow-step/shadow-reconcile (rank portfolio, LEAN, strategy loop, rank-sweep, rl, combo, deploy, hub, shadow)."""
 from __future__ import annotations
 
 import os

@@ -224,11 +224,8 @@ def _preflight_raw_ohlcv(args: list[str]) -> None:
 
 
 def _preflight_safe_trade(args: list[str]) -> None:
-    """Fail-closed guard for ``freqtrade trade``: require ``dry_run=true`` and zero exchange API keys unless explicitly overridden."""
-    import os as _os
+    """Fail-closed guard for ``freqtrade trade``: require ``dry_run=true`` and zero exchange API keys."""
     if "trade" not in args:
-        return
-    if _os.environ.get("AGENT_MARKET_ALLOW_LIVE_TRADE", "").strip() == "1":
         return
     repo_root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(repo_root / "src"))
