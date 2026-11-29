@@ -44,16 +44,17 @@ def resolve_agent(cfg: MiningConfig) -> str:
     if agent not in AGENT_CHOICES:
         raise ValueError(f"unsupported --agent {agent!r}; choose from {', '.join(AGENT_CHOICES)}")
     if agent == "auto":
-        for name in ("opencode", "hermes"):
-            if shutil.which(name):
-                agent = name
-                break
-        else:
+        found = [name for name in ("opencode", "hermes") if shutil.which(name)]
+        if not found:
             raise RuntimeError(
                 "agentic `mine` needs an external agent CLI but neither `opencode` nor `hermes` is on PATH. "
                 "Install one of them, pass `--agent openai` to use the OpenAI-compatible API, "
                 "or pass `--legacy-loop` for the previous batch miner."
             )
+        agent = found[0]
+        # An opencode without a configured model falls through to hermes when hermes exists.
+        if agent == "opencode" and "hermes" in found and not (cfg.agent_model or _opencode_cli_env().get("OPENCODE_MODEL")):
+            agent = "hermes"
     if agent == "opencode":
         env = _opencode_cli_env()
         if not (cfg.agent_model or env.get("OPENCODE_MODEL")):
@@ -76,7 +77,9 @@ def probe_command(context_path: Path) -> str:
 def memory_examples(store: FactorMemoryStore, cfg: MiningConfig) -> Dict[str, List[Dict[str, Any]]]:
     factor_cards = store.query_factor_cards(top_n=5, timeframe=cfg.timeframe, require_gate_pass=True)
     avoid = []
-    for card in store.query_failure_cards(top_n=10, timeframe=cfg.timeframe):
+    cards = store.query_failure_cards(top_n=len(store.failure_cards), timeframe=cfg.timeframe)
+    # Older runs wrote REAL_TEST3 (stage "holdout") failure cards; they must never reach the agent.
+    for card in [c for c in cards if (c.get("detail") or {}).get("stage") != "holdout"][:10]:
         detail = card.get("detail") or {}
         avoid.append({
             "expression": detail.get("expression", ""),
@@ -254,14 +257,18 @@ def run_agent(agent: str, workdir: Path, prompt: str, cfg: MiningConfig, *, run_
 
 
 def _json_object(text: str) -> Optional[Dict[str, Any]]:
-    match = re.search(r"\{.*\}", text or "", re.DOTALL)
-    if not match:
-        return None
-    try:
-        data = json.loads(match.group(0))
-    except json.JSONDecodeError:
-        return None
-    return data if isinstance(data, dict) else None
+    """First JSON dict in ```json fenced blocks, else in the raw text (prose braces are skipped)."""
+    text = text or ""
+    decoder = json.JSONDecoder()
+    for chunk in [*re.findall(r"```json\s*(.*?)```", text, re.DOTALL), text]:
+        for match in re.finditer(r"\{", chunk):
+            try:
+                data, _ = decoder.raw_decode(chunk, match.start())
+            except json.JSONDecodeError:
+                continue
+            if isinstance(data, dict):
+                return data
+    return None
 
 
 def read_candidates(path: Path, *, response_text: str = "") -> List[Dict[str, str]]:

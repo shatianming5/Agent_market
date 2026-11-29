@@ -70,6 +70,13 @@ from .parser_strategy import add_strategy_parsers
 # Argument parser
 # ============================================================
 
+def _pass_rate(value: str) -> float:
+    rate = float(value)
+    if not 0.0 < rate <= 1.0:
+        raise argparse.ArgumentTypeError(f"must be in (0, 1], got {value}")
+    return rate
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="factor_lab", description="Unified factor mining / backtest framework",
@@ -300,6 +307,8 @@ def build_parser():
     m.add_argument("--export-n", type=int, default=30, help="[agentic] max factors sent to the holdout audit/export")
     m.add_argument("--export-corr-gate", type=float, default=0.65,
                     help="[agentic] |rank corr| clustering gate for the diverse export")
+    m.add_argument("--holdout-min-pass-rate", type=_pass_rate, default=0.7,
+                    help="[agentic] share in (0, 1] of the frozen selection that must pass the REAL_TEST3 factor audit")
     m.set_defaults(func=cmd_mine)
 
     me = sub.add_parser("mine-export", help="export top-N from a mining checkpoint")

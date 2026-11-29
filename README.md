@@ -70,7 +70,7 @@ python scripts/factor_lab.py rank-backtest --tag exp1 --venue okx --top-k 3 --gr
 ## 测试
 
 ```bash
-make test        # tests/ 下 14 个测试文件（factor_lab + factor_hub，共 244 个用例）
+make test        # tests/ 下 14 个测试文件（factor_lab + factor_hub，共 248 个用例）
 make compile     # AST 编译检查
 make cli-help    # factor_lab CLI --help
 ```

@@ -4,9 +4,11 @@
 2. generate  - per loop, an external agent reads prepare.json/prompt.md, probes, writes candidates.json.
 3. evaluate  - candidates are re-probed in-process (agent claims are ignored); near-misses get one
                directed repair; rejections become FactorMemory failure cards for the next loop.
-4. holdout   - diverse export -> factor-level REAL_TEST3 audit -> portfolio gate (rank / LEAN / both).
-5. publish   - only when every gate passes: freqai_expressions_<tag>.json, factor cards, FactorHub.
-               Otherwise diagnostics are written, status is gate_failed and RuntimeError is raised.
+4. holdout   - diverse export (TRAIN3 + VAL3 only) freezes ``selected``; the whole selection then passes
+               or fails the REAL_TEST3 factor audit and portfolio gate (rank / LEAN / both).
+5. publish   - only when every gate passes, all of ``selected``: freqai_expressions_<tag>.json, factor
+               cards, FactorHub. Otherwise run-local diagnostics, status gate_failed, RuntimeError.
+               FactorMemory only ever receives search-period (Stage 2/3) information.
 """
 from __future__ import annotations
 
@@ -73,8 +75,8 @@ def _failure_card(tag: str, cfg: MiningConfig, pairs: Sequence[str], *, expressi
         "detail": {"expression": expression, "loop": loop, "stage": stage, "reasons": list(reasons),
                    "timeframe": cfg.timeframe,
                    "metrics": {k: metrics.get(k) for k in ("oos_ic", "raw_ic", "neutralized_ic", "exposure_r2",
-                                                           "residual_ic_ratio", "sign_agree", "max_corr_to_pool",
-                                                           "holdout_ic") if k in metrics}},
+                                                           "residual_ic_ratio", "sign_agree", "max_corr_to_pool")
+                                if k in metrics}},
         "repair_recipe": dict(metrics.get("repair_hints") or agent_probe.repair_hints(reasons, metrics)),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
@@ -153,6 +155,8 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     # Stage 1: prepare. Window and agent checks fail before any data is loaded.
     _prepare_config(cfg)
     holdout_audit.check_windows(cfg)
+    if not 0.0 < float(cfg.holdout_min_pass_rate) <= 1.0:
+        raise ValueError(f"holdout_min_pass_rate must be in (0, 1], got {cfg.holdout_min_pass_rate}")
     agent = agent_miner.resolve_agent(cfg)
     root = mining.state_dir(tag)
     wdir = root / "workflow"
@@ -192,7 +196,8 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
                           prepared=prepared, pairs=pairs, survivors=survivors, evaluated=evaluated,
                           store=store, rejection_stats=stats)
 
-    # Stage 4: diverse selection -> factor-level holdout audit -> portfolio gate.
+    # Stage 4: diverse selection on the pre-holdout panel, then frozen: REAL_TEST3 results never filter
+    # or reorder `selected`, they only pass or fail it as a whole.
     selected: List[CandidateRecord] = []
     if survivors:
         rank_cache = agent_probe.pool_rank_cache(panel, [c.expression for c in survivors], cfg)
@@ -201,49 +206,40 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
             family_max=mining._family_limit_for_top_n(int(cfg.max_same_family_in_top40), int(cfg.export_n)),  # noqa: SLF001
         )
     failed_gates: List[str] = []
-    passed: List[CandidateRecord] = []
-    audit_rows: List[Dict[str, Any]] = []
+    audit: Dict[str, Any] = {"status": holdout_audit.STATUS_FAILED, "n_passed": 0, "factors": []}
     if selected:
         audit = holdout_audit.audit_factors(big, selected, cfg, out_dir=wdir, base_feats=usable or base_cols)
-        passed, audit_rows = audit["passed_candidates"], audit["factors"]
     if not survivors:
         failed_gates.append("mining_no_survivors")
-    elif not passed:
+    elif audit["status"] != holdout_audit.STATUS_PASSED:
         failed_gates.append("factor_audit")
     gate: Dict[str, Any] = {"mode": cfg.portfolio_gate, "status": "skipped", "failed_gates": []}
-    if passed:
+    if not failed_gates:
         cand_state = wdir / "holdout_candidates.json"
-        _write_json(cand_state, {"config": asdict(cfg), "survivors": [asdict(c) for c in passed]})
+        _write_json(cand_state, {"config": asdict(cfg), "survivors": [asdict(c) for c in selected]})
         gate = holdout_audit.run_portfolio_gate(cfg, tag=tag, candidate_state=cand_state, pairs=pairs, out_dir=wdir)
         failed_gates += [f"portfolio_{g}" for g in gate["failed_gates"]]
     else:
-        _write_json(wdir / "portfolio_gate.json", {**gate, "reason": "no factor passed the holdout audit"})
+        _write_json(wdir / "portfolio_gate.json", {**gate, "reason": f"skipped after {', '.join(failed_gates)}"})
 
     # Stage 5: publish or fail closed.
     summary: Dict[str, Any] = {
         "tag": tag, "agent": agent, "status": "passed" if not failed_gates else "gate_failed",
         "real_test3": list(cfg.real_test3), "pre_holdout_cut": cut, "loops": int(cfg.rounds),
-        "n_survivors": len(survivors), "n_selected": len(selected), "n_audit_passed": len(passed),
+        "n_survivors": len(survivors), "n_selected": len(selected), "n_audit_passed": audit["n_passed"],
         "portfolio_gate_mode": cfg.portfolio_gate, "portfolio_gate_status": gate["status"],
         "failed_gates": failed_gates, "workflow_dir": str(wdir), "expressions_file": "",
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     if failed_gates:
-        failures = [
-            _failure_card(tag, cfg, pairs, expression=row["expression"], reasons=row["failed_checks"] or failed_gates,
-                          stage="holdout", loop=int(cfg.rounds), metrics=row)
-            for row in audit_rows
-        ]
-        store.merge_payload({"failure_cards": failures})
-        store.save()
         _write_json(root / "workflow_summary.json", summary)
         (root / "workflow_summary.md").write_text(_summary_md(summary), encoding="utf-8")
         raise RuntimeError(f"agentic mining `{tag}` failed closed on gates: {', '.join(failed_gates)}; "
                            f"diagnostics in {wdir}")
 
-    audit_by_expr = {row["expression"]: row for row in audit_rows}
+    audit_by_expr = {row["expression"]: row for row in audit["factors"]}
     rows = []
-    for i, cand in enumerate(passed):
+    for i, cand in enumerate(selected):
         audit_row = audit_by_expr[cand.expression]
         rows.append({
             **mining._candidate_export_row(cand, i),  # noqa: SLF001
@@ -258,7 +254,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     store.merge_payload({"factor_cards": [
         {"card_id": f"{tag}:{row['name']}", "name": row["name"], "expression": row["expression"],
          "hypothesis": row["hypothesis"], "timeframe": cfg.timeframe, "universe": pairs, "target_col": TARGET_COL,
-         "metrics": {"weighted_score": row["fitness"], "oos_ic": row["oos_ic"], "holdout_ic": row["holdout_ic"],
+         "metrics": {"weighted_score": row["fitness"], "oos_ic": row["oos_ic"],  # TRAIN3 + VAL3 metrics only
                      "neutralized_ic": row["neutralized_ic"], "exposure_r2": row["exposure_r2"]},
          "gate_pass": True, "run_id": tag, "category_tags": list(row["family_tags"])}
         for row in rows
@@ -272,4 +268,4 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     _write_json(root / "workflow_summary.json", summary)
     (root / "workflow_summary.md").write_text(_summary_md(summary), encoding="utf-8")
     print(f"[workflow] passed: exported {len(rows)} factors -> {out}", flush=True)
-    return passed
+    return selected

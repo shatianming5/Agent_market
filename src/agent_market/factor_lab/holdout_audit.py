@@ -3,8 +3,8 @@
 * ``check_windows`` / ``pre_holdout_panel``: everything an agent can see ends
   before ``real_test3[0] - embargo_bars`` and forward labels that would look
   past that cut are masked (so the label horizon cannot leak either).
-* ``audit_factors``: factor-level audit evaluated only on rows in
-  ``[real_test3[0], real_test3[1])`` (pre-holdout history is only warm-up).
+* ``audit_factors``: pass/fail audit of the frozen selection as a whole, evaluated
+  only on rows in ``[real_test3[0], real_test3[1])`` (pre-holdout history is only warm-up).
 * ``run_portfolio_gate``: mandatory, fail-closed rank-backtest and/or
   mine-lean-gate on the same frozen window.
 """
@@ -61,10 +61,14 @@ def pre_holdout_cut(cfg: MiningConfig) -> pd.Timestamp:
 
 
 def pre_holdout_panel(big: pd.DataFrame, cfg: MiningConfig) -> pd.DataFrame:
-    """Rows strictly before the cut, with labels masked where the horizon crosses it."""
-    cut = pre_holdout_cut(cfg)
+    """Rows strictly before the pre-holdout cut, with labels masked where the horizon crosses it."""
+    return _cut_panel(big, pre_holdout_cut(cfg), int(cfg.label_period))
+
+
+def _cut_panel(big: pd.DataFrame, cut: pd.Timestamp, label_period: int) -> pd.DataFrame:
+    """Rows strictly before ``cut``; labels whose ``t + label_period`` is NaT or >= cut become NaN."""
     # big is sorted by (__pair__, date) like build_big's own label shift.
-    fwd_date = big.groupby("__pair__", sort=False)["date"].shift(-int(cfg.label_period))
+    fwd_date = big.groupby("__pair__", sort=False)["date"].shift(-label_period)
     leaks = fwd_date.isna() | (fwd_date >= cut)
     keep = big["date"] < cut
     out = big.loc[keep].copy()
@@ -112,8 +116,13 @@ def audit_factors(
     out_dir: Path,
     base_feats: Sequence[str],
 ) -> Dict[str, Any]:
-    """Factor-level REAL_TEST3 audit; sets ``holdout_ic`` on each candidate."""
+    """REAL_TEST3 audit of the frozen selection; sets ``holdout_ic`` on each candidate.
+
+    The selection passes or fails as a whole (pass rate >= ``holdout_min_pass_rate``); no
+    member is dropped or reordered on REAL_TEST3 results.
+    """
     rt0, rt1 = _ts(cfg.real_test3[0]), _ts(cfg.real_test3[1])
+    big = _cut_panel(big, rt1, int(cfg.label_period))  # nothing at or after real_test3[1], prices or labels
     exprs = [{"name": f"f{i + 1:03d}", "expression": c.expression} for i, c in enumerate(candidates)]
     val = validation.validate_panel(
         big, exprs, real_test3=cfg.real_test3, label_col="__fwd_ret__",
@@ -166,22 +175,24 @@ def audit_factors(
             "validation_max_exposure_corr": cand.max_exposure_corr,
             "exposure_count": cand.exposure_count,
         })
-    passed = [c for c, r in zip(candidates, factor_rows) if r["passes"]]
+    n_passed = sum(r["passes"] for r in factor_rows)
+    pass_rate = n_passed / len(candidates) if candidates else 0.0
     summary = {
         "window": list(cfg.real_test3),
         "evaluated_rows": int(mask.sum()),
         "thresholds": {
             "min_random_lift": float(cfg.holdout_min_lift),
             "max_exposure_r2": float(cfg.pure_residual_exposure_r2_gate),
+            "min_pass_rate": float(cfg.holdout_min_pass_rate),
         },
         "n_candidates": len(candidates),
-        "n_passed": len(passed),
-        "status": STATUS_PASSED if passed else STATUS_FAILED,
+        "n_passed": n_passed,
+        "pass_rate": pass_rate,
+        "status": STATUS_PASSED if candidates and pass_rate >= float(cfg.holdout_min_pass_rate) else STATUS_FAILED,
         "factors": factor_rows,
     }
     _write_json(out_dir / "holdout_factor_report.json", summary)
     _write_json(out_dir / "holdout_exposure_report.json", {"window": list(cfg.real_test3), "factors": exposure_rows})
-    summary["passed_candidates"] = passed
     return summary
 
 

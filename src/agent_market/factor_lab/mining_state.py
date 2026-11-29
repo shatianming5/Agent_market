@@ -152,6 +152,7 @@ class MiningConfig:
     export_n: int = 30
     export_corr_gate: float = 0.65
     holdout_min_lift: float = 1.5
+    holdout_min_pass_rate: float = 0.7  # share of the frozen selection that must pass the audit
 
 
 @dataclass
