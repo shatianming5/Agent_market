@@ -1,0 +1,820 @@
+"""Panel loading, ensemble scores, leverage, edge/regime filters, signal build and write-out.
+
+Split out of rank_portfolio.py; rank_portfolio re-exports every name here.
+"""
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import numpy as np
+import pandas as pd
+from agent_market import paths as repo_paths
+from agent_market.freqai.expression_engine import safe_eval_expression
+from agent_market.freqai.features import apply_configured_features
+from .paths import DEFAULT_PAIRS, FEATURE_FILE, KUCOIN_DIR, OKX_FUTURES_DIR, feather_for_pair
+from .timeframes import bars_for_hours, normalize_timeframe, timeframe_minutes
+from .rank_portfolio_models import (
+    ALLOWED_LEVERAGES,
+    FUTURES_VENUES,
+    RiskConfig,
+    SelectedFactor,
+    _normalize_pair,
+    _parse_pair_list,
+    _safe_float,
+)
+
+
+def _excluded_pair_set(cfg: RiskConfig) -> set[str]:
+    return set(_parse_pair_list(getattr(cfg, "exclude_pairs", ())))
+
+
+def _pair_file_token(pair: str) -> str:
+    base = _normalize_pair(pair).replace("/", "_")
+    if base.endswith("_USDT"):
+        return f"{base}_USDT"
+    return base
+
+
+def _market_data_root(*, data_venue: str = "kucoin", data_dir: Optional[str | Path] = None) -> Path:
+    if data_dir is not None:
+        return Path(data_dir)
+    venue = str(data_venue or "kucoin").strip().lower()
+    if venue in FUTURES_VENUES:
+        root = repo_paths.user_data_root() / "data" / venue / "futures"
+        if venue == "okx" and not root.exists():
+            return OKX_FUTURES_DIR
+        return root
+    return KUCOIN_DIR
+
+
+def _market_data_path(pair: str, *, timeframe: str, data_venue: str = "kucoin", data_dir: Optional[str | Path] = None) -> Path:
+    tf = normalize_timeframe(timeframe)
+    venue = str(data_venue or "kucoin").strip().lower()
+    root = _market_data_root(data_venue=venue, data_dir=data_dir)
+    if venue in FUTURES_VENUES:
+        return root / f"{_pair_file_token(pair)}-{tf}-futures.feather"
+    return feather_for_pair(pair, timeframe=tf, data_dir=root)
+
+
+def load_feature_panel(
+    *,
+    pairs: Optional[Sequence[str]] = None,
+    timeframe: str = "1h",
+    data_venue: str = "kucoin",
+    data_dir: Optional[str | Path] = None,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+) -> pd.DataFrame:
+    pair_list = list(pairs or DEFAULT_PAIRS)
+    tf = normalize_timeframe(timeframe)
+    root = _market_data_root(data_venue=data_venue, data_dir=data_dir)
+    feat_cfg = json.loads(FEATURE_FILE.read_text(encoding="utf-8-sig")) if FEATURE_FILE.exists() else {"features": []}
+    frames: List[pd.DataFrame] = []
+    missing: List[str] = []
+    for pair in pair_list:
+        path = _market_data_path(pair, timeframe=tf, data_venue=data_venue, data_dir=root)
+        if not path.exists():
+            missing.append(str(path))
+            continue
+        df = pd.read_feather(path)
+        df["date"] = pd.to_datetime(df["date"], utc=True)
+        df = apply_configured_features(df, feat_cfg)
+        df["__pair__"] = _normalize_pair(pair)
+        frames.append(df)
+    if not frames:
+        raise FileNotFoundError(f"no {data_venue} {tf} feature feathers found under {root}; missing={missing[:10]}")
+    panel = pd.concat(frames, ignore_index=True).sort_values(["__pair__", "date"]).reset_index(drop=True)
+    if start:
+        panel = panel.loc[panel["date"] >= pd.Timestamp(start, tz="UTC")]
+    if end:
+        panel = panel.loc[panel["date"] < pd.Timestamp(end, tz="UTC")]
+    return panel.reset_index(drop=True)
+
+
+def load_venue_ohlcv(
+    *,
+    venue: str = "okx",
+    timeframe: str = "1h",
+    pairs: Optional[Sequence[str]] = None,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+) -> pd.DataFrame:
+    venue_s = str(venue or "okx").lower()
+    if venue_s not in FUTURES_VENUES:
+        raise ValueError(f"rank portfolio futures venue must be one of {sorted(FUTURES_VENUES)}, got {venue!r}")
+    tf = normalize_timeframe(timeframe)
+    pair_list = list(pairs or DEFAULT_PAIRS)
+    root = repo_paths.user_data_root() / "data" / venue_s / "futures"
+    if venue_s == "okx" and not root.exists():
+        root = OKX_FUTURES_DIR
+    frames: List[pd.DataFrame] = []
+    missing: List[str] = []
+    for pair in pair_list:
+        token = _pair_file_token(pair)
+        path = root / f"{token}-{tf}-futures.feather"
+        if not path.exists():
+            missing.append(str(path))
+            continue
+        df = pd.read_feather(path)
+        df["date"] = pd.to_datetime(df["date"], utc=True)
+        df["__pair__"] = _normalize_pair(pair)
+        frames.append(df)
+    if not frames:
+        raise FileNotFoundError(f"no {venue_s} {tf} futures feathers found under {root}; missing={missing[:10]}")
+    out = pd.concat(frames, ignore_index=True).sort_values(["__pair__", "date"]).reset_index(drop=True)
+    if start:
+        out = out.loc[out["date"] >= pd.Timestamp(start, tz="UTC")]
+    if end:
+        out = out.loc[out["date"] < pd.Timestamp(end, tz="UTC")]
+    return out.reset_index(drop=True)
+
+
+def _eval_expression_by_pair(panel: pd.DataFrame, expression: str) -> pd.Series:
+    out = pd.Series(np.nan, index=panel.index, dtype="float64")
+    for _, idx in panel.groupby("__pair__", sort=False).groups.items():
+        sub = panel.loc[idx]
+        values = safe_eval_expression(expression, sub)
+        out.loc[idx] = np.asarray(values, dtype=np.float64)
+    return out.replace([np.inf, -np.inf], np.nan)
+
+
+def _xs_z(values: pd.Series, dates: pd.Series) -> pd.Series:
+    s = pd.Series(values, index=values.index, dtype="float64").replace([np.inf, -np.inf], np.nan)
+    date_key = pd.Series(pd.to_datetime(pd.Series(dates).to_numpy(), utc=True), index=s.index)
+    mean = s.groupby(date_key, sort=False).transform("mean")
+    sq_mean = s.pow(2).groupby(date_key, sort=False).transform("mean")
+    std = np.sqrt((sq_mean - mean.pow(2)).clip(lower=0.0))
+    z = (s - mean) / (std + 1e-9)
+    return z.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+
+
+def compute_ensemble_scores(
+    feature_panel: pd.DataFrame,
+    selected_factors: Sequence[SelectedFactor | Dict[str, Any]],
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    panel = feature_panel.copy()
+    if "__pair__" not in panel.columns:
+        raise ValueError("feature_panel must include __pair__")
+    panel["date"] = pd.to_datetime(panel["date"], utc=True)
+    score = pd.Series(0.0, index=panel.index, dtype="float64")
+    errors: List[Dict[str, str]] = []
+    used = 0
+    factors = [
+        f if isinstance(f, SelectedFactor) else SelectedFactor(**{k: f[k] for k in SelectedFactor.__dataclass_fields__ if k in f})
+        for f in selected_factors
+    ]
+    for factor in factors:
+        try:
+            raw = _eval_expression_by_pair(panel, factor.expression)
+            directed = raw * float(factor.direction)
+            score = score + _xs_z(directed, panel["date"]) * float(factor.weight)
+            used += 1
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"name": factor.name, "expression": factor.expression, "error": str(exc)[:240]})
+    out = panel[["date", "__pair__"]].copy()
+    out["rp_score"] = score.replace([np.inf, -np.inf], np.nan)
+    out["rp_score_z"] = _xs_z(out["rp_score"], out["date"])
+    return out, {"factor_count": len(factors), "used_factor_count": used, "errors": errors[:100]}
+
+
+def add_risk_columns(venue_panel: pd.DataFrame, *, timeframe: str = "1h") -> pd.DataFrame:
+    tf = normalize_timeframe(timeframe)
+    df = venue_panel.copy()
+    df["date"] = pd.to_datetime(df["date"], utc=True)
+    pieces: List[pd.DataFrame] = []
+    bars_24h = bars_for_hours(24, tf)
+    bars_72h = bars_for_hours(72, tf)
+    bars_96h = bars_for_hours(96, tf)
+    bars_30d = bars_for_hours(24 * 30, tf)
+    min_vol_periods = min(bars_30d, bars_for_hours(24, tf))
+    for _, sub in df.sort_values(["__pair__", "date"]).groupby("__pair__", sort=False):
+        sub = sub.copy()
+        close = sub["close"].astype("float64")
+        high = sub["high"].astype("float64")
+        low = sub["low"].astype("float64")
+        prev = close.shift(1)
+        tr = np.maximum(high - low, np.maximum((high - prev).abs(), (low - prev).abs()))
+        atr = pd.Series(tr, index=sub.index).ewm(span=14, adjust=False).mean()
+        sub["rp_atr_pct"] = (atr / (close.abs() + 1e-12)).replace([np.inf, -np.inf], np.nan)
+        sub["rp_mom_24h"] = (close / close.shift(bars_24h) - 1.0).replace([np.inf, -np.inf], np.nan)
+        sub["rp_mom_72h"] = (close / close.shift(bars_72h) - 1.0).replace([np.inf, -np.inf], np.nan)
+        ema = close.ewm(span=bars_96h, adjust=False).mean()
+        sub["rp_ma_gap_96h"] = (close / (ema + 1e-12) - 1.0).replace([np.inf, -np.inf], np.nan)
+        med = sub["volume"].astype("float64").rolling(bars_30d, min_periods=min_vol_periods).median()
+        sub["rp_volume_ratio"] = (sub["volume"].astype("float64") / (med + 1e-12)).replace([np.inf, -np.inf], np.nan)
+        pieces.append(sub)
+    out = pd.concat(pieces, ignore_index=True).sort_values(["date", "__pair__"]).reset_index(drop=True)
+    market = (
+        out.groupby("date", sort=True)[["rp_mom_24h", "rp_mom_72h", "rp_ma_gap_96h", "rp_atr_pct"]]
+        .median(numeric_only=True)
+        .rename(
+            columns={
+                "rp_mom_24h": "rp_market_mom_24h",
+                "rp_mom_72h": "rp_market_mom_72h",
+                "rp_ma_gap_96h": "rp_market_ma_gap_96h",
+                "rp_atr_pct": "rp_market_atr_pct",
+            }
+        )
+        .reset_index()
+    )
+    return out.merge(market, on="date", how="left").sort_values(["date", "__pair__"]).reset_index(drop=True)
+
+
+def stop_pct_from_atr(atr_pct: Any, cfg: RiskConfig) -> float:
+    atr = _safe_float(atr_pct, default=0.02)
+    if atr <= 0:
+        atr = 0.02
+    stop = float(cfg.atr_stop_mult) * atr
+    return float(max(float(cfg.min_stop_pct), min(float(cfg.max_stop_pct), stop)))
+
+
+def liquidation_distance(leverage: float, *, maintenance_margin: float = 0.005, fee_buffer: float = 0.003) -> float:
+    lev = max(1.0, float(leverage))
+    return float((1.0 / lev) - float(maintenance_margin) - float(fee_buffer))
+
+
+def reduce_leverage_for_liq(
+    requested_leverage: float,
+    stop_pct: float,
+    *,
+    maintenance_margin: float = 0.005,
+    fee_buffer: float = 0.003,
+    ten_x_requested: bool = False,
+) -> Tuple[float, float, bool]:
+    requested = max(1.0, float(requested_leverage))
+    levels = [lev for lev in ALLOWED_LEVERAGES if lev <= requested + 1e-9]
+    if not levels:
+        levels = [1]
+    for lev in levels:
+        dist = liquidation_distance(lev, maintenance_margin=maintenance_margin, fee_buffer=fee_buffer)
+        required = (5.0 if ten_x_requested and lev >= 10 else 3.0) * float(stop_pct)
+        if dist >= required:
+            return float(lev), float(dist), False
+    lev = 1.0
+    dist = liquidation_distance(lev, maintenance_margin=maintenance_margin, fee_buffer=fee_buffer)
+    return lev, dist, bool(dist < 3.0 * float(stop_pct))
+
+
+def choose_dynamic_leverage(
+    *,
+    side_rank: int,
+    score_z: float,
+    atr_pct: float,
+    volume_ratio: float,
+    stop_pct: float,
+    pair_edge_ic: float = 0.0,
+    edge_sign: float = 1.0,
+    cfg: RiskConfig,
+) -> Tuple[float, float, bool]:
+    abs_z = abs(_safe_float(score_z, default=0.0))
+    atr = max(0.0, _safe_float(atr_pct, default=0.02))
+    vol_ratio = _safe_float(volume_ratio, default=1.0)
+    if abs_z < 1.0:
+        requested = 2.0
+    elif abs_z < 1.25:
+        requested = 3.0
+    elif abs_z < 1.75:
+        requested = 5.0
+    else:
+        requested = 8.0
+
+    ten_x_ok = side_rank == 1 and abs_z >= 1.75 and atr <= 0.025 and vol_ratio >= 1.0
+    if ten_x_ok:
+        requested = 10.0
+    if atr > 0.04:
+        requested = min(requested, 3.0)
+    elif atr > 0.025:
+        requested = min(requested, 5.0)
+    if vol_ratio < 0.6:
+        requested = min(requested, 3.0)
+
+    if bool(getattr(cfg, "pair_edge_leverage", True)) and _edge_mode(cfg) == "rolling_ic":
+        edge = _safe_float(pair_edge_ic, default=0.0)
+        global_sign = _safe_float(edge_sign, default=0.0)
+        edge_abs = abs(edge)
+        aligned = global_sign != 0.0 and (edge * global_sign) > float(cfg.pair_edge_deadband)
+        if not aligned:
+            requested = min(requested, float(cfg.pair_edge_weak_cap))
+        elif edge_abs < float(cfg.pair_edge_strong_ic):
+            requested = min(requested, 3.0)
+        elif edge_abs < float(cfg.pair_edge_very_strong_ic):
+            requested = min(requested, 5.0)
+
+    requested = min(requested, float(cfg.leverage_cap))
+
+    return reduce_leverage_for_liq(
+        requested,
+        stop_pct,
+        maintenance_margin=cfg.maintenance_margin,
+        fee_buffer=cfg.fee_buffer,
+        ten_x_requested=ten_x_ok,
+    )
+
+
+def _effective_top_k(valid_count: int, cfg: RiskConfig) -> int:
+    if valid_count < 4:
+        return 0
+    k = int(cfg.top_k) if valid_count >= int(cfg.min_pairs_for_top_k) else int(cfg.low_pair_top_k)
+    return max(1, min(k, valid_count // 2))
+
+
+def _side_mode(cfg: RiskConfig) -> str:
+    mode = str(getattr(cfg, "side_mode", "both") or "both").strip().lower()
+    return mode if mode in {"both", "long", "short"} else "both"
+
+
+def _edge_mode(cfg: RiskConfig) -> str:
+    mode = str(getattr(cfg, "edge_mode", "off") or "off").strip().lower()
+    return mode if mode in {"off", "rolling_ic"} else "off"
+
+
+def _regime_mode(cfg: RiskConfig) -> str:
+    mode = str(getattr(cfg, "regime_mode", "off") or "off").strip().lower()
+    return mode if mode in {"off", "hq"} else "off"
+
+
+def _cross_sectional_rank_ic(group: pd.DataFrame) -> float:
+    valid = (
+        group["rp_score"].notna()
+        & group["rp_fwd_ret"].notna()
+        & np.isfinite(group["rp_score"].astype(float))
+        & np.isfinite(group["rp_fwd_ret"].astype(float))
+    )
+    if int(valid.sum()) < 4:
+        return np.nan
+    scores = group.loc[valid, "rp_score"].astype(float).rank(method="average")
+    returns = group.loc[valid, "rp_fwd_ret"].astype(float).rank(method="average")
+    corr = scores.corr(returns)
+    return float(corr) if np.isfinite(corr) else np.nan
+
+
+def add_causal_edge_columns(merged: pd.DataFrame, cfg: RiskConfig) -> pd.DataFrame:
+    """Attach a causal rolling IC direction estimate to each timestamp.
+
+    `rp_edge_ic` at timestamp t is computed from IC observations ending at
+    t-1. Each IC observation uses score_t versus close-to-close return t->t+1,
+    which is only known after the next candle closes. This keeps the rank
+    direction used for candle t from reading candle t->t+1.
+    """
+    out = merged.copy()
+    out["rp_edge_ic"] = 0.0
+    out["rp_edge_sign"] = 1.0
+    out["rp_pair_edge_ic"] = 0.0
+    out["rp_pair_edge_sign"] = 0.0
+    out["rp_sort_score"] = out["rp_score"].astype("float64")
+    out["rp_sort_score_z"] = out["rp_score_z"].astype("float64")
+    if _edge_mode(cfg) != "rolling_ic":
+        return out
+
+    out["rp_fwd_ret"] = (
+        out.sort_values(["__pair__", "date"])
+        .groupby("__pair__", sort=False)["close"]
+        .shift(-1)
+        .reindex(out.index)
+        / out["close"]
+        - 1.0
+    )
+    by_pair = out.sort_values(["__pair__", "date"]).groupby("__pair__", sort=False)
+    ic_by_date = out.groupby("date", sort=True)[["rp_score", "rp_fwd_ret"]].apply(_cross_sectional_rank_ic)
+    tf = normalize_timeframe(getattr(cfg, "timeframe", "1h"))
+    lookback = max(1, bars_for_hours(float(getattr(cfg, "edge_lookback_hours", 336) or 336), tf))
+    min_period_hours = float(getattr(cfg, "edge_min_periods", getattr(cfg, "edge_lookback_hours", 336)) or getattr(cfg, "edge_lookback_hours", 336))
+    min_periods = max(1, min(lookback, bars_for_hours(min_period_hours, tf)))
+    edge = ic_by_date.rolling(lookback, min_periods=min_periods).mean().shift(1)
+    deadband = abs(float(getattr(cfg, "edge_deadband", 0.0) or 0.0))
+    signs = pd.Series(0.0, index=edge.index, dtype="float64")
+    signs.loc[edge > deadband] = 1.0
+    signs.loc[edge < -deadband] = -1.0
+    out["rp_edge_ic"] = out["date"].map(edge).astype("float64").fillna(0.0)
+    out["rp_edge_sign"] = out["date"].map(signs).astype("float64").fillna(0.0)
+
+    def _pair_rolling_ic(sub: pd.DataFrame) -> pd.Series:
+        score = sub["rp_score"].astype("float64")
+        fwd = sub["rp_fwd_ret"].astype("float64")
+        return score.rolling(lookback, min_periods=min_periods).corr(fwd).shift(1)
+
+    pair_edge = by_pair[["rp_score", "rp_fwd_ret"]].apply(_pair_rolling_ic).reset_index(level=0, drop=True)
+    pair_edge = pair_edge.reindex(out.index).replace([np.inf, -np.inf], np.nan)
+    pair_sign = pd.Series(0.0, index=out.index, dtype="float64")
+    pair_sign.loc[pair_edge > float(cfg.pair_edge_deadband)] = 1.0
+    pair_sign.loc[pair_edge < -float(cfg.pair_edge_deadband)] = -1.0
+    out["rp_pair_edge_ic"] = pair_edge.astype("float64").fillna(0.0)
+    out["rp_pair_edge_sign"] = pair_sign.fillna(0.0)
+    out["rp_sort_score"] = out["rp_score"].astype("float64") * out["rp_edge_sign"]
+    out["rp_sort_score_z"] = out["rp_score_z"].astype("float64") * out["rp_edge_sign"]
+    out = out.drop(columns=["rp_fwd_ret"])
+    return out
+
+
+def _enforce_exposure_caps(group: pd.DataFrame, cfg: RiskConfig) -> pd.DataFrame:
+    out = group.copy()
+    weights = out["rp_target_weight"].astype("float64")
+    gross = float(weights.abs().sum())
+    if gross > float(cfg.gross_cap) and gross > 0:
+        weights = weights * (float(cfg.gross_cap) / gross)
+    pos_sum = float(weights[weights > 0].sum())
+    neg_sum = float((-weights[weights < 0]).sum())
+    net = pos_sum - neg_sum
+    if net > float(cfg.net_cap) and pos_sum > 0:
+        target_pos = float(cfg.net_cap) + neg_sum
+        weights.loc[weights > 0] = weights.loc[weights > 0] * max(0.0, target_pos / pos_sum)
+    elif net < -float(cfg.net_cap) and neg_sum > 0:
+        target_neg = float(cfg.net_cap) + pos_sum
+        weights.loc[weights < 0] = weights.loc[weights < 0] * max(0.0, target_neg / neg_sum)
+    out["rp_target_weight"] = weights
+    return out
+
+
+def _optional_float(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        out = float(value)
+    except Exception:
+        return None
+    return out if np.isfinite(out) else None
+
+
+def _regime_allows_entries(group: pd.DataFrame, cfg: RiskConfig, side_mode: str) -> bool:
+    if _regime_mode(cfg) != "hq":
+        return True
+    if group.empty:
+        return False
+
+    min_edge = float(max(0.0, getattr(cfg, "regime_min_edge_ic", 0.0) or 0.0))
+    edge_ic = _optional_float(group["rp_edge_ic"].iloc[0] if "rp_edge_ic" in group.columns else None)
+    if min_edge > 0.0 and (edge_ic is None or abs(edge_ic) < min_edge):
+        return False
+
+    max_mkt_atr = _optional_float(getattr(cfg, "regime_max_market_atr_pct", None))
+    mkt_atr = _optional_float(group["rp_market_atr_pct"].iloc[0] if "rp_market_atr_pct" in group.columns else None)
+    if max_mkt_atr is not None and mkt_atr is not None and mkt_atr > max_mkt_atr:
+        return False
+
+    if side_mode in {"both", "short"}:
+        regime_m24 = _optional_float(getattr(cfg, "regime_short_max_market_mom_24h", None))
+        regime_m72 = _optional_float(getattr(cfg, "regime_short_max_market_mom_72h", None))
+        m24 = _optional_float(group["rp_market_mom_24h"].iloc[0] if "rp_market_mom_24h" in group.columns else None)
+        m72 = _optional_float(group["rp_market_mom_72h"].iloc[0] if "rp_market_mom_72h" in group.columns else None)
+        if regime_m24 is not None and m24 is not None and m24 > regime_m24:
+            return False
+        if regime_m72 is not None and m72 is not None and m72 > regime_m72:
+            return False
+
+    min_pair_edge = float(max(0.0, getattr(cfg, "regime_min_pair_edge_ic", 0.0) or 0.0))
+    min_pair_count = int(max(0, getattr(cfg, "regime_min_pair_count", 0) or 0))
+    if min_pair_edge > 0.0 or min_pair_count > 0:
+        if "rp_pair_edge_ic" not in group.columns:
+            return False
+        edge_sign = _safe_float(group["rp_edge_sign"].iloc[0] if "rp_edge_sign" in group.columns else 0.0, default=0.0)
+        pair_edge = group["rp_pair_edge_ic"].astype("float64")
+        if abs(edge_sign) <= 1e-12:
+            aligned_count = 0
+        else:
+            aligned = (pair_edge * edge_sign) > float(getattr(cfg, "pair_edge_deadband", 0.0) or 0.0)
+            if min_pair_edge > 0.0:
+                aligned = aligned & (pair_edge.abs() >= min_pair_edge)
+            aligned_count = int(aligned.sum())
+        if aligned_count < min_pair_count:
+            return False
+
+    return True
+
+
+def _passes_entry_filters(row: pd.Series, side: int, cfg: RiskConfig) -> bool:
+    pair = str(row.get("__pair__") or row.get("pair") or "")
+    if pair and pair in _excluded_pair_set(cfg):
+        return False
+
+    min_pair_entry = float(max(0.0, getattr(cfg, "pair_edge_min_entry_ic", 0.0) or 0.0))
+    if min_pair_entry > 0.0 and _edge_mode(cfg) == "rolling_ic":
+        edge_sign = _safe_float(row.get("rp_edge_sign"), default=0.0)
+        pair_edge = _safe_float(row.get("rp_pair_edge_ic"), default=0.0)
+        if edge_sign == 0.0 or (pair_edge * edge_sign) < min_pair_entry:
+            return False
+
+    max_atr = _optional_float(getattr(cfg, "max_entry_atr_pct", None))
+    atr = _optional_float(row.get("rp_atr_pct"))
+    if max_atr is not None and atr is not None and atr > max_atr:
+        return False
+
+    mom24 = _optional_float(row.get("rp_mom_24h"))
+    if side < 0:
+        short_max_24 = _optional_float(getattr(cfg, "short_max_mom_24h", None))
+        if short_max_24 is not None and mom24 is not None and mom24 > short_max_24:
+            return False
+        mom72 = _optional_float(row.get("rp_mom_72h"))
+        short_max_72 = _optional_float(getattr(cfg, "short_max_mom_72h", None))
+        if short_max_72 is not None and mom72 is not None and mom72 > short_max_72:
+            return False
+        market24 = _optional_float(row.get("rp_market_mom_24h"))
+        market_max_24 = _optional_float(getattr(cfg, "short_max_market_mom_24h", None))
+        if market_max_24 is not None and market24 is not None and market24 > market_max_24:
+            return False
+        market72 = _optional_float(row.get("rp_market_mom_72h"))
+        market_max_72 = _optional_float(getattr(cfg, "short_max_market_mom_72h", None))
+        if market_max_72 is not None and market72 is not None and market72 > market_max_72:
+            return False
+        market_gap = _optional_float(row.get("rp_market_ma_gap_96h"))
+        market_max_gap = _optional_float(getattr(cfg, "short_max_market_ma_gap", None))
+        if market_max_gap is not None and market_gap is not None and market_gap > market_max_gap:
+            return False
+    elif side > 0:
+        long_min_24 = _optional_float(getattr(cfg, "long_min_mom_24h", None))
+        if long_min_24 is not None and mom24 is not None and mom24 < long_min_24:
+            return False
+    return True
+
+
+def _should_exit_held(row: pd.Series, side: int, cfg: RiskConfig) -> bool:
+    min_pair_hold = float(max(0.0, getattr(cfg, "pair_edge_min_hold_ic", 0.0) or 0.0))
+    if min_pair_hold > 0.0 and _edge_mode(cfg) == "rolling_ic":
+        edge_sign = _safe_float(row.get("rp_edge_sign"), default=0.0)
+        pair_edge = _safe_float(row.get("rp_pair_edge_ic"), default=0.0)
+        if edge_sign == 0.0 or (pair_edge * edge_sign) < min_pair_hold:
+            return True
+
+    if side < 0:
+        mom24 = _optional_float(row.get("rp_mom_24h"))
+        exit_24 = _optional_float(getattr(cfg, "short_exit_mom_24h", None))
+        if exit_24 is not None and mom24 is not None and mom24 > exit_24:
+            return True
+        mom72 = _optional_float(row.get("rp_mom_72h"))
+        exit_72 = _optional_float(getattr(cfg, "short_exit_mom_72h", None))
+        if exit_72 is not None and mom72 is not None and mom72 > exit_72:
+            return True
+        market24 = _optional_float(row.get("rp_market_mom_24h"))
+        market_exit_24 = _optional_float(getattr(cfg, "short_exit_market_mom_24h", None))
+        if market_exit_24 is not None and market24 is not None and market24 > market_exit_24:
+            return True
+        market_gap = _optional_float(row.get("rp_market_ma_gap_96h"))
+        market_exit_gap = _optional_float(getattr(cfg, "short_exit_market_ma_gap", None))
+        if market_exit_gap is not None and market_gap is not None and market_gap > market_exit_gap:
+            return True
+    return False
+
+
+def _passes_score_threshold(row: pd.Series, side: int, cfg: RiskConfig) -> bool:
+    threshold = float(getattr(cfg, "min_abs_score_z", 0.0) or 0.0)
+    if threshold <= 0:
+        return True
+    z = _safe_float(row.get("rp_score_z", 0.0), default=0.0)
+    return abs(z) >= threshold
+
+
+def _coerce_utc_timestamp(value: Any) -> Optional[pd.Timestamp]:
+    if value in (None, ""):
+        return None
+    ts = pd.Timestamp(value)
+    if ts.tzinfo is None:
+        return ts.tz_localize("UTC")
+    return ts.tz_convert("UTC")
+
+
+def _warmup_start_for_rank_signals(start: Optional[str], cfg: RiskConfig) -> Tuple[Optional[str], Dict[str, Any]]:
+    start_ts = _coerce_utc_timestamp(start)
+    if start_ts is None:
+        return start, {"enabled": False, "requested_start": str(start) if start else None}
+
+    tf = normalize_timeframe(getattr(cfg, "timeframe", "1h"))
+    risk_warmup_hours = int(max(24 * 30, 96, 72, 24))
+    edge_warmup_hours = 0
+    if _edge_mode(cfg) == "rolling_ic":
+        edge_warmup_hours = int(max(
+            0,
+            int(getattr(cfg, "edge_lookback_hours", 0) or 0),
+            int(getattr(cfg, "edge_min_periods", 0) or 0),
+        ))
+    # Round trip through bars so non-1h timeframes request enough whole candles.
+    warmup_bars = int(max(
+        0,
+        bars_for_hours(risk_warmup_hours, tf),
+        bars_for_hours(edge_warmup_hours, tf),
+    ))
+    if warmup_bars <= 0:
+        return start, {"enabled": False, "requested_start": start_ts.isoformat()}
+
+    warmup_minutes = int(warmup_bars * timeframe_minutes(tf))
+    load_start_ts = start_ts - pd.Timedelta(minutes=warmup_minutes)
+    load_start = load_start_ts.strftime("%Y-%m-%d %H:%M:%S")
+    return load_start, {
+        "enabled": True,
+        "requested_start": start_ts.isoformat(),
+        "load_start": load_start_ts.isoformat(),
+        "warmup_hours": float(warmup_minutes) / 60.0,
+        "warmup_bars": warmup_bars,
+        "edge_warmup_hours": edge_warmup_hours,
+        "risk_warmup_hours": risk_warmup_hours,
+    }
+
+
+def build_rank_signals(
+    score_frame: pd.DataFrame,
+    venue_panel: pd.DataFrame,
+    cfg: RiskConfig,
+    *,
+    trading_start: Optional[Any] = None,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    risk_columns = {
+        "rp_atr_pct",
+        "rp_mom_24h",
+        "rp_mom_72h",
+        "rp_volume_ratio",
+        "rp_ma_gap_96h",
+        "rp_market_mom_24h",
+        "rp_market_mom_72h",
+        "rp_market_ma_gap_96h",
+        "rp_market_atr_pct",
+    }
+    if risk_columns.issubset(set(venue_panel.columns)):
+        venue = venue_panel.copy()
+        venue["date"] = pd.to_datetime(venue["date"], utc=True)
+    else:
+        venue = add_risk_columns(venue_panel, timeframe=getattr(cfg, "timeframe", "1h"))
+    scores = score_frame.copy()
+    scores["date"] = pd.to_datetime(scores["date"], utc=True)
+    merged = venue.merge(scores, on=["date", "__pair__"], how="left")
+    merged["rp_score"] = merged["rp_score"].replace([np.inf, -np.inf], np.nan)
+    merged["rp_score_z"] = merged["rp_score_z"].replace([np.inf, -np.inf], np.nan)
+    merged = add_causal_edge_columns(merged, cfg)
+    merged["rp_rank"] = 0
+    merged["rp_side"] = 0
+    merged["rp_target_weight"] = 0.0
+    merged["rp_leverage"] = 1.0
+    merged["rp_stop_pct"] = merged["rp_atr_pct"].map(lambda x: stop_pct_from_atr(x, cfg))
+    merged["rp_liq_distance"] = liquidation_distance(1.0, maintenance_margin=cfg.maintenance_margin, fee_buffer=cfg.fee_buffer)
+    merged["rp_liq_reject"] = False
+    merged["rp_kill_mode"] = "normal"
+    merged["rp_rebalance"] = False
+    merged["rp_exit_long"] = False
+    merged["rp_exit_short"] = False
+
+    rows: List[pd.DataFrame] = []
+    liquidation_rejects = 0
+    regime_blocks = 0
+    held: Dict[str, Dict[str, float]] = {}
+    side_mode = _side_mode(cfg)
+    rebalance_bars = max(1, int(getattr(cfg, "rebalance_hours", 1) or 1))
+    trading_start_ts = _coerce_utc_timestamp(trading_start)
+    trade_date_i = 0
+    for _, group in merged.groupby("date", sort=True):
+        group_date = pd.Timestamp(group["date"].iloc[0])
+        if trading_start_ts is not None and group_date < trading_start_ts:
+            continue
+        date_i = trade_date_i
+        trade_date_i += 1
+        g = group.copy()
+        valid = (
+            g["rp_score"].notna()
+            & np.isfinite(g["rp_score"])
+            & g["rp_sort_score"].notna()
+            & np.isfinite(g["rp_sort_score"])
+            & (g["rp_edge_sign"].astype(float) != 0.0)
+            & g["close"].notna()
+        )
+        valid_count = int(valid.sum())
+        if valid_count:
+            ranks = g.loc[valid, "rp_sort_score"].rank(method="first", ascending=False).astype(int)
+            g.loc[valid, "rp_rank"] = ranks
+        k = _effective_top_k(valid_count, cfg)
+        is_rebalance = (date_i % rebalance_bars) == 0
+        if not is_rebalance:
+            for idx in g.index:
+                pair = str(g.at[idx, "__pair__"])
+                prev = held.get(pair)
+                if not prev:
+                    continue
+                held_side = int(prev["side"])
+                if _should_exit_held(g.loc[idx], held_side, cfg):
+                    if held_side > 0:
+                        g.at[idx, "rp_exit_long"] = True
+                    elif held_side < 0:
+                        g.at[idx, "rp_exit_short"] = True
+                    held.pop(pair, None)
+                    continue
+                g.at[idx, "rp_side"] = int(prev["side"])
+                g.at[idx, "rp_target_weight"] = float(prev["target_weight"])
+                g.at[idx, "rp_leverage"] = float(prev["leverage"])
+                g.at[idx, "rp_stop_pct"] = stop_pct_from_atr(g.at[idx, "rp_atr_pct"], cfg)
+                g.at[idx, "rp_liq_distance"] = float(prev["liq_distance"])
+            rows.append(g)
+            continue
+        g["rp_rebalance"] = True
+        held = {}
+        if k <= 0:
+            rows.append(g)
+            continue
+        if not _regime_allows_entries(g.loc[valid], cfg, side_mode):
+            regime_blocks += 1
+            g["rp_kill_mode"] = "regime_hq"
+            rows.append(g)
+            continue
+        valid_idx = g.loc[valid].sort_values("rp_sort_score", ascending=False).index.tolist()
+        long_idx = valid_idx[:k] if side_mode in {"both", "long"} else []
+        short_idx = valid_idx[-k:] if side_mode in {"both", "short"} else []
+        sleeve_count = (1 if long_idx else 0) + (1 if short_idx else 0)
+        gross_slot = float(cfg.gross_cap) / float(max(1, sleeve_count * k))
+
+        for side, indices in ((1, long_idx), (-1, short_idx)):
+            for side_rank, idx in enumerate(indices, start=1):
+                if not _passes_score_threshold(g.loc[idx], side, cfg):
+                    continue
+                if not _passes_entry_filters(g.loc[idx], side, cfg):
+                    continue
+                stop_pct = stop_pct_from_atr(g.at[idx, "rp_atr_pct"], cfg)
+                risk_cap = float(cfg.risk_per_trade) / max(stop_pct, 1e-9)
+                target_abs = min(gross_slot, float(cfg.single_pair_cap), risk_cap)
+                lev, liq_dist, rejected = choose_dynamic_leverage(
+                    side_rank=side_rank,
+                    score_z=float(g.at[idx, "rp_score_z"] or 0.0),
+                    atr_pct=float(g.at[idx, "rp_atr_pct"] if pd.notna(g.at[idx, "rp_atr_pct"]) else 0.02),
+                    volume_ratio=float(g.at[idx, "rp_volume_ratio"] if pd.notna(g.at[idx, "rp_volume_ratio"]) else 1.0),
+                    stop_pct=stop_pct,
+                    pair_edge_ic=float(g.at[idx, "rp_pair_edge_ic"] if pd.notna(g.at[idx, "rp_pair_edge_ic"]) else 0.0),
+                    edge_sign=float(g.at[idx, "rp_edge_sign"] if pd.notna(g.at[idx, "rp_edge_sign"]) else 0.0),
+                    cfg=cfg,
+                )
+                if rejected:
+                    liquidation_rejects += 1
+                    g.at[idx, "rp_liq_reject"] = True
+                    g.at[idx, "rp_liq_distance"] = liq_dist
+                    continue
+                g.at[idx, "rp_side"] = side
+                g.at[idx, "rp_target_weight"] = float(side) * float(target_abs)
+                g.at[idx, "rp_leverage"] = float(lev)
+                g.at[idx, "rp_stop_pct"] = float(stop_pct)
+                g.at[idx, "rp_liq_distance"] = float(liq_dist)
+
+        g = _enforce_exposure_caps(g, cfg)
+        for _, row in g.loc[g["rp_target_weight"].abs() > 0].iterrows():
+            held[str(row["__pair__"])] = {
+                "side": float(row["rp_side"]),
+                "target_weight": float(row["rp_target_weight"]),
+                "leverage": float(row["rp_leverage"]),
+                "liq_distance": float(row["rp_liq_distance"]),
+            }
+        rows.append(g)
+
+    signals = pd.concat(rows, ignore_index=True).sort_values(["date", "__pair__"]).reset_index(drop=True)
+    signals["pair"] = signals["__pair__"]
+    cols_first = [
+        "date", "pair", "rp_score", "rp_score_z", "rp_rank", "rp_side",
+        "rp_target_weight", "rp_leverage", "rp_stop_pct", "rp_kill_mode",
+        "rp_rebalance", "rp_edge_ic", "rp_edge_sign", "rp_sort_score", "rp_sort_score_z",
+        "rp_pair_edge_ic", "rp_pair_edge_sign",
+        "rp_atr_pct", "rp_mom_24h", "rp_mom_72h", "rp_volume_ratio",
+        "rp_ma_gap_96h", "rp_market_mom_24h", "rp_market_mom_72h", "rp_market_ma_gap_96h",
+        "rp_market_atr_pct", "rp_liq_distance", "rp_liq_reject", "rp_exit_long", "rp_exit_short",
+        "open", "high", "low", "close", "volume",
+    ]
+    keep = [c for c in cols_first if c in signals.columns]
+    other = [c for c in signals.columns if c not in keep and not c.startswith("__")]
+    signals = signals[keep + other]
+    diagnostics = {
+        "timeframe": getattr(cfg, "timeframe", "1h"),
+        "rebalance_bars": int(rebalance_bars),
+        "rebalance_minutes": int(getattr(cfg, "rebalance_minutes", rebalance_bars * 60) or rebalance_bars * 60),
+        "rows": int(len(signals)),
+        "dates": int(signals["date"].nunique()),
+        "pairs": int(signals["pair"].nunique()),
+        "liquidation_rejects": int(liquidation_rejects),
+        "regime_blocks": int(regime_blocks),
+        "avg_gross": float(signals.groupby("date")["rp_target_weight"].apply(lambda s: s.abs().sum()).mean() or 0.0),
+        "max_gross": float(signals.groupby("date")["rp_target_weight"].apply(lambda s: s.abs().sum()).max() or 0.0),
+        "max_abs_net": float(signals.groupby("date")["rp_target_weight"].sum().abs().max() or 0.0),
+    }
+    return signals, diagnostics
+
+
+def _artifact_dir(tag: str) -> Path:
+    out = repo_paths.artifacts_root() / "rank_portfolio" / tag
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def write_signal_files(signals: pd.DataFrame, signal_dir: Path) -> Dict[str, Any]:
+    signal_dir.mkdir(parents=True, exist_ok=True)
+    all_path = signal_dir / "all.feather"
+    signals.reset_index(drop=True).to_feather(all_path)
+    per_pair: Dict[str, str] = {}
+    for pair, sub in signals.groupby("pair", sort=True):
+        token = _pair_file_token(pair)
+        path = signal_dir / f"{token}.feather"
+        sub.reset_index(drop=True).to_feather(path)
+        per_pair[str(pair)] = str(path)
+    return {"all": str(all_path), "per_pair": per_pair}
+
+
+def write_selected_factors(selected: Sequence[SelectedFactor], path: Path, report: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": "rank-portfolio-v1",
+        "timestamp": time.time(),
+        "selected_n": len(selected),
+        "selection_report": report,
+        "factors": [asdict(f) for f in selected],
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
