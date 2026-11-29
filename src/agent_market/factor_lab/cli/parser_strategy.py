@@ -24,6 +24,7 @@ from .commands_strategy import (
     cmd_strategy_loop_replay,
     cmd_strategy_loop_doctor,
 )
+from .commands_shadow import add_shadow_parsers
 from .common import FUTURES_VENUE_CHOICES, DATA_VENUE_CHOICES, _default_lean_bin
 
 
@@ -548,3 +549,5 @@ def add_strategy_parsers(sub):
     h.add_argument("--no-activate", action="store_true",
                    help="register deployment but don't activate it")
     h.set_defaults(func=cmd_hub)
+
+    add_shadow_parsers(sub)

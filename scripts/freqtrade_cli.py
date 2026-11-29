@@ -223,6 +223,23 @@ def _preflight_raw_ohlcv(args: list[str]) -> None:
     )
 
 
+def _preflight_safe_trade(args: list[str]) -> None:
+    """Fail-closed guard for ``freqtrade trade``: require ``dry_run=true`` and zero exchange API keys unless explicitly overridden."""
+    import os as _os
+    if "trade" not in args:
+        return
+    if _os.environ.get("AGENT_MARKET_ALLOW_LIVE_TRADE", "").strip() == "1":
+        return
+    repo_root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(repo_root / "src"))
+    from agent_market.factor_lab.shadow_trading import ShadowSafetyError, assert_zero_key_dry_run_config
+    cfg_args = _arg_values(args, "--config") + _arg_values(args, "-c")
+    try:
+        assert_zero_key_dry_run_config(cfg_args, cli_args=args)
+    except (ShadowSafetyError, FileNotFoundError) as exc:
+        raise SystemExit(f"[agent_market] trade safety gate blocked execution: {exc}") from exc
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     _bootstrap_freqtrade_sys_path()
     args = list(sys.argv[1:] if argv is None else argv)
@@ -234,6 +251,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if "--no-ohlcv-preflight" in args:
         skip_preflight = True
         args = [a for a in args if a != "--no-ohlcv-preflight"]
+    _preflight_safe_trade(args)
     if not disable:
         _patch_offline_markets(force=_force_offline_markets_for_args(args))
     if not skip_preflight:

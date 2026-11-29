@@ -9,7 +9,25 @@ import numpy as np
 import pandas as pd
 from pandas import DataFrame
 
-from freqtrade.strategy import IStrategy, stoploss_from_open
+try:
+    from freqtrade.strategy import IStrategy, stoploss_from_open
+except ModuleNotFoundError:  # Allows direct import/testing in factor-lab-venv without freqtrade installed
+    class IStrategy:  # type: ignore[no-redef]
+        def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
+            self.config: Dict[str, Any] = dict(config or {})
+
+    def stoploss_from_open(  # type: ignore[misc]
+        open_relative_stop: float,
+        current_profit: float,
+        is_short: bool = False,
+        leverage: float = 1.0,
+    ) -> float:
+        lev = max(1.0, float(leverage or 1.0))
+        if (not is_short and current_profit <= -1.0) or (is_short and current_profit >= 1.0):
+            return 1.0
+        if is_short:
+            return -1.0 + (1.0 - current_profit / lev - open_relative_stop / lev) / max(1e-12, 1.0 - current_profit / lev)
+        return 1.0 - (1.0 + open_relative_stop / lev) / max(1e-12, 1.0 + current_profit / lev)
 
 
 def _inject_project_paths() -> Path:
@@ -41,7 +59,7 @@ def _pair_token(pair: str) -> str:
 
 
 class ELRankPortfolioLeverageStrategy(IStrategy):
-    """Signal-file driven rank portfolio strategy for OKX isolated futures."""
+    """Cross-sectional rank portfolio strategy supporting both live candle-by-candle self-evaluation and static signal feathers."""
 
     timeframe = (os.environ.get("RP_TIMEFRAME") or "1h").strip() or "1h"
     can_short = True
@@ -50,10 +68,25 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
     use_custom_stoploss = True
     use_exit_signal = True
     process_only_new_candles = True
-    startup_candle_count: int = 1
+    startup_candle_count: int = (
+        1 if (os.environ.get("RP_SIGNAL_MODE") or "auto").strip().lower() == "static" else 240
+    )
 
-    _signals_by_pair: Dict[str, DataFrame] = {}
+    _signals_by_pair: Dict[str, DataFrame]
     _signal_dir: Optional[Path] = None
+    _live_cache_key: Optional[tuple] = None
+    _live_signals_by_pair: Dict[str, DataFrame]
+    _live_last_report: Optional[Dict[str, Any]] = None
+    _anchor_trading_start: Optional[pd.Timestamp] = None
+
+    def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
+        try:
+            super().__init__(config or {})
+        except TypeError:
+            super().__init__()
+            if not hasattr(self, "config"):
+                self.config = dict(config or {})
+        self.reset_signal_cache()
 
     @staticmethod
     def _env_float(name: str, default: float) -> float:
@@ -64,6 +97,26 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
             return float(raw)
         except Exception:
             return float(default)
+
+    @staticmethod
+    def _env_bool(name: str, default: bool = False) -> bool:
+        raw = os.environ.get(name)
+        if raw in (None, ""):
+            return default
+        return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+    @staticmethod
+    def _signal_mode() -> str:
+        mode = (os.environ.get("RP_SIGNAL_MODE") or "auto").strip().lower()
+        return mode if mode in {"auto", "live", "static"} else "auto"
+
+    def reset_signal_cache(self) -> None:
+        self._signals_by_pair = {}
+        self._signal_dir = None
+        self._live_cache_key = None
+        self._live_signals_by_pair = {}
+        self._live_last_report = None
+        self._anchor_trading_start = None
 
     def _resolve_signal_dir(self) -> Path:
         if self._signal_dir is not None:
@@ -113,7 +166,7 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
             ])
         keep = [
             "date", "rp_score", "rp_score_z", "rp_rank", "rp_side",
-            "rp_target_weight", "rp_leverage", "rp_stop_pct", "rp_kill_mode",
+            "rp_target_weight", "rp_leverage", "rp_stop_pct", "rp_liq_distance", "rp_kill_mode",
             "rp_rebalance", "rp_exit_long", "rp_exit_short",
         ]
         keep = [col for col in keep if col in sig.columns]
@@ -121,11 +174,146 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
         self._signals_by_pair[pair] = sig
         return sig
 
+    def _collect_dp_ohlcv_panel(self, current_pair: str, current_df: DataFrame) -> Dict[str, DataFrame]:
+        base_current = str(current_pair).split(":")[0] if current_pair else ""
+        panel: Dict[str, DataFrame] = {}
+        dp = getattr(self, "dp", None)
+        whitelist: list[str] = []
+        if dp is not None and hasattr(dp, "current_whitelist"):
+            try:
+                whitelist = list(dp.current_whitelist() or [])
+            except Exception:
+                whitelist = []
+        if current_pair and current_pair not in whitelist:
+            whitelist.append(current_pair)
+        for p in whitelist:
+            base_p = str(p).split(":")[0]
+            if base_p == base_current and not current_df.empty:
+                panel[base_p] = current_df
+                continue
+            if dp is not None and hasattr(dp, "ohlcv"):
+                try:
+                    other = dp.ohlcv(p, self.timeframe)
+                    if other is not None and not other.empty:
+                        panel[base_p] = other
+                except Exception:
+                    continue
+        if base_current and base_current not in panel and not current_df.empty:
+            panel[base_current] = current_df
+        return panel
+
+    def _evaluate_live_signals_for_pair(self, pair: str, current_df: DataFrame) -> DataFrame:
+        from agent_market.factor_lab.live_evaluator import (
+            evaluate_live_rank_panel,
+            load_live_selected_factors,
+            resolve_consensus_brake,
+        )
+        from agent_market.factor_lab.rank_portfolio_models import RISK_PROFILE_AGGRESSIVE, RiskConfig
+
+        panel = self._collect_dp_ohlcv_panel(pair, current_df)
+        if not panel:
+            return pd.DataFrame()
+
+        key_items = []
+        for p_name in sorted(panel):
+            sub = panel[p_name]
+            max_ts = pd.to_datetime(sub["date"], utc=True).max()
+            key_items.append((p_name, int(len(sub)), int(max_ts.value) if pd.notna(max_ts) else -1))
+        cache_key = (
+            self.timeframe,
+            os.environ.get("RP_EXPRESSIONS_FILE", ""),
+            os.environ.get("RP_SELECTED_FACTORS_FILE", ""),
+            os.environ.get("RP_TAG", ""),
+            os.environ.get("RP_CONSENSUS_BRAKE_FILE", ""),
+            os.environ.get("RP_LSR_CROWDING_FILTER", ""),
+            tuple(key_items),
+        )
+        base_pair = str(pair).split(":")[0]
+        if self._live_cache_key != cache_key:
+            expr_file = os.environ.get("RP_EXPRESSIONS_FILE") or None
+            sf_file = os.environ.get("RP_SELECTED_FACTORS_FILE") or None
+            tag = os.environ.get("RP_TAG") or None
+            max_factors = int(self._env_float("RP_MAX_FACTORS", 30.0))
+            factors, factor_meta = load_live_selected_factors(
+                expressions_file=expr_file,
+                selected_factors_file=sf_file,
+                tag=tag,
+                max_factors=max_factors,
+            )
+            profile = (os.environ.get("RP_RISK_PROFILE") or RISK_PROFILE_AGGRESSIVE).strip() or RISK_PROFILE_AGGRESSIVE
+            top_k_env = os.environ.get("RP_TOP_K")
+            net_cap_env = os.environ.get("RP_NET_CAP")
+            single_cap_env = os.environ.get("RP_SINGLE_PAIR_CAP")
+            rebal_min_env = os.environ.get("RP_REBALANCE_MINUTES")
+            risk_cfg = RiskConfig.from_profile(
+                profile,
+                timeframe=self.timeframe,
+                top_k=int(top_k_env) if top_k_env not in (None, "") else None,
+                net_cap=float(net_cap_env) if net_cap_env not in (None, "") else None,
+                single_pair_cap=float(single_cap_env) if single_cap_env not in (None, "") else None,
+                rebalance_minutes=int(rebal_min_env) if rebal_min_env not in (None, "") else None,
+            )
+
+            trading_start_raw = os.environ.get("RP_TRADING_START") or None
+            if trading_start_raw:
+                trading_start = pd.Timestamp(trading_start_raw, tz="UTC") if pd.Timestamp(trading_start_raw).tzinfo is None else pd.Timestamp(trading_start_raw).tz_convert("UTC")
+            else:
+                if self._anchor_trading_start is None:
+                    earliest = min(pd.to_datetime(df_p["date"], utc=True).min() for df_p in panel.values() if not df_p.empty)
+                    self._anchor_trading_start = pd.Timestamp(earliest)
+                trading_start = self._anchor_trading_start
+
+            brake_source: Any = os.environ.get("RP_CONSENSUS_BRAKE_FILE") or None
+            if brake_source is None:
+                l_scale = os.environ.get("RP_CONSENSUS_MAX_NET_LONG_SCALE")
+                s_scale = os.environ.get("RP_CONSENSUS_MAX_NET_SHORT_SCALE")
+                if l_scale not in (None, "") or s_scale not in (None, ""):
+                    brake_source = {
+                        "max_net_long_scale": float(l_scale) if l_scale not in (None, "") else 1.0,
+                        "max_net_short_scale": float(s_scale) if s_scale not in (None, "") else 1.0,
+                    }
+            signals, eval_report = evaluate_live_rank_panel(
+                panel,
+                selected_factors=factors,
+                risk_cfg=risk_cfg,
+                timeframe=self.timeframe,
+                trading_start=trading_start,
+                cg_dir=os.environ.get("RP_CG_DIR") or None,
+                lsr_dir=os.environ.get("RP_LSR_DIR") or None,
+                funding_dir=os.environ.get("RP_FUNDING_DIR") or None,
+                apply_lsr_crowding=self._env_bool("RP_LSR_CROWDING_FILTER", False),
+                lsr_crowding_damp=self._env_float("RP_LSR_CROWDING_DAMP", 0.5),
+                consensus_brake=resolve_consensus_brake(brake_source),
+            )
+            eval_report["factor_source"] = factor_meta
+            keep = [
+                "date", "rp_score", "rp_score_z", "rp_rank", "rp_side",
+                "rp_target_weight", "rp_leverage", "rp_stop_pct", "rp_liq_distance", "rp_kill_mode",
+                "rp_rebalance", "rp_exit_long", "rp_exit_short",
+            ]
+            keep = [c for c in keep if c in signals.columns]
+            by_pair: Dict[str, DataFrame] = {}
+            for p_key, sub in signals.groupby("pair", sort=False):
+                by_pair[str(p_key)] = sub[keep].drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
+            self._live_signals_by_pair = by_pair
+            self._live_last_report = eval_report
+            self._live_cache_key = cache_key
+        return self._live_signals_by_pair.get(base_pair, pd.DataFrame())
+
     def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
         pair = str(metadata.get("pair") or "") if isinstance(metadata, dict) else ""
         df = dataframe.copy()
         df["date"] = pd.to_datetime(df["date"], utc=True)
-        sig = self._load_pair_signals(pair)
+        mode = self._signal_mode()
+        sig = pd.DataFrame()
+        if mode in {"static", "auto"}:
+            sig = self._load_pair_signals(pair)
+        if mode == "live" or (
+            mode == "auto"
+            and not df.empty
+            and (sig.empty or pd.to_datetime(sig["date"], utc=True).max() < df["date"].max())
+        ):
+            sig = self._evaluate_live_signals_for_pair(pair, df)
         if not sig.empty:
             df = df.merge(sig, on="date", how="left")
         defaults: Dict[str, Any] = {
@@ -136,6 +324,7 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
             "rp_target_weight": 0.0,
             "rp_leverage": 1.0,
             "rp_stop_pct": 0.10,
+            "rp_liq_distance": 0.99,
             "rp_kill_mode": "normal",
             "rp_rebalance": False,
             "rp_exit_long": False,

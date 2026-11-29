@@ -1,0 +1,754 @@
+"""Zero-key dry_run=true shadow trading book and backtest dollar reconciler.
+
+Drives ``ELRankPortfolioLeverageStrategy`` strictly candle-by-candle (each bar ``T`` sees
+only closed candles ``<= T``) under a hard zero-exchange-credential ``dry_run=true`` safety
+gate, records virtual ``$10,000`` account equity/orders, and reconciles the shadow ledger
+against an independent full-window batch ``factor_pnl.simulate_dollar_ledger`` backtest.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+import importlib.util
+import json
+import os
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+from agent_market import paths as repo_paths
+from agent_market.freqtrade_preflight import assert_raw_ohlcv
+
+from . import data as data_mod
+from .coinglass_client import CoinglassClient
+from .factor_pnl import simulate_dollar_ledger
+from .live_evaluator import (
+    evaluate_live_rank_panel,
+    load_live_selected_factors,
+    resolve_consensus_brake,
+)
+from .lsr_collector import collect_lsr_batch_snapshot
+from .rank_portfolio import _load_funding_panel
+from .rank_portfolio_models import RISK_PROFILE_AGGRESSIVE, RiskConfig, _normalize_pair
+from .rank_portfolio_signals import _market_data_path
+from .timeframes import normalize_timeframe
+
+DEFAULT_SHADOW_CONFIG = "user_data/config_okx_futures_shadow_dryrun.json"
+_FORBIDDEN_EXCHANGE_CRED_KEYS: tuple[str, ...] = (
+    "key",
+    "secret",
+    "password",
+    "apiKey",
+    "api_key",
+    "privateKey",
+    "private_key",
+    "uid",
+    "walletAddress",
+)
+_FORBIDDEN_ENV_CRED_VARS: tuple[str, ...] = (
+    "FREQTRADE__EXCHANGE__KEY",
+    "FREQTRADE__EXCHANGE__SECRET",
+    "FREQTRADE__EXCHANGE__PASSWORD",
+    "FREQTRADE__EXCHANGE__API_KEY",
+    "FREQTRADE__EXCHANGE__APIKEY",
+    "FREQTRADE__EXCHANGE__PRIVATE_KEY",
+    "FREQTRADE__EXCHANGE__UID",
+)
+
+
+class ShadowSafetyError(RuntimeError):
+    """Raised when a shadow or trade run violates dry_run=true or zero-exchange-key rules."""
+
+
+def assert_zero_key_dry_run_config(
+    config_paths: str | Path | Sequence[str | Path],
+    *,
+    cli_args: Optional[Sequence[str]] = None,
+    environ: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Fail-closed check: require ``dry_run is True`` and zero exchange API credentials."""
+    env = os.environ if environ is None else environ
+    args_list = list(cli_args or ())
+    for bad_flag in ("--live", "--no-dry-run", "--dry-run=false", "--dry-run=0"):
+        if bad_flag in args_list:
+            raise ShadowSafetyError(f"refusing non-dry-run CLI flag: {bad_flag}")
+
+    env_dry = str(env.get("FREQTRADE__DRY_RUN", "")).strip().lower()
+    if env_dry and env_dry not in {"true", "1"}:
+        raise ShadowSafetyError(f"refusing FREQTRADE__DRY_RUN={env_dry!r}; shadow trading requires dry_run=true")
+
+    for env_key in _FORBIDDEN_ENV_CRED_VARS:
+        if str(env.get(env_key, "")).strip():
+            raise ShadowSafetyError(f"refusing non-empty exchange credential env var: {env_key}")
+
+    raw_list = [config_paths] if isinstance(config_paths, (str, Path)) else list(config_paths)
+    if not raw_list:
+        raise ShadowSafetyError("at least one Freqtrade config JSON is required to verify dry_run=true")
+
+    merged: Dict[str, Any] = {}
+    exchange_merged: Dict[str, Any] = {}
+    for raw in raw_list:
+        cfg_path = repo_paths.resolve_repo_path(str(raw))
+        if not cfg_path.exists() and not Path(raw).is_absolute():
+            fallback = (repo_paths.REPO_ROOT / str(raw)).resolve()
+            if fallback.exists():
+                cfg_path = fallback
+        if not cfg_path.exists():
+            raise FileNotFoundError(f"shadow config not found: {cfg_path}")
+        payload = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(payload, Mapping):
+            raise ShadowSafetyError(f"invalid JSON object in {cfg_path}")
+        merged.update(payload)
+        if isinstance(payload.get("exchange"), Mapping):
+            exchange_merged.update(payload["exchange"])
+    merged["exchange"] = exchange_merged
+
+    if merged.get("dry_run") is not True:
+        raise ShadowSafetyError(
+            f"refusing config with dry_run={merged.get('dry_run')!r}; shadow trading requires boolean dry_run=true"
+        )
+    for cred_key in _FORBIDDEN_EXCHANGE_CRED_KEYS:
+        val = exchange_merged.get(cred_key)
+        if val is not None and str(val).strip() != "":
+            raise ShadowSafetyError(
+                f"refusing config with non-empty exchange.{cred_key}; shadow trading forbids exchange API keys"
+            )
+    return merged
+
+
+@contextmanager
+def _scoped_env(overrides: Mapping[str, Optional[str]]) -> Iterator[None]:
+    saved: Dict[str, Optional[str]] = {k: os.environ.get(k) for k in overrides}
+    try:
+        for k, v in overrides.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = str(v)
+        yield
+    finally:
+        for k, old in saved.items():
+            if old is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old
+
+
+class _ShadowDataProvider:
+    """Minimal Freqtrade DataProvider shim over closed OHLCV slices."""
+
+    def __init__(self, ohlcv_by_pair: Mapping[str, pd.DataFrame], timeframe: str) -> None:
+        self._timeframe = timeframe
+        self._whitelist = [f"{_normalize_pair(p)}:USDT" for p in ohlcv_by_pair]
+        self._ohlcv = {_normalize_pair(p): df.copy() for p, df in ohlcv_by_pair.items()}
+        self._analyzed: Dict[str, pd.DataFrame] = {}
+
+    def current_whitelist(self) -> List[str]:
+        return list(self._whitelist)
+
+    def ohlcv(self, pair: str, timeframe: Optional[str] = None, **_: Any) -> pd.DataFrame:
+        return self._ohlcv.get(_normalize_pair(pair), pd.DataFrame()).copy()
+
+    def set_analyzed(self, pair: str, df: pd.DataFrame) -> None:
+        self._analyzed[_normalize_pair(pair)] = df
+
+    def get_analyzed_dataframe(self, pair: str, timeframe: Optional[str] = None) -> Tuple[pd.DataFrame, Optional[datetime]]:
+        df = self._analyzed.get(_normalize_pair(pair), pd.DataFrame())
+        return df, None
+
+
+class _ShadowWallets:
+    def __init__(self, equity_usd: float) -> None:
+        self._equity_usd = float(equity_usd)
+
+    def get_total_stake_amount(self) -> float:
+        return self._equity_usd
+
+
+_STRATEGY_CLS_CACHE: Optional[Any] = None
+
+
+def _load_strategy_class() -> Any:
+    global _STRATEGY_CLS_CACHE
+    if _STRATEGY_CLS_CACHE is not None:
+        return _STRATEGY_CLS_CACHE
+    strat_path = Path(__file__).resolve().parents[3] / "user_data" / "strategies" / "ELRankPortfolioLeverageStrategy.py"
+    spec = importlib.util.spec_from_file_location("agent_market_el_rank_strategy", strat_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"unable to load strategy from {strat_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _STRATEGY_CLS_CACHE = module.ELRankPortfolioLeverageStrategy
+    return _STRATEGY_CLS_CACHE
+
+
+def _shadow_dir(shadow_id: str, shadow_root: Optional[str | Path] = None) -> Path:
+    base = Path(shadow_root) if shadow_root is not None else (repo_paths.artifacts_root() / "factor_lab" / "shadow")
+    out = base / str(shadow_id)
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def _load_raw_ohlcv_panel(
+    pairs: Sequence[str],
+    *,
+    venue: str,
+    timeframe: str,
+    data_dir: Optional[Path] = None,
+    as_of: Optional[pd.Timestamp] = None,
+) -> Dict[str, pd.DataFrame]:
+    tf = normalize_timeframe(timeframe)
+    panel: Dict[str, pd.DataFrame] = {}
+    missing: List[str] = []
+    for raw_pair in pairs:
+        norm_pair = _normalize_pair(raw_pair)
+        path = _market_data_path(norm_pair, timeframe=tf, data_venue=venue, data_dir=data_dir)
+        if not path.exists():
+            missing.append(str(path))
+            continue
+        df = pd.read_feather(path)
+        df["date"] = pd.to_datetime(df["date"], utc=True).dt.as_unit("ns")
+        df = df[["date", "open", "high", "low", "close", "volume"]].drop_duplicates("date", keep="last").sort_values("date")
+        if as_of is not None:
+            df = df.loc[df["date"] <= as_of]
+        df = df.reset_index(drop=True)
+        if not df.empty:
+            panel[norm_pair] = df
+    if not panel:
+        raise FileNotFoundError(f"no {venue} {tf} raw OHLCV feathers found; missing={missing[:8]}")
+    return panel
+
+
+def _resolve_venue_data_dir(cfg: Mapping[str, Any], venue: str, data_dir_override: Optional[str | Path]) -> Optional[Path]:
+    if data_dir_override is not None:
+        return repo_paths.resolve_repo_path(str(data_dir_override))
+    raw_datadir = str(cfg.get("datadir") or "").strip()
+    if not raw_datadir:
+        return None
+    dd = repo_paths.resolve_repo_path(raw_datadir)
+    fut_sub = dd / "futures"
+    if venue in {"okx", "bybit", "binance"} and fut_sub.exists():
+        return fut_sub
+    return dd
+
+
+def run_shadow_step(
+    *,
+    shadow_id: str = "okx_4h_shadow",
+    ft_config: str | Path = DEFAULT_SHADOW_CONFIG,
+    expressions_file: Optional[str | Path] = None,
+    selected_factors_file: Optional[str | Path] = None,
+    tag: Optional[str] = None,
+    max_factors: int = 30,
+    timeframe: Optional[str] = None,
+    pairs: Optional[Sequence[str] | str] = None,
+    data_dir: Optional[str | Path] = None,
+    cg_dir: Optional[str | Path] = None,
+    lsr_dir: Optional[str | Path] = None,
+    funding_dir: Optional[str | Path] = None,
+    trading_start: Optional[str] = None,
+    as_of: Optional[str] = None,
+    max_new_bars: Optional[int] = None,
+    refresh_ohlcv: bool = False,
+    refresh_lsr: bool = False,
+    apply_lsr_crowding: bool = False,
+    lsr_crowding_damp: float = 0.5,
+    consensus_brake_file: Optional[str | Path] = None,
+    capital_usd: Optional[float] = None,
+    min_notional_usd: float = 10.0,
+    risk_profile: str = RISK_PROFILE_AGGRESSIVE,
+    rebalance_hours: Optional[int] = None,
+    side_mode: Optional[str] = None,
+    top_k: Optional[int] = None,
+    gross_cap: Optional[float] = None,
+    net_cap: Optional[float] = None,
+    single_pair_cap: Optional[float] = None,
+    edge_mode: Optional[str] = None,
+    score_threshold: Optional[float] = None,
+    risk_per_trade: Optional[float] = None,
+    leverage_cap: Optional[float] = None,
+    shadow_root: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Advance the zero-key ``dry_run=true`` shadow book causally up to ``as_of`` (or latest bar)."""
+    cfg_payload = assert_zero_key_dry_run_config(ft_config)
+    venue = str((cfg_payload.get("exchange") or {}).get("name") or "okx").strip().lower()
+    tf = normalize_timeframe(timeframe or str(cfg_payload.get("timeframe") or "4h"))
+    resolved_data_dir = _resolve_venue_data_dir(cfg_payload, venue, data_dir)
+
+    userdir = repo_paths.resolve_repo_path(str(cfg_payload.get("user_data_dir") or "user_data"))
+    extra_dd = [resolved_data_dir.parent if (resolved_data_dir and resolved_data_dir.name == "futures") else resolved_data_dir] if resolved_data_dir else None
+    assert_raw_ohlcv(userdir, extra_datadirs=extra_dd, include_userdir_data=not bool(extra_dd))
+
+    if pairs is None:
+        raw_wl = (cfg_payload.get("exchange") or {}).get("pair_whitelist") or []
+        pair_list = [_normalize_pair(p) for p in raw_wl]
+    elif isinstance(pairs, str):
+        pair_list = [_normalize_pair(p) for p in pairs.split(",") if p.strip()]
+    else:
+        pair_list = [_normalize_pair(p) for p in pairs]
+
+    out_dir = _shadow_dir(shadow_id, shadow_root=shadow_root)
+    state_path = out_dir / "shadow_state.json"
+    sig_path = out_dir / "shadow_signals.feather"
+    orders_path = out_dir / "shadow_orders.jsonl"
+    prev_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else None
+
+    refresh_report: Dict[str, Any] = {"ohlcv": "skipped", "lsr": "skipped"}
+    if refresh_ohlcv:
+        now_utc = datetime.now(timezone.utc)
+        start_dl = (now_utc - timedelta(days=45)).strftime("%Y-%m-%d")
+        end_dl = (now_utc + timedelta(days=1)).strftime("%Y-%m-%d")
+        if venue == "okx":
+            dl_counts = data_mod.download_okx_futures(
+                start=start_dl,
+                end=end_dl,
+                pairs=pair_list,
+                timeframe=tf,
+                data_dir=resolved_data_dir or data_mod.OKX_FUTURES_DIR,
+            )
+            refresh_report["ohlcv"] = dl_counts
+        else:
+            refresh_report["ohlcv"] = f"unsupported_live_refresh_venue:{venue}"
+
+    if refresh_lsr:
+        try:
+            client = CoinglassClient()
+            refresh_report["lsr"] = collect_lsr_batch_snapshot(pair_list, lsr_dir=lsr_dir, client=client)
+        except (ValueError, RuntimeError) as exc:
+            if "COINGLASS_API_KEY" in str(exc):
+                refresh_report["lsr"] = "skipped_missing_api_key"
+            else:
+                raise
+
+    as_of_ts: Optional[pd.Timestamp] = None
+    if as_of:
+        ts_tmp = pd.Timestamp(as_of)
+        as_of_ts = ts_tmp.tz_localize("UTC") if ts_tmp.tzinfo is None else ts_tmp.tz_convert("UTC")
+
+    raw_panel = _load_raw_ohlcv_panel(pair_list, venue=venue, timeframe=tf, data_dir=resolved_data_dir, as_of=as_of_ts)
+    all_dates = sorted({ts for df in raw_panel.values() for ts in pd.to_datetime(df["date"], utc=True)})
+    if not all_dates:
+        raise ValueError("no closed OHLCV bars available for shadow step")
+
+    if prev_state is not None:
+        risk_dict = dict(prev_state["risk_config"])
+        risk_dict["exclude_pairs"] = tuple(risk_dict.get("exclude_pairs") or ())
+        risk_cfg = RiskConfig(**risk_dict)
+        cap = float(prev_state["capital_usd"])
+        min_notional = float(prev_state["min_notional_usd"])
+        eff_start_ts = pd.Timestamp(prev_state["trading_start"])
+        if eff_start_ts.tzinfo is None:
+            eff_start_ts = eff_start_ts.tz_localize("UTC")
+        f_cfg = prev_state["factor_spec"]
+        factors, factor_meta = load_live_selected_factors(
+            expressions_file=f_cfg.get("expressions_file"),
+            selected_factors_file=f_cfg.get("selected_factors_file"),
+            tag=f_cfg.get("tag"),
+            max_factors=int(f_cfg.get("max_factors", max_factors)),
+        )
+    else:
+        factors, factor_meta = load_live_selected_factors(
+            expressions_file=expressions_file,
+            selected_factors_file=selected_factors_file,
+            tag=tag,
+            max_factors=max_factors,
+        )
+        risk_cfg = RiskConfig.from_profile(
+            risk_profile,
+            timeframe=tf,
+            rebalance_hours=rebalance_hours,
+            side_mode=side_mode,
+            top_k=top_k,
+            gross_cap=gross_cap,
+            net_cap=net_cap,
+            single_pair_cap=single_pair_cap,
+            edge_mode=edge_mode,
+            min_abs_score_z=score_threshold,
+            risk_per_trade=risk_per_trade,
+            leverage_cap=leverage_cap,
+        )
+        cap = float(capital_usd if capital_usd is not None else (cfg_payload.get("dry_run_wallet") or 10000.0))
+        min_notional = float(min_notional_usd)
+        if trading_start:
+            ts_s = pd.Timestamp(trading_start)
+            eff_start_ts = ts_s.tz_localize("UTC") if ts_s.tzinfo is None else ts_s.tz_convert("UTC")
+        else:
+            default_idx = max(0, len(all_dates) - 24)
+            eff_start_ts = pd.Timestamp(all_dates[default_idx])
+
+    existing_sig = pd.read_feather(sig_path) if sig_path.exists() else pd.DataFrame()
+    last_eval_date: Optional[pd.Timestamp] = None
+    if not existing_sig.empty:
+        existing_sig["date"] = pd.to_datetime(existing_sig["date"], utc=True).dt.as_unit("ns")
+        last_eval_date = pd.Timestamp(existing_sig["date"].max())
+
+    candidate_dates = [
+        pd.Timestamp(d)
+        for d in all_dates
+        if pd.Timestamp(d) >= eff_start_ts and (last_eval_date is None or pd.Timestamp(d) > last_eval_date)
+    ]
+    if max_new_bars is not None and int(max_new_bars) > 0:
+        candidate_dates = candidate_dates[: int(max_new_bars)]
+
+    StrategyCls = _load_strategy_class()
+    f_spec = (
+        dict(prev_state["factor_spec"])
+        if prev_state is not None
+        else {
+            "expressions_file": str(expressions_file) if expressions_file is not None else None,
+            "selected_factors_file": str(selected_factors_file) if selected_factors_file is not None else None,
+            "tag": str(tag) if tag is not None else None,
+            "max_factors": int(max_factors),
+        }
+    )
+
+    env_map: Dict[str, Optional[str]] = {
+        "RP_SIGNAL_MODE": "live",
+        "RP_TIMEFRAME": tf,
+        "RP_EXPRESSIONS_FILE": f_spec.get("expressions_file"),
+        "RP_SELECTED_FACTORS_FILE": f_spec.get("selected_factors_file"),
+        "RP_TAG": f_spec.get("tag"),
+        "RP_MAX_FACTORS": str(f_spec.get("max_factors", max_factors)),
+        "RP_RISK_PROFILE": risk_cfg.profile,
+        "RP_GROSS_CAP": str(risk_cfg.gross_cap),
+        "RP_NET_CAP": str(risk_cfg.net_cap),
+        "RP_SINGLE_PAIR_CAP": str(risk_cfg.single_pair_cap),
+        "RP_TOP_K": str(risk_cfg.top_k),
+        "RP_SIDE_MODE": str(risk_cfg.side_mode),
+        "RP_SCORE_THRESHOLD": str(risk_cfg.min_abs_score_z),
+        "RP_REBALANCE_MINUTES": str(risk_cfg.rebalance_minutes),
+        "RP_RISK_PER_TRADE": str(risk_cfg.risk_per_trade),
+        "RP_MAX_LEVERAGE": str(risk_cfg.leverage_cap),
+        "RP_EDGE_MODE": str(risk_cfg.edge_mode),
+        "RP_EDGE_LOOKBACK_HOURS": str(risk_cfg.edge_lookback_hours),
+        "RP_EDGE_MIN_PERIODS": str(risk_cfg.edge_min_periods),
+        "RP_EDGE_DEADBAND": str(risk_cfg.edge_deadband),
+        "RP_TRADING_START": eff_start_ts.isoformat(),
+        "RP_CG_DIR": str(cg_dir) if cg_dir is not None else None,
+        "RP_LSR_DIR": str(lsr_dir) if lsr_dir is not None else None,
+        "RP_FUNDING_DIR": str(funding_dir) if funding_dir is not None else None,
+        "RP_LSR_CROWDING_FILTER": "1" if apply_lsr_crowding else "0",
+        "RP_LSR_CROWDING_DAMP": str(lsr_crowding_damp),
+        "RP_CONSENSUS_BRAKE_FILE": str(consensus_brake_file) if consensus_brake_file is not None else None,
+    }
+
+    new_slices: List[pd.DataFrame] = []
+    appended_orders: List[Dict[str, Any]] = []
+
+    with _scoped_env(env_map):
+        strategy = StrategyCls(config=dict(cfg_payload))
+        strategy.timeframe = tf
+        strategy.wallets = _ShadowWallets(cap)
+        for bar_ts in candidate_dates:
+            prefix_panel = {p: df.loc[df["date"] <= bar_ts].copy() for p, df in raw_panel.items()}
+            dp = _ShadowDataProvider(prefix_panel, tf)
+            strategy.dp = dp
+            bar_rows: List[pd.DataFrame] = []
+            for norm_pair in sorted(prefix_panel):
+                ft_pair = f"{norm_pair}:USDT"
+                p_df = prefix_panel[norm_pair]
+                if p_df.empty:
+                    continue
+                ind = strategy.populate_indicators(p_df, {"pair": ft_pair})
+                ind["enter_long"] = 0
+                ind["enter_short"] = 0
+                ind["enter_tag"] = ""
+                ind["exit_long"] = 0
+                ind["exit_short"] = 0
+                ind = strategy.populate_entry_trend(ind, {"pair": ft_pair})
+                ind = strategy.populate_exit_trend(ind, {"pair": ft_pair})
+                dp.set_analyzed(ft_pair, ind)
+                cur = ind.loc[pd.to_datetime(ind["date"], utc=True) == bar_ts].copy()
+                if cur.empty:
+                    continue
+                cur["pair"] = norm_pair
+                bar_rows.append(cur)
+                row0 = cur.iloc[-1]
+                w = float(row0.get("rp_target_weight", 0.0) or 0.0)
+                if bool(row0.get("rp_rebalance")) and abs(w) > 1e-12:
+                    side_label = "long" if w > 0 else "short"
+                    lev = float(
+                        strategy.leverage(
+                            pair=ft_pair,
+                            current_time=bar_ts,
+                            current_rate=float(row0["close"]),
+                            proposed_leverage=1.0,
+                            max_leverage=float(risk_cfg.leverage_cap),
+                            entry_tag=str(row0.get("enter_tag") or ""),
+                            side=side_label,
+                        )
+                    )
+                    stake = float(
+                        strategy.custom_stake_amount(
+                            pair=ft_pair,
+                            current_time=bar_ts,
+                            current_rate=float(row0["close"]),
+                            proposed_stake=cap,
+                            min_stake=0.0,
+                            max_stake=cap,
+                            leverage=lev,
+                            entry_tag=str(row0.get("enter_tag") or ""),
+                            side=side_label,
+                        )
+                    )
+                    appended_orders.append(
+                        {
+                            "bar_date": bar_ts.isoformat(),
+                            "pair": norm_pair,
+                            "side": side_label,
+                            "target_weight": w,
+                            "leverage": lev,
+                            "stake_usd": round(stake, 4),
+                            "notional_usd": round(stake * lev, 4),
+                            "stop_pct": float(row0.get("rp_stop_pct", 0.10)),
+                            "enter_tag": str(row0.get("enter_tag") or ""),
+                        }
+                    )
+            if bar_rows:
+                new_slices.append(pd.concat(bar_rows, ignore_index=True))
+
+    if new_slices:
+        new_df = pd.concat(new_slices, ignore_index=True)
+        new_df["date"] = pd.to_datetime(new_df["date"], utc=True).dt.as_unit("ns")
+        combined = pd.concat([existing_sig, new_df], ignore_index=True) if not existing_sig.empty else new_df
+        combined = combined.drop_duplicates(subset=["date", "pair"], keep="last").sort_values(["date", "pair"]).reset_index(drop=True)
+        combined.to_feather(sig_path)
+    else:
+        combined = existing_sig
+
+    if appended_orders:
+        with orders_path.open("a", encoding="utf-8") as fh:
+            for item in appended_orders:
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+    if combined.empty:
+        raise ValueError("shadow signals panel is empty after step")
+
+    funding_map = _load_funding_panel(sorted(combined["pair"].astype(str).unique()))
+    ledger = simulate_dollar_ledger(
+        combined,
+        risk_cfg,
+        capital_usd=cap,
+        min_notional_usd=min_notional,
+        funding_panel=funding_map,
+    )
+
+    latest_ts = pd.Timestamp(combined["date"].max())
+    latest_slice = combined.loc[combined["date"] == latest_ts].sort_values("pair")
+    pending_orders = [
+        {
+            "pair": str(r["pair"]),
+            "side": "long" if float(r["rp_target_weight"]) > 0 else "short",
+            "target_weight": float(r["rp_target_weight"]),
+            "leverage": float(r["rp_leverage"]),
+            "notional_usd": round(abs(float(r["rp_target_weight"])) * float(ledger["end_equity_usd"]), 2),
+            "stop_pct": float(r["rp_stop_pct"]),
+        }
+        for _, r in latest_slice.loc[latest_slice["rp_target_weight"].abs() > 1e-12].iterrows()
+    ]
+
+    n_unique_dates = int(combined["date"].nunique())
+    state_summary = {
+        "shadow_id": shadow_id,
+        "dry_run": True,
+        "zero_exchange_keys_verified": True,
+        "ft_config": str(ft_config),
+        "venue": venue,
+        "timeframe": tf,
+        "pairs": list(raw_panel.keys()),
+        "data_dir": str(resolved_data_dir) if resolved_data_dir is not None else None,
+        "cg_dir": str(cg_dir) if cg_dir is not None else None,
+        "lsr_dir": str(lsr_dir) if lsr_dir is not None else None,
+        "funding_dir": str(funding_dir) if funding_dir is not None else None,
+        "apply_lsr_crowding": bool(apply_lsr_crowding),
+        "lsr_crowding_damp": float(lsr_crowding_damp),
+        "consensus_brake_file": str(consensus_brake_file) if consensus_brake_file is not None else None,
+        "trading_start": eff_start_ts.isoformat(),
+        "latest_evaluated_bar": latest_ts.isoformat(),
+        "new_bars_evaluated": len(candidate_dates),
+        "total_bars_tracked": n_unique_dates,
+        "settled_bars": max(0, n_unique_dates - 2),
+        "capital_usd": cap,
+        "min_notional_usd": min_notional,
+        "factor_spec": f_spec,
+        "factor_meta": factor_meta,
+        "risk_config": asdict(risk_cfg),
+        "refresh": refresh_report,
+        "shadow_ledger": ledger,
+        "pending_next_open_orders": pending_orders,
+        "artifacts": {
+            "state": str(state_path),
+            "signals": str(sig_path),
+            "orders": str(orders_path),
+        },
+    }
+    state_path.write_text(json.dumps(state_summary, indent=2, default=str), encoding="utf-8")
+    return state_summary
+
+
+def reconcile_shadow_vs_backtest(
+    shadow_id: str = "okx_4h_shadow",
+    *,
+    tolerance_usd: float = 0.05,
+    shadow_root: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Reconcile incremental candle-by-candle shadow ledger vs independent full-window batch backtest."""
+    out_dir = _shadow_dir(shadow_id, shadow_root=shadow_root)
+    state_path = out_dir / "shadow_state.json"
+    sig_path = out_dir / "shadow_signals.feather"
+    if not state_path.exists() or not sig_path.exists():
+        raise FileNotFoundError(f"shadow artifacts missing for shadow_id={shadow_id!r} under {out_dir}")
+
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    shadow_signals = pd.read_feather(sig_path)
+    shadow_signals["date"] = pd.to_datetime(shadow_signals["date"], utc=True).dt.as_unit("ns")
+
+    max_shadow_ts = pd.Timestamp(shadow_signals["date"].max())
+    trading_start_ts = pd.Timestamp(state["trading_start"])
+    if trading_start_ts.tzinfo is None:
+        trading_start_ts = trading_start_ts.tz_localize("UTC")
+
+    risk_dict = dict(state["risk_config"])
+    risk_dict["exclude_pairs"] = tuple(risk_dict.get("exclude_pairs") or ())
+    risk_cfg = RiskConfig(**risk_dict)
+    cap = float(state["capital_usd"])
+    min_notional = float(state["min_notional_usd"])
+
+    f_spec = state["factor_spec"]
+    factors, _ = load_live_selected_factors(
+        expressions_file=f_spec.get("expressions_file"),
+        selected_factors_file=f_spec.get("selected_factors_file"),
+        tag=f_spec.get("tag"),
+        max_factors=int(f_spec.get("max_factors", 30)),
+    )
+
+    data_dir = Path(state["data_dir"]) if state.get("data_dir") else None
+    raw_panel = _load_raw_ohlcv_panel(
+        state["pairs"],
+        venue=str(state["venue"]),
+        timeframe=str(state["timeframe"]),
+        data_dir=data_dir,
+        as_of=max_shadow_ts,
+    )
+
+    batch_signals, batch_eval_report = evaluate_live_rank_panel(
+        raw_panel,
+        selected_factors=factors,
+        risk_cfg=risk_cfg,
+        timeframe=str(state["timeframe"]),
+        trading_start=trading_start_ts,
+        cg_dir=state.get("cg_dir"),
+        lsr_dir=state.get("lsr_dir"),
+        funding_dir=state.get("funding_dir"),
+        apply_lsr_crowding=bool(state.get("apply_lsr_crowding", False)),
+        lsr_crowding_damp=float(state.get("lsr_crowding_damp", 0.5)),
+        consensus_brake=resolve_consensus_brake(state.get("consensus_brake_file")),
+    )
+    batch_signals["date"] = pd.to_datetime(batch_signals["date"], utc=True).dt.as_unit("ns")
+
+    funding_map = _load_funding_panel(sorted(shadow_signals["pair"].astype(str).unique()))
+    shadow_ledger = simulate_dollar_ledger(
+        shadow_signals,
+        risk_cfg,
+        capital_usd=cap,
+        min_notional_usd=min_notional,
+        funding_panel=funding_map,
+    )
+    expected_ledger = simulate_dollar_ledger(
+        batch_signals,
+        risk_cfg,
+        capital_usd=cap,
+        min_notional_usd=min_notional,
+        funding_panel=funding_map,
+    )
+
+    merged_w = shadow_signals[["date", "pair", "rp_target_weight", "rp_side"]].merge(
+        batch_signals[["date", "pair", "rp_target_weight", "rp_side"]],
+        on=["date", "pair"],
+        how="outer",
+        suffixes=("_shadow", "_expected"),
+    ).fillna(0.0)
+    w_diff = (merged_w["rp_target_weight_shadow"] - merged_w["rp_target_weight_expected"]).abs()
+    weight_max_abs_diff = float(w_diff.max()) if not w_diff.empty else 0.0
+    position_match_rate = float((w_diff <= 1e-9).mean()) if not w_diff.empty else 1.0
+    mismatched_rows = int((w_diff > 1e-6).sum())
+
+    eq_drift = float(shadow_ledger["end_equity_usd"] - expected_ledger["end_equity_usd"])
+    eq_drift_bps = float(abs(eq_drift) / max(cap, 1e-9) * 10000.0)
+    net_drift = float(shadow_ledger["net_pnl_usd"] - expected_ledger["net_pnl_usd"])
+    friction_drift = float(shadow_ledger["total_friction_usd"] - expected_ledger["total_friction_usd"])
+    trade_diff = int(shadow_ledger["trades"] - expected_ledger["trades"])
+    reconciled = bool(abs(eq_drift) <= float(tolerance_usd) and weight_max_abs_diff <= 1e-6)
+
+    report = {
+        "shadow_id": shadow_id,
+        "reconciled": reconciled,
+        "tolerance_usd": float(tolerance_usd),
+        "window": {
+            "trading_start": trading_start_ts.isoformat(),
+            "latest_bar": max_shadow_ts.isoformat(),
+            "bars": int(shadow_signals["date"].nunique()),
+            "pairs": list(state["pairs"]),
+        },
+        "shadow": {
+            "end_equity_usd": float(shadow_ledger["end_equity_usd"]),
+            "net_pnl_usd": float(shadow_ledger["net_pnl_usd"]),
+            "gross_pnl_usd": float(shadow_ledger["gross_pnl_usd"]),
+            "total_friction_usd": float(shadow_ledger["total_friction_usd"]),
+            "max_drawdown_usd": float(shadow_ledger["max_drawdown_usd"]),
+            "trades": int(shadow_ledger["trades"]),
+        },
+        "expected_backtest": {
+            "end_equity_usd": float(expected_ledger["end_equity_usd"]),
+            "net_pnl_usd": float(expected_ledger["net_pnl_usd"]),
+            "gross_pnl_usd": float(expected_ledger["gross_pnl_usd"]),
+            "total_friction_usd": float(expected_ledger["total_friction_usd"]),
+            "max_drawdown_usd": float(expected_ledger["max_drawdown_usd"]),
+            "trades": int(expected_ledger["trades"]),
+        },
+        "drift": {
+            "equity_drift_usd": round(eq_drift, 6),
+            "equity_drift_bps": round(eq_drift_bps, 4),
+            "net_pnl_drift_usd": round(net_drift, 6),
+            "friction_drift_usd": round(friction_drift, 6),
+            "trade_count_diff": trade_diff,
+            "weight_max_abs_diff": round(weight_max_abs_diff, 9),
+            "position_match_rate": round(position_match_rate, 6),
+            "mismatched_rows": mismatched_rows,
+        },
+        "batch_eval_report": batch_eval_report,
+    }
+
+    json_path = out_dir / "reconciliation_report.json"
+    md_path = out_dir / "reconciliation_report.md"
+    json_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    md_lines = [
+        f"# Shadow vs Backtest Reconciliation (`{shadow_id}`)",
+        "",
+        f"- **Verdict**: `{'RECONCILED' if reconciled else 'DRIFT_DETECTED'}` (tolerance `${tolerance_usd:.2f}`)",
+        f"- **Window**: `{trading_start_ts.isoformat()}` → `{max_shadow_ts.isoformat()}` ({report['window']['bars']} bars, {len(state['pairs'])} pairs)",
+        "",
+        "| Metric | Shadow (`dry_run=true`) | Expected (`factor-pnl` batch) | Drift |",
+        "|---|---:|---:|---:|",
+        f"| End Equity (USD) | ${shadow_ledger['end_equity_usd']:,.2f} | ${expected_ledger['end_equity_usd']:,.2f} | ${eq_drift:+,.4f} ({eq_drift_bps:.2f} bps) |",
+        f"| Net PnL (USD) | ${shadow_ledger['net_pnl_usd']:+,.2f} | ${expected_ledger['net_pnl_usd']:+,.2f} | ${net_drift:+,.4f} |",
+        f"| Total Friction (USD) | ${shadow_ledger['total_friction_usd']:,.2f} | ${expected_ledger['total_friction_usd']:,.2f} | ${friction_drift:+,.4f} |",
+        f"| Trades | {shadow_ledger['trades']} | {expected_ledger['trades']} | {trade_diff:+d} |",
+        f"| Position Match Rate | {position_match_rate * 100.0:.2f}% | 100.00% | max|Δw|={weight_max_abs_diff:.6g} |",
+        "",
+    ]
+    md_path.write_text("\n".join(md_lines), encoding="utf-8")
+    report["artifacts"] = {"json": str(json_path), "markdown": str(md_path)}
+    return report
+
+
+__all__ = [
+    "DEFAULT_SHADOW_CONFIG",
+    "ShadowSafetyError",
+    "assert_zero_key_dry_run_config",
+    "reconcile_shadow_vs_backtest",
+    "run_shadow_step",
+]

@@ -36,6 +36,8 @@ Factor Lab 是 crypto / Freqtrade 研究方向的统一 CLI，覆盖数据下载
 | `rank-export` | 导出 rank portfolio 因子和 per-pair 信号 |
 | `rank-backtest` | rank portfolio research backtest |
 | `factor-pnl` | 因子组合美元账单（手续费 / 滑点 / 资金费）与单因子单独、留一贡献（见下文） |
+| `shadow-step` | 零实盘密钥 `dry_run=true` 影子盘单步推进（逐 K 线驱动 `ELRankPortfolioLeverageStrategy` 内存合并特征与实时求值） |
+| `shadow-reconcile` | 对比影子盘逐 K 线虚拟美元账本与全窗口批量 `factor-pnl` 回测预期净值，量化净值与仓位漂移 |
 | `rank-sweep` | 扫 top-k、gross-cap 等配置 |
 | `lean-export` / `lean-backtest` / `lean-compare` | 本地 LEAN 桥接验证 |
 | `strategy-loop*` | agentic rank/factor strategy loop |
@@ -119,6 +121,13 @@ deepresearch 本地审计只运行一次，`context.json` 保留晋升决定之�
 | `artifacts/factor_lab/<subcmd>/` | 挖掘、验证、报告等产物 |
 | `artifacts/rank_portfolio/<tag>/signals/` | rank portfolio per-pair 信号 |
 | `artifacts/factor_lab/factor_pnl/<tag>/` | `factor-pnl` 美元账单 |
+| `artifacts/factor_lab/shadow/<shadow_id>/` | `shadow-step` / `shadow-reconcile` 影子盘状态、逐 K 线信号与净值对账单 |
+| `user_data/config_okx_futures_shadow_dryrun.json` | OKX 永续零密钥 `dry_run=true`（`$10,000` 虚拟资金）影子盘配置 |
+
+### 实时逐 K 线自求值与零密钥影子盘（`live_evaluator` + `shadow_trading`）
+
+- **策略双模自求值**：`user_data/strategies/ELRankPortfolioLeverageStrategy.py` 通过 `RP_SIGNAL_MODE=auto|live|static`（默认 `auto`）工作：静态信号覆盖当前 K 线时走原有 `signals/*.feather`；一旦进入新闭合 K 线或设为 `live`，自动调用 `live_evaluator.py` 在内存中因果合并 OHLCV 衍生特征、`data/funding/`、`data/coinglass/`（含 `1h` 下的 `4h` MTF）与 `data/lsr/` 旁路序列，求值 `freqai_expressions*.json` / `selected_factors.json`，并叠加可选 LSR 拥挤度衰减与 `consensus_overlay` 宏观风险刹车，绝不污染 6 列原始 OHLCV feather。
+- **硬安全门禁与净值对账**：`shadow-step` 与 `scripts/freqtrade_cli.py trade` 均强制执行 `assert_zero_key_dry_run_config`（要求布尔 `dry_run=true` 且 `exchange.key/secret/password` 与相关环境变量全空）。`shadow-reconcile` 对已跑区间独立重跑全窗口批量 `factor-pnl` 账本，核验因果无前视条件下的净值漂移（`equity_drift_usd`）与仓位一致率（`position_match_rate`）。
 
 ## 依赖
 

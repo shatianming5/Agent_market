@@ -70,6 +70,8 @@ python scripts/factor_lab.py rank-backtest --tag exp1 --venue okx --top-k 3 --gr
 python scripts/factor_lab.py factor-pnl --expressions-file user_data/freqai_expressions_exp1.json --timeframe 4h   # 美元账单 + 单因子贡献
 python scripts/factor_lab.py lsr-ranking --sort delta_30m_abs --limit 20        # 去噪 LSR 异动排行榜
 python scripts/factor_lab.py consensus-brake --symbols BTC,ETH,SOL --with-funding-arb  # KOL 大周期风控刹车 + 费率套利扫描
+python scripts/factor_lab.py shadow-step --shadow-id okx_4h_shadow              # 零实盘密钥 dry_run=true 逐 K 线影子盘推进
+python scripts/factor_lab.py shadow-reconcile --shadow-id okx_4h_shadow --fail-on-drift  # 影子盘虚拟净值 vs factor-pnl 预期对账
 ```
 
 `mine` 默认走 Agentic workflow，需要本机装有 `opencode` 或 `hermes`（或 `--agent openai`），否则在加载数据前报错；REAL_TEST3 gate 不过时不导出、不同步 Factor Hub，退出码非 0。冻结前在 VAL3 上按美元账单剔除 `fee_vampire` / `loser` 因子（`--no-prune-vampires` 关闭），REAL_TEST3 美元账单（`workflow/holdout_factor_pnl.md`）只导出、不参与筛选。详见 [Factor Lab 说明](docs/features/factor_lab/README.md#agentic-mine-workflow)。
@@ -77,7 +79,7 @@ python scripts/factor_lab.py consensus-brake --symbols BTC,ETH,SOL --with-fundin
 ## 测试
 
 ```bash
-make test        # tests/ 下 19 个测试文件（factor_lab + factor_hub，共 269 个用例）
+make test        # tests/ 下 20 个测试文件（factor_lab + factor_hub，共 274 个用例）
 make compile     # AST 编译检查
 make cli-help    # factor_lab CLI --help
 ```

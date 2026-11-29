@@ -1,0 +1,455 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from agent_market.factor_lab.live_evaluator import (
+    evaluate_live_rank_panel,
+    load_live_selected_factors,
+)
+from agent_market.factor_lab.rank_portfolio_models import RiskConfig
+from agent_market.factor_lab.shadow_trading import (
+    DEFAULT_SHADOW_CONFIG,
+    ShadowSafetyError,
+    _ShadowDataProvider,
+    assert_zero_key_dry_run_config,
+    reconcile_shadow_vs_backtest,
+    run_shadow_step,
+)
+from agent_market.freqtrade_preflight import assert_raw_ohlcv
+
+
+def _load_freqtrade_cli_module():
+    cli_path = Path(__file__).resolve().parents[1] / "scripts" / "freqtrade_cli.py"
+    spec = importlib.util.spec_from_file_location("test_freqtrade_cli_mod", cli_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_strategy_cls():
+    strat_path = Path(__file__).resolve().parents[1] / "user_data" / "strategies" / "ELRankPortfolioLeverageStrategy.py"
+    spec = importlib.util.spec_from_file_location("test_el_rank_strat_mod", strat_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.ELRankPortfolioLeverageStrategy
+
+
+def _make_synthetic_fixture(tmp_path: Path, *, timeframe: str = "1h", n_bars: int = 80):
+    udir = tmp_path / "user_data"
+    fut_dir = udir / "data" / "okx" / "futures"
+    cg_dir = udir / "data" / "coinglass"
+    lsr_dir = udir / "data" / "lsr"
+    fund_dir = udir / "data" / "funding"
+    for d in (fut_dir, cg_dir, lsr_dir, fund_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    dates = pd.date_range("2026-10-01 00:00:00", periods=n_bars, freq=timeframe, tz="UTC")
+    dates_4h = pd.date_range("2026-10-01 00:00:00", periods=max(8, n_bars // 4 + 2), freq="4h", tz="UTC")
+    pairs = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "DOGE/USDT"]
+    rng = np.random.default_rng(7)
+
+    for idx, pair in enumerate(pairs):
+        sym = pair.split("/")[0]
+        sanitized = pair.replace("/", "_")
+        fut_token = f"{sanitized}_USDT"
+        drift = (idx - 1.5) * 0.002
+        steps = drift + rng.normal(0.0, 0.006, size=n_bars)
+        close = 100.0 * np.exp(np.cumsum(steps))
+        open_ = np.r_[close[0], close[:-1]]
+        high = np.maximum(open_, close) * 1.004
+        low = np.minimum(open_, close) * 0.996
+        vol = 1000.0 + idx * 250.0 + rng.uniform(0.0, 200.0, size=n_bars)
+        ohlcv = pd.DataFrame(
+            {"date": dates, "open": open_, "high": high, "low": low, "close": close, "volume": vol}
+        )
+        ohlcv.to_feather(fut_dir / f"{fut_token}-{timeframe}-futures.feather")
+
+        # Coinglass same-tf + 4h sidecars
+        oi = 1e8 * (1.0 + (idx + 1) * 0.05 * np.sin(np.linspace(0.0, 6.0, n_bars)) + 0.01 * np.arange(n_bars))
+        cg_same = pd.DataFrame(
+            {
+                "date": dates,
+                "cg_oi_close": oi,
+                "cg_funding_close": np.full(n_bars, 0.005 * (idx - 1)),
+                "cg_liq_long_usd": np.full(n_bars, 50000.0 * (idx + 1)),
+                "cg_liq_short_usd": np.full(n_bars, 20000.0),
+            }
+        )
+        cg_same.to_feather(cg_dir / f"{sanitized}-{timeframe}-cg.feather")
+
+        cg_4h = pd.DataFrame(
+            {
+                "date": dates_4h,
+                "cg_oi_close": np.linspace(1e8, 1.2e8, len(dates_4h)),
+                "cg_funding_close": np.full(len(dates_4h), 0.004),
+                "cg_liq_long_usd": np.full(len(dates_4h), 80000.0 * (idx + 1)),
+                "cg_liq_short_usd": np.full(len(dates_4h), 10000.0),
+            }
+        )
+        cg_4h.to_feather(cg_dir / f"{sanitized}-4h-cg.feather")
+
+        # LSR sidecar: make BTC heavily short-whale crowded if long, and SOL heavily long-whale crowded if short
+        whale_ratio = 5.0 if pair == "SOL/USDT" else (0.15 if pair == "BTC/USDT" else 1.0)
+        lsr_df = pd.DataFrame(
+            {
+                "date": dates + pd.Timedelta(minutes=30),
+                "symbol": sym,
+                "pair": pair,
+                "ratio": np.full(n_bars, 1.1),
+                "ratio_30m": np.full(n_bars, 1.3 if pair == "SOL/USDT" else 0.7),
+                "delta_30m": np.full(n_bars, 0.05),
+                "delta_4h": np.full(n_bars, 0.10),
+                "whale_ratio": np.full(n_bars, whale_ratio),
+                "whale_delta_30m": np.full(n_bars, 0.02),
+                "whale_delta_4h": np.full(n_bars, 0.08),
+                "long_profit_share": np.full(n_bars, 0.5),
+                "short_profit_share": np.full(n_bars, 0.5),
+                "whale_long_profit_share": np.full(n_bars, 0.90 if pair == "SOL/USDT" else 0.40),
+                "whale_short_profit_share": np.full(n_bars, 0.92 if pair == "BTC/USDT" else 0.40),
+                "oi_mcap_ratio": np.full(n_bars, 0.04),
+                "fresh_vs_stock_log_ratio": np.full(n_bars, 0.1),
+                "ov_lag_seconds": np.zeros(n_bars),
+            }
+        )
+        lsr_df.to_feather(lsr_dir / f"{sanitized}-lsr.feather")
+
+        # Funding sidecar
+        fund_dates = pd.date_range("2026-09-25 00:00:00", periods=40, freq="8h", tz="UTC")
+        fund_df = pd.DataFrame(
+            {
+                "date": fund_dates,
+                "funding_rate": 0.0001 * np.sin(np.arange(len(fund_dates)) + idx),
+            }
+        )
+        fund_df.to_feather(fund_dir / f"{sym}_USDT-funding.feather")
+
+    expr_path = udir / "freqai_expressions_shadow_test.json"
+    expr_path.write_text(
+        json.dumps(
+            {
+                "version": "shadow_unit_v1",
+                "expressions": [
+                    {"name": "cg_oi_mom", "expression": "cg_oi_chg_4", "val3_ic": -0.06, "_rt3_ref_do_not_use_for_selection": 0.99},
+                    {"name": "ema_trend", "expression": "ema_gap_48", "val3_ic": 0.05},
+                    {"name": "fund_rev", "expression": "funding_z_200", "val3_ic": -0.04},
+                    {"name": "lsr_whale", "expression": "lsr_whale_ratio", "val3_ic": -0.03},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg_path = udir / "config_shadow.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "trading_mode": "futures",
+                "margin_mode": "isolated",
+                "dry_run": True,
+                "dry_run_wallet": 10000,
+                "timeframe": timeframe,
+                "datadir": str(udir / "data" / "okx"),
+                "user_data_dir": str(udir),
+                "exchange": {
+                    "name": "okx",
+                    "key": "",
+                    "secret": "",
+                    "password": "",
+                    "pair_whitelist": [f"{p}:USDT" for p in pairs],
+                },
+                "strategy": "ELRankPortfolioLeverageStrategy",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return {
+        "udir": udir,
+        "fut_dir": fut_dir,
+        "cg_dir": cg_dir,
+        "lsr_dir": lsr_dir,
+        "fund_dir": fund_dir,
+        "expr_path": expr_path,
+        "cfg_path": cfg_path,
+        "dates": dates,
+        "pairs": pairs,
+    }
+
+
+def test_safety_gate_enforces_dry_run_and_zero_keys(tmp_path: Path) -> None:
+    # Default repo shadow config must pass
+    repo_cfg = assert_zero_key_dry_run_config(DEFAULT_SHADOW_CONFIG)
+    assert repo_cfg["dry_run"] is True
+
+    bad_live = tmp_path / "live.json"
+    bad_live.write_text(json.dumps({"dry_run": False, "exchange": {"name": "okx", "key": "", "secret": ""}}), encoding="utf-8")
+    with pytest.raises(ShadowSafetyError, match="dry_run=true"):
+        assert_zero_key_dry_run_config(bad_live)
+
+    bad_str = tmp_path / "str_dry.json"
+    bad_str.write_text(json.dumps({"dry_run": "true", "exchange": {"name": "okx"}}), encoding="utf-8")
+    with pytest.raises(ShadowSafetyError, match="boolean dry_run=true"):
+        assert_zero_key_dry_run_config(bad_str)
+
+    bad_key = tmp_path / "keyed.json"
+    bad_key.write_text(
+        json.dumps({"dry_run": True, "exchange": {"name": "okx", "key": "real_key_123", "secret": ""}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ShadowSafetyError, match="exchange.key"):
+        assert_zero_key_dry_run_config(bad_key)
+
+    ok_cfg = tmp_path / "ok.json"
+    ok_cfg.write_text(json.dumps({"dry_run": True, "exchange": {"name": "okx", "key": "", "secret": ""}}), encoding="utf-8")
+    with pytest.raises(ShadowSafetyError, match="--live"):
+        assert_zero_key_dry_run_config(ok_cfg, cli_args=["trade", "--live"])
+    with pytest.raises(ShadowSafetyError, match="FREQTRADE__EXCHANGE__KEY"):
+        assert_zero_key_dry_run_config(ok_cfg, environ={"FREQTRADE__EXCHANGE__KEY": "injected"})
+
+    ft_cli = _load_freqtrade_cli_module()
+    with pytest.raises(SystemExit, match="trade safety gate blocked execution"):
+        ft_cli._preflight_safe_trade(["trade", "--config", str(bad_key)])  # noqa: SLF001
+
+
+def test_live_evaluator_enriches_sidecars_without_contaminating_raw_ohlcv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fx = _make_synthetic_fixture(tmp_path, timeframe="1h", n_bars=60)
+    monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(fx["udir"]))
+
+    factors, meta = load_live_selected_factors(expressions_file=fx["expr_path"])
+    assert meta["count"] == 4
+    # Must use val3_ic (-0.06 -> direction -1.0), NOT _rt3_ref_do_not_use_for_selection (+0.99)
+    cg_factor = next(f for f in factors if f.name == "cg_oi_mom")
+    assert cg_factor.direction == -1.0
+
+    ohlcv_by_pair = {
+        p: pd.read_feather(fx["fut_dir"] / f"{p.replace('/', '_')}_USDT-1h-futures.feather")
+        for p in fx["pairs"]
+    }
+    risk_cfg = RiskConfig(
+        gross_cap=2.0,
+        net_cap=1.0,
+        single_pair_cap=1.0,
+        risk_per_trade=0.05,
+        top_k=1,
+        min_pairs_for_top_k=4,
+        low_pair_top_k=1,
+        side_mode="both",
+        min_abs_score_z=0.0,
+        rebalance_hours=4,
+        timeframe="1h",
+        edge_mode="off",
+    )
+    brake_file = tmp_path / "brake.json"
+    brake_file.write_text(
+        json.dumps({"brake": {"max_net_long_scale": 0.4, "max_net_short_scale": 1.0}}),
+        encoding="utf-8",
+    )
+
+    signals, report = evaluate_live_rank_panel(
+        ohlcv_by_pair,
+        selected_factors=factors,
+        risk_cfg=risk_cfg,
+        timeframe="1h",
+        cg_dir=fx["cg_dir"],
+        lsr_dir=fx["lsr_dir"],
+        funding_dir=fx["fund_dir"],
+        apply_lsr_crowding=True,
+        lsr_crowding_damp=0.5,
+        consensus_brake=brake_file,
+    )
+
+    assert report["scores"]["used_factor_count"] == 4
+    assert report["consensus_brake"] is not None
+    net_by_date = signals.groupby("date")["rp_target_weight"].sum()
+    assert float(net_by_date.max()) <= 0.4 + 1e-9
+
+    # Raw OHLCV feathers on disk remain strictly 6 columns
+    assert_raw_ohlcv(fx["udir"])
+
+
+def test_strategy_auto_falls_back_from_stale_static_to_live_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fx = _make_synthetic_fixture(tmp_path, timeframe="1h", n_bars=50)
+    monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(fx["udir"]))
+    monkeypatch.setenv("RP_SIGNAL_MODE", "auto")
+    monkeypatch.setenv("RP_EXPRESSIONS_FILE", str(fx["expr_path"]))
+    monkeypatch.setenv("RP_CG_DIR", str(fx["cg_dir"]))
+    monkeypatch.setenv("RP_LSR_DIR", str(fx["lsr_dir"]))
+    monkeypatch.setenv("RP_FUNDING_DIR", str(fx["fund_dir"]))
+    monkeypatch.setenv("RP_EDGE_MODE", "off")
+    monkeypatch.setenv("RP_SCORE_THRESHOLD", "0.0")
+    monkeypatch.setenv("RP_REBALANCE_MINUTES", "60")
+
+    # Write a stale static signal feather covering only first 10 bars
+    sig_dir = tmp_path / "stale_signals"
+    sig_dir.mkdir(parents=True, exist_ok=True)
+    stale_df = pd.DataFrame(
+        {
+            "date": fx["dates"][:10],
+            "rp_score": np.zeros(10),
+            "rp_score_z": np.zeros(10),
+            "rp_rank": np.ones(10, dtype=int),
+            "rp_side": np.ones(10, dtype=int),
+            "rp_target_weight": np.full(10, 0.5),
+            "rp_leverage": np.full(10, 2.0),
+            "rp_stop_pct": np.full(10, 0.03),
+            "rp_kill_mode": ["normal"] * 10,
+            "rp_rebalance": [True] * 10,
+            "rp_exit_long": [False] * 10,
+            "rp_exit_short": [False] * 10,
+        }
+    )
+    stale_df.to_feather(sig_dir / "BTC_USDT_USDT.feather")
+    monkeypatch.setenv("RP_SIGNAL_DIR", str(sig_dir))
+
+    StrategyCls = _load_strategy_cls()
+    strat = StrategyCls(config={"dry_run": True, "dry_run_wallet": 10000})
+    strat.timeframe = "1h"
+    strat.wallets = SimpleNamespace(get_total_stake_amount=lambda: 10000.0)
+
+    ohlcv_by_pair = {
+        p: pd.read_feather(fx["fut_dir"] / f"{p.replace('/', '_')}_USDT-1h-futures.feather")
+        for p in fx["pairs"]
+    }
+    dp = _ShadowDataProvider(ohlcv_by_pair, "1h")
+    strat.dp = dp
+
+    # Full 50-bar feed exceeds stale 10-bar static feather -> auto-switches to live self-evaluation
+    btc_df = ohlcv_by_pair["BTC/USDT"]
+    out = strat.populate_indicators(btc_df, {"pair": "BTC/USDT:USDT"})
+    out["enter_long"] = 0
+    out["enter_short"] = 0
+    out["enter_tag"] = ""
+    out["exit_long"] = 0
+    out["exit_short"] = 0
+    out = strat.populate_entry_trend(out, {"pair": "BTC/USDT:USDT"})
+    out = strat.populate_exit_trend(out, {"pair": "BTC/USDT:USDT"})
+    dp.set_analyzed("BTC/USDT:USDT", out)
+
+    assert strat._live_last_report is not None  # noqa: SLF001
+    assert int((out.iloc[10:]["rp_score"] != 0.0).sum()) > 0
+    lev = strat.leverage("BTC/USDT:USDT", fx["dates"][-1], float(btc_df["close"].iloc[-1]), 1.0, 5.0, "rp_short", "short")
+    assert 1.0 <= lev <= 5.0
+
+
+def test_shadow_step_incremental_idempotence_and_zero_drift_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fx = _make_synthetic_fixture(tmp_path, timeframe="1h", n_bars=52)
+    monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(fx["udir"]))
+    shadow_root = tmp_path / "shadow_artifacts"
+
+    t_start = fx["dates"][40].isoformat()
+    t_mid = fx["dates"][45].isoformat()
+    t_end = fx["dates"][51].isoformat()
+
+    monkeypatch.delenv("COINGLASS_API_KEY", raising=False)
+    step1 = run_shadow_step(
+        shadow_id="unit_shadow",
+        ft_config=fx["cfg_path"],
+        expressions_file=fx["expr_path"],
+        cg_dir=fx["cg_dir"],
+        lsr_dir=fx["lsr_dir"],
+        funding_dir=fx["fund_dir"],
+        trading_start=t_start,
+        as_of=t_mid,
+        rebalance_hours=2,
+        side_mode="both",
+        top_k=1,
+        gross_cap=1.5,
+        net_cap=1.5,
+        single_pair_cap=1.0,
+        edge_mode="off",
+        score_threshold=0.0,
+        apply_lsr_crowding=True,
+        refresh_lsr=True,
+        shadow_root=shadow_root,
+    )
+    assert step1["refresh"]["lsr"] == "skipped_missing_api_key"
+    assert step1["new_bars_evaluated"] == 6
+    assert step1["total_bars_tracked"] == 6
+
+    # Re-running at the exact same as_of timestamp must be a pure idempotent no-op
+    step_repeat = run_shadow_step(
+        shadow_id="unit_shadow",
+        ft_config=fx["cfg_path"],
+        as_of=t_mid,
+        shadow_root=shadow_root,
+    )
+    assert step_repeat["new_bars_evaluated"] == 0
+    assert step_repeat["total_bars_tracked"] == 6
+    assert step_repeat["shadow_ledger"]["end_equity_usd"] == pytest.approx(step1["shadow_ledger"]["end_equity_usd"])
+
+    # Advance to end of window
+    step2 = run_shadow_step(
+        shadow_id="unit_shadow",
+        ft_config=fx["cfg_path"],
+        as_of=t_end,
+        shadow_root=shadow_root,
+    )
+    assert step2["new_bars_evaluated"] == 6
+    assert step2["total_bars_tracked"] == 12
+
+    # Reconcile incremental bar-by-bar shadow run against independent full-window batch backtest
+    rec = reconcile_shadow_vs_backtest("unit_shadow", tolerance_usd=0.01, shadow_root=shadow_root)
+    assert rec["reconciled"] is True
+    assert rec["drift"]["equity_drift_usd"] == pytest.approx(0.0, abs=1e-6)
+    assert rec["drift"]["position_match_rate"] == pytest.approx(1.0)
+    assert Path(rec["artifacts"]["markdown"]).exists()
+
+
+def test_shadow_reconcile_detects_non_causal_full_sample_z_lookahead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fx = _make_synthetic_fixture(tmp_path, timeframe="1h", n_bars=32)
+    monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(fx["udir"]))
+
+    # Overwrite pair closes with regime shift after bar 24 so full-sample z(close) leaks future mean/std
+    for idx, pair in enumerate(fx["pairs"]):
+        p_path = fx["fut_dir"] / f"{pair.replace('/', '_')}_USDT-1h-futures.feather"
+        df = pd.read_feather(p_path)
+        early = np.linspace(100.0, 102.0 + idx, 24)
+        late = np.linspace(102.0 + idx, 102.0 + ((-1) ** idx) * 80.0, 8)
+        close = np.r_[early, late]
+        df["close"] = close
+        df["open"] = close
+        df["high"] = close * 1.002
+        df["low"] = close * 0.998
+        df.to_feather(p_path)
+
+    leaky_expr = fx["udir"] / "leaky_expr.json"
+    leaky_expr.write_text(
+        json.dumps(
+            {
+                "version": "leaky_z",
+                "expressions": [{"name": "leaky_full_z", "expression": "z(close)", "val3_ic": 0.08}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    shadow_root = tmp_path / "leaky_shadow"
+    run_shadow_step(
+        shadow_id="leaky_test",
+        ft_config=fx["cfg_path"],
+        expressions_file=leaky_expr,
+        trading_start=fx["dates"][20].isoformat(),
+        as_of=fx["dates"][-1].isoformat(),
+        rebalance_hours=1,
+        side_mode="both",
+        top_k=1,
+        gross_cap=1.0,
+        net_cap=1.0,
+        single_pair_cap=1.0,
+        edge_mode="off",
+        score_threshold=0.0,
+        shadow_root=shadow_root,
+    )
+    rec = reconcile_shadow_vs_backtest("leaky_test", tolerance_usd=0.01, shadow_root=shadow_root)
+    assert rec["drift"]["weight_max_abs_diff"] > 0.0 or not rec["reconciled"]
