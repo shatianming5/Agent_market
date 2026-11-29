@@ -39,6 +39,3 @@ torch
 # Reinforcement learning
 stable-baselines3
 gymnasium
-
-# Portfolio optimization
-PyPortfolioOpt

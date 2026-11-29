@@ -17,7 +17,7 @@
 | 看功能说明 | [`docs/features/factor_lab/README.md`](docs/features/factor_lab/README.md) |
 | 人类入口 | [`README.md`](README.md) |
 
-**仅因运行时依赖保留的子包**（不是维护对象；后续解耦再拆分，改动前先扫 import）：`src/agent_market/freqai/`、`factor_hub/`、`strategy_miner/`（仅 `__init__` / `_benchmark` / `agent_adapter` / `dtypes` / `knowledge_base` / `sandbox`）、`factor_compiler/`（仅 `api_models` + `prompts/`）、`microstructure/`（仅 OHLCV 特征 9 个文件）、`agents/`，以及 `src/runner_fsm/`。依赖闭包来自 `factor_lab/strategy_loop.py` 在函数内 import `strategy_miner._benchmark` / `strategy_miner.dtypes` / `strategy_miner.agent_adapter`，`freqai/llm.py` → `agents.executor` / `factor_compiler.api_models`，`agents.executor` → `runner_fsm`（`runner_fsm/opencode/client.py` 以子进程启动同目录的 `llm_proxy.py`），`scripts/micro_features.py` → `microstructure` → `config.py`。闭包外的文件已删除，完整版在 `main`。
+**仅因运行时依赖保留的子包**（不是维护对象；后续解耦再拆分，改动前先扫 import）：`src/agent_market/freqai/`、`factor_hub/`、`strategy_miner/`（仅 `__init__` / `_benchmark` / `agent_adapter` / `dtypes` / `knowledge_base` / `sandbox`）、`factor_compiler/`（仅 `api_models` + `prompts/`）、`microstructure/`（9 个文件：OHLCV 与 LOB / 成交特征模块，供 `scripts/micro_features.py` 使用）、`agents/`，以及 `src/runner_fsm/`。依赖闭包来自 `factor_lab/strategy_loop.py` 在函数内 import `strategy_miner._benchmark` / `strategy_miner.dtypes` / `strategy_miner.agent_adapter`，`freqai/llm.py` → `agents.executor` / `factor_compiler.api_models`，`agents.executor` → `runner_fsm`（`runner_fsm/opencode/client.py` 以子进程启动同目录的 `llm_proxy.py`），`scripts/micro_features.py` → `microstructure` → `config.py`。闭包外的文件已删除，完整版在 `main`。
 
 `src/agent_market/` 顶层 flat 模块共 7 个：`__init__`、`backtest_results`、`config`、`factor_memory`、`freqtrade_preflight`、`paths`、`utils`。
 

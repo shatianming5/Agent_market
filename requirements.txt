@@ -29,4 +29,3 @@ eth-abi
 hexbytes
 python-dotenv
 scikit-learn
-PyPortfolioOpt

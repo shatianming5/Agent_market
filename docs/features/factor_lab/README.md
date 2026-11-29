@@ -93,6 +93,7 @@ Factor Lab 完整功能需要完整依赖；只安装本分支最小依赖 `requ
 
 ```bash
 pip install -c constraints.txt -r requirements-full.txt
+pip install --no-deps -e .
 ```
 
 ## 验证
