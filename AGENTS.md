@@ -13,7 +13,7 @@
 | 你想做的事 | 第一站 |
 |---|---|
 | 改 factor_lab 研究逻辑 | [`src/agent_market/factor_lab/`](src/agent_market/factor_lab/) |
-| 找 CLI 子命令 | [`scripts/factor_lab.py`](scripts/factor_lab.py) |
+| 找 CLI 子命令 | [`src/agent_market/factor_lab/cli/`](src/agent_market/factor_lab/cli/)（入口 [`scripts/factor_lab.py`](scripts/factor_lab.py)） |
 | 看功能说明 | [`docs/features/factor_lab/README.md`](docs/features/factor_lab/README.md) |
 | 人类入口 | [`README.md`](README.md) |
 
