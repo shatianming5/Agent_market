@@ -9,8 +9,8 @@ import numpy as np
 import pandas as pd
 
 from agent_market import paths as repo_paths
+from .coinglass_history import _discover_any_pairs, _resolve_target_feather
 from .data import _write_feather_atomic
-from .paths import resolve_pairs
 from .timeframes import TIMEFRAME_MINUTES
 
 _LSR_SOURCE_MAP: tuple[tuple[str, str], ...] = (
@@ -206,15 +206,10 @@ def merge_lsr_features(
     bar_delta, tol = pd.Timedelta(minutes=_EXTRA_TF_MINUTES[tf]), pd.Timedelta(hours=float(max_staleness_hours))
     results: dict[str, str] = {}
 
-    for raw_pair in resolve_pairs(pairs, data_dir=ohlcv_root, timeframe=tf):
+    for raw_pair in _discover_any_pairs(pairs, ohlcv_root=ohlcv_root, tf=tf):
         _, pair = _normalize_pair(raw_pair)
         sanitized = pair.replace("/", "_")
-        p_ohlcv = ohlcv_root / f"{sanitized}-{tf}.feather"
-        if not p_ohlcv.exists():
-            fut_tok = f"{sanitized}_USDT" if sanitized.endswith("_USDT") else sanitized
-            fut_cand = ohlcv_root / f"{fut_tok}-{tf}-futures.feather"
-            if fut_cand.exists():
-                p_ohlcv = fut_cand
+        p_ohlcv = _resolve_target_feather(ohlcv_root, sanitized, tf)
         p_lsr = snap_root / f"{sanitized}-lsr.feather"
         if not p_ohlcv.exists() or not p_lsr.exists():
             results[pair] = "missing"
@@ -314,15 +309,10 @@ def restore_lsr_backup(
     tf = str(timeframe or "1h").strip().lower()
     ohlcv_root = Path(data_dir) if data_dir is not None else (repo_paths.user_data_root() / "data" / "kucoin")
     restored: dict[str, str] = {}
-    for raw_pair in resolve_pairs(pairs, data_dir=ohlcv_root, timeframe=tf):
+    for raw_pair in _discover_any_pairs(pairs, ohlcv_root=ohlcv_root, tf=tf):
         _, pair = _normalize_pair(raw_pair)
         sanitized = pair.replace("/", "_")
-        target = ohlcv_root / f"{sanitized}-{tf}.feather"
-        if not target.exists():
-            fut_tok = f"{sanitized}_USDT" if sanitized.endswith("_USDT") else sanitized
-            fut_cand = ohlcv_root / f"{fut_tok}-{tf}-futures.feather"
-            if fut_cand.exists():
-                target = fut_cand
+        target = _resolve_target_feather(ohlcv_root, sanitized, tf)
         bak = target.with_suffix(".feather.pre_lsr.bak")
         if bak.exists():
             shutil.copy2(bak, target)

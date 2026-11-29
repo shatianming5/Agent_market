@@ -148,14 +148,16 @@ def test_coinglass_features_on_futures_feathers_feed_factor_pnl_and_consensus_br
     ud_root = tmp_path / "user_data"
     fut_dir = ud_root / "data" / "okx" / "futures"
     cg_dir = ud_root / "data" / "coinglass"
+    lsr_dir = ud_root / "data" / "lsr"
     fut_dir.mkdir(parents=True)
     cg_dir.mkdir(parents=True)
+    lsr_dir.mkdir(parents=True)
     monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(ud_root))
     monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
 
     dates = pd.date_range("2026-01-01T00:00:00Z", periods=80, freq="1h")
     rng = np.random.default_rng(42)
-    pairs = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "DOGE/USDT"]
+    pairs = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "SUI/USDT"]  # includes non-DEFAULT_PAIRS SUI/USDT
     for idx, pair in enumerate(pairs):
         sanitized = pair.replace("/", "_")
         # Create realistic liquidation-flush rebound dynamics where cg_liq_imbalance predicts next-bar rebound
@@ -181,10 +183,21 @@ def test_coinglass_features_on_futures_feathers_feed_factor_pnl_and_consensus_br
             "cg_liq_long_usd": liq_long, "cg_liq_short_usd": liq_short,
         })
         df_cg.to_feather(cg_dir / f"{sanitized}-1h-cg.feather")
+        pd.DataFrame({
+            "date": dates, "ratio": 0.25, "ratio_30m": 1.3, "fresh_vs_stock_log_ratio": 1.65,
+            "delta_30m": 0.01, "delta_4h": -0.01, "whale_ratio": 0.22, "whale_delta_30m": 0.01, "short_profit_share": 0.9,
+        }).to_feather(lsr_dir / f"{sanitized}-lsr.feather")
 
     merged = coinglass_history.merge_coinglass_features(pairs="auto", data_dir=fut_dir, cg_dir=cg_dir, timeframe="1h")
     assert set(merged.keys()) == set(pairs)
     assert all(v.startswith("+") for v in merged.values())
+
+    merged_lsr = lsr_collector.merge_lsr_features(pairs="auto", data_dir=fut_dir, lsr_dir=lsr_dir, timeframe="1h")
+    assert set(merged_lsr.keys()) == set(pairs)
+    assert all(v == "+8 cols" for v in merged_lsr.values())
+    restored_lsr = lsr_collector.restore_lsr_backup(pairs="auto", data_dir=fut_dir, timeframe="1h")
+    assert restored_lsr == {p: "restored" for p in pairs}
+    lsr_collector.merge_lsr_features(pairs="auto", data_dir=fut_dir, lsr_dir=lsr_dir, timeframe="1h")
 
     panel = rank_portfolio.load_feature_panel(pairs=pairs, timeframe="1h", data_venue="okx", data_dir=fut_dir)
     venue_panel = rank_portfolio.load_venue_ohlcv(venue="okx", timeframe="1h", pairs=pairs)
