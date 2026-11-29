@@ -17,13 +17,16 @@
 | 看功能说明 | [`docs/features/factor_lab/README.md`](docs/features/factor_lab/README.md) |
 | 人类入口 | [`README.md`](README.md) |
 
-**仅因运行时依赖保留的子包**（不是维护对象；后续解耦再拆分，改动前先扫 import）：`src/agent_market/freqai/`、`factor_hub/`、`strategy_miner/`、`factor_compiler/`、`microstructure/`、`agents/`，以及 `src/runner_fsm/`。依赖闭包来自 `factor_lab/strategy_loop.py` 在函数内 import `strategy_miner._benchmark` / `strategy_miner.dtypes` / `strategy_miner.agent_adapter`，以及 `freqai/llm.py` → `agents.executor` / `factor_compiler` 这类链路；`agents.executor` 再 import `runner_fsm`，`strategy_miner.preflight` → `runtime_preflight.py` → `cli_args.py`，`strategy_miner._portfolio` → `portfolio_opt.py`，`microstructure` → `config.py`。`strategy_miner/__init__.py` 本身只 eager import `.dtypes` / `.knowledge_base`（`.runner` 经 `__getattr__` 懒加载）。
+**仅因运行时依赖保留的子包**（不是维护对象；后续解耦再拆分，改动前先扫 import）：`src/agent_market/freqai/`、`factor_hub/`、`strategy_miner/`（仅 `__init__` / `_benchmark` / `agent_adapter` / `dtypes` / `knowledge_base` / `sandbox`）、`factor_compiler/`（仅 `api_models` + `prompts/`）、`microstructure/`（仅 OHLCV 特征 9 个文件）、`agents/`，以及 `src/runner_fsm/`。依赖闭包来自 `factor_lab/strategy_loop.py` 在函数内 import `strategy_miner._benchmark` / `strategy_miner.dtypes` / `strategy_miner.agent_adapter`，`freqai/llm.py` → `agents.executor` / `factor_compiler.api_models`，`agents.executor` → `runner_fsm`（`runner_fsm/opencode/client.py` 以子进程启动同目录的 `llm_proxy.py`），`scripts/micro_features.py` → `microstructure` → `config.py`。闭包外的文件已删除，完整版在 `main`。
+
+`src/agent_market/` 顶层 flat 模块共 7 个：`__init__`、`backtest_results`、`config`、`factor_memory`、`freqtrade_preflight`、`paths`、`utils`。
 
 ## 3. 主要命令
 
 ```bash
+pip install -c constraints.txt -r requirements-dev.txt && pip install --no-deps -e .   # 或 make install
 python scripts/factor_lab.py <subcommand>   # data | features | mine | validate | backtest | rank-export | rank-backtest | lean-* | strategy-loop* | rl | combo | deploy | hub
-make test       # 12 个 factor_lab 测试
+make test       # 13 个测试文件（factor_lab + factor_hub，237 个用例）
 make compile    # AST 编译检查
 make cli-help   # factor_lab CLI --help
 ```

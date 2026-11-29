@@ -23,21 +23,20 @@ git checkout archive/full-repo-f2fc12c
 | `src/agent_market/factor_lab/` | 维护对象 |
 | `scripts/factor_lab.py` | 统一 CLI |
 | `scripts/freqtrade_cli.py`、`scripts/train_pipeline.py`、`scripts/micro_features.py`、`scripts/_lib.py` | factor_lab 以子进程调用或 CLI 引用 |
-| `src/agent_market/` 顶层 10 个模块（`config`、`paths`、`utils`、`cli_args`、`backtest_results`、`factor_memory`、`freqtrade_preflight`、`portfolio_opt`、`runtime_preflight`、`__init__`） | factor_lab 运行时 import 闭包 |
+| `src/agent_market/` 顶层 7 个模块（`__init__`、`backtest_results`、`config`、`factor_memory`、`freqtrade_preflight`、`paths`、`utils`） | factor_lab 运行时 import 闭包 |
 | `user_data/`（tracked 的 config / strategy / expression JSON） | factor_lab 运行时输入 |
 | `benchmark_pack/` | `strategy-loop` 的 `--benchmark-suite` 基准包，`tests/test_strategy_loop_final_gates.py` 使用 |
 | `.opencode.json` | `strategy_loop` 的 OpenCode 项目配置（`OPENCODE_CONFIG`） |
-| `server/requirements.txt` | 仅因 `requirements-full.txt` 仍 `-r` 引用它；`server/` 其余代码已移除 |
 
-**仅因运行时依赖而保留的子包**（不是本分支维护对象，后续再做解耦拆分）：
+**仅因运行时依赖而保留的子包**（不是本分支维护对象，后续再做解耦拆分；只留下 import 闭包内的文件）：
 
-- `src/agent_market/freqai/`
-- `src/agent_market/factor_hub/`
-- `src/agent_market/strategy_miner/`（`strategy_loop.py` 在函数内 import `strategy_miner._benchmark` / `.dtypes` / `.agent_adapter`；`__init__` eager import 的只有 `.dtypes` / `.knowledge_base`，`.runner` 经 `__getattr__` 懒加载。`agent_adapter` → `agents.executor` → `runner_fsm`，`freqai/llm.py` → `agents` / `factor_compiler`）
-- `src/agent_market/factor_compiler/`
-- `src/agent_market/microstructure/`
-- `src/agent_market/agents/`
-- `src/runner_fsm/`
+- `src/agent_market/freqai/` — `factor_lab` 的 mining / features / rl / validation 等直接 import
+- `src/agent_market/factor_hub/` — 因子注册表（SQLite），`factor_lab` 的 `deploy` / `hub` 子命令使用
+- `src/agent_market/strategy_miner/`（仅 6 个文件：`__init__`、`_benchmark`、`agent_adapter`、`dtypes`、`knowledge_base`、`sandbox`）— `strategy_loop.py` 在函数内 import `_benchmark` / `dtypes` / `agent_adapter`
+- `src/agent_market/factor_compiler/`（仅 `api_models.py` + `prompts/`）— `freqai/llm.py` 使用
+- `src/agent_market/microstructure/`（仅 OHLCV 特征相关 9 个文件）— `scripts/micro_features.py` 使用
+- `src/agent_market/agents/` — `freqai/llm.py`、`strategy_miner/agent_adapter.py` 使用
+- `src/runner_fsm/` — `agents/executor.py` 使用；`opencode/llm_proxy.py` 由 `opencode/client.py` 以子进程启动
 
 ## 安装
 
@@ -46,7 +45,11 @@ python -m venv .venv && source .venv/bin/activate
 pip install -c constraints.txt -r requirements-full.txt   # 完整研究 / 回测 / 训练
 # 只跑测试：
 pip install -c constraints.txt -r requirements-dev.txt
+# 两种情况都再装本仓库（src layout，之后不需要 PYTHONPATH=src）：
+pip install --no-deps -e .
 ```
+
+`pyproject.toml` 的运行时依赖直接读取 `requirements.txt`；`make install` / `make install-full` 包含上面两步。
 
 `freqtrade` 运行时（回测、`freqtrade_cli.py`）需要 vendored `freqtrade/` 或完整依赖；`rl_bc` 需要 `torch`。
 
@@ -64,7 +67,7 @@ python scripts/factor_lab.py rank-backtest --tag exp1 --venue okx --top-k 3 --gr
 ## 测试
 
 ```bash
-make test        # tests/ 下 12 个 factor_lab 测试文件
+make test        # tests/ 下 13 个测试文件（factor_lab + factor_hub，共 237 个用例）
 make compile     # AST 编译检查
 make cli-help    # factor_lab CLI --help
 ```

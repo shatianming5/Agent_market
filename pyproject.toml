@@ -1,0 +1,18 @@
+[build-system]
+# >=64: PEP 660 editable installs (`pip install -e .`) and file-based dynamic dependencies.
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-market"
+version = "0.0.0"  # not released from this branch; the git commit is the identity
+description = "Factor Lab research CLI (factor-lab maintenance branch)"
+requires-python = ">=3.11"
+dynamic = ["dependencies"]
+
+[tool.setuptools.dynamic]
+# requirements.txt has no -r/-c lines, so setuptools can read it directly.
+dependencies = { file = ["requirements.txt"] }
+
+[tool.setuptools.packages.find]
+where = ["src"]
