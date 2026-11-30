@@ -165,3 +165,77 @@ def test_funding_settles_once_per_8h_boundary_for_any_bar_size() -> None:
     assert factor_pnl._settlements(ts("2024-01-01"), ts("2024-01-02")) == [ts("2024-01-01 08:00"), ts("2024-01-01 16:00"),
                                                                            ts("2024-01-02")]  # 1d
     assert factor_pnl._settlements(None, ts("2024-01-02")) == []
+
+
+def test_stateful_vs_none_stop_and_hysteresis_hold_buffer() -> None:
+    from agent_market.factor_lab import rank_portfolio
+
+    # Part 1: Multi-bar (8h = 2 x 4h) stateful stop latches bar 2 to flat and charges exit fee,
+    # whereas stop_mode="none" holds full bar-to-bar return without intra-bar stop.
+    dates = pd.date_range("2026-01-01", periods=6, freq="4h", tz="UTC")
+    # Bar 0 (rebalance=True, w=+1.0): fills at bar-1 open=100, dips to low=95 (breaches 3% stop), closes bar 1 -> bar 2 open=98.
+    # Bar 1 (rebalance=False, w=+1.0): if NOT latched, would ride bar 2 open=98 -> bar 3 open=110 (+12.24% phantom gain!).
+    opens = [100.0, 100.0, 98.0, 110.0, 110.0, 110.0]
+    highs = [100.5, 101.0, 111.0, 110.5, 110.5, 110.5]
+    lows = [99.5, 95.0, 97.5, 109.5, 109.5, 109.5]
+    closes = [100.0, 98.0, 110.0, 110.0, 110.0, 110.0]
+    sig = pd.DataFrame({
+        "date": dates,
+        "pair": "AAA/USDT",
+        "open": opens,
+        "high": highs,
+        "low": lows,
+        "close": closes,
+        "rp_target_weight": [1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        "rp_rebalance": [True, False, True, False, True, False],
+        "rp_leverage": 1.0,
+        "rp_stop_pct": 0.03,
+        "rp_liq_distance": 0.90,
+    })
+
+    cfg_stateful = RiskConfig(timeframe="4h", stop_mode="stateful", fee_rate=0.0004, slippage=0.0003)
+    led_stateful = factor_pnl.simulate_dollar_ledger(sig, cfg_stateful, capital_usd=10_000, min_notional_usd=0, funding_panel={})
+    res_stateful = run_research_backtest(sig, cfg_stateful)
+    assert led_stateful["stop_exits"] == 1
+    assert led_stateful["trades"] == 1
+    # Stopped out at -3% on bar 0 + entry (7 bps) + stop-exit (7 bps) = -314.00, and bar 1 stayed FLAT (0 gain from 98->110)!
+    assert led_stateful["gross_pnl_usd"] == pytest.approx(-300.0, abs=1e-6)
+    assert led_stateful["fee_usd"] + led_stateful["slippage_usd"] == pytest.approx(14.0, abs=1e-6)
+    assert led_stateful["end_equity_usd"] / 10_000 == pytest.approx(res_stateful["end_equity"], rel=1e-9)
+
+    cfg_none = RiskConfig(timeframe="4h", stop_mode="none", fee_rate=0.0004, slippage=0.0003)
+    led_none = factor_pnl.simulate_dollar_ledger(sig, cfg_none, capital_usd=10_000, min_notional_usd=0, funding_panel={})
+    res_none = run_research_backtest(sig, cfg_none)
+    assert led_none["stop_exits"] == 0
+    assert led_none["end_equity_usd"] / 10_000 == pytest.approx(res_none["end_equity"], rel=1e-9)
+    assert led_none["gross_pnl_usd"] > 900.0  # rode 100 -> 98 -> 110 without intra-bar stop
+
+    # Part 2: Hysteresis hold buffer retains rank-drifting held pairs without churn
+    h_dates = pd.date_range("2026-02-01", periods=10, freq="4h", tz="UTC")
+    pairs6 = [f"C{i}/USDT" for i in range(6)]
+    score_rows, venue_rows = [], []
+    for d_idx, dt in enumerate(h_dates):
+        # C0 & C1 start #1/#2 on d_idx=0, then swap slightly with C2 (#1..#3) while staying strongly positive
+        base_scores = [2.0, 1.5, 0.8, -0.8, -1.5, -2.0] if d_idx == 0 else [1.6, 0.9, 1.8, -1.8, -0.9, -1.6]
+        mean_s, std_s = float(np.mean(base_scores)), float(np.std(base_scores))
+        for p_name, sc in zip(pairs6, base_scores):
+            score_rows.append({"date": dt, "__pair__": p_name, "rp_score": sc, "rp_score_z": (sc - mean_s) / std_s})
+            venue_rows.append({"date": dt, "__pair__": p_name, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000.0})
+    sf = pd.DataFrame(score_rows)
+    vf = pd.DataFrame(venue_rows)
+
+    cfg_no_buf = RiskConfig.from_profile(
+        "aggressive", timeframe="4h", rebalance_hours=4, side_mode="both", top_k=2, min_pairs_for_top_k=4,
+        gross_cap=1.5, net_cap=1.5, single_pair_cap=0.5, edge_mode="off", min_abs_score_z=0.5, stop_mode="none",
+    )
+    cfg_hyst = RiskConfig.from_profile(
+        "aggressive", timeframe="4h", rebalance_hours=4, side_mode="both", top_k=2, min_pairs_for_top_k=4,
+        gross_cap=1.5, net_cap=1.5, single_pair_cap=0.5, edge_mode="off", min_abs_score_z=0.5,
+        hold_score_threshold=0.2, hold_buffer_k=2, stop_mode="none",
+    )
+    sig_no_buf, _ = rank_portfolio.build_rank_signals(sf, vf, cfg_no_buf)
+    sig_hyst, _ = rank_portfolio.build_rank_signals(sf, vf, cfg_hyst)
+    led_no_buf = factor_pnl.simulate_dollar_ledger(sig_no_buf, cfg_no_buf, capital_usd=10_000, min_notional_usd=10, funding_panel={})
+    led_hyst = factor_pnl.simulate_dollar_ledger(sig_hyst, cfg_hyst, capital_usd=10_000, min_notional_usd=10, funding_panel={})
+    assert led_hyst["trades"] < led_no_buf["trades"]
+    assert led_hyst["fee_usd"] < led_no_buf["fee_usd"]

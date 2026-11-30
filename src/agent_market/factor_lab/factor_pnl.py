@@ -34,8 +34,8 @@ VAMPIRE_VERDICTS = frozenset({"fee_vampire", "loser"})  # pruned by `mine` on VA
 FUNDING_STEP = pd.Timedelta(hours=8)  # settlements at 00:00 / 08:00 / 16:00 UTC
 
 
-def _side_returns(df: pd.DataFrame) -> pd.DataFrame:
-    """Per-row long/short bar return with the research engine's stop and liquidation rules."""
+def _side_returns(df: pd.DataFrame, *, use_stop: bool = True) -> pd.DataFrame:
+    """Per-row long/short bar return with liquidation and optional stop rules."""
     by_pair = df.groupby("pair", sort=False)
     next_open, nn_open = by_pair["open"].shift(-1), by_pair["open"].shift(-2)
     next_high, next_low = by_pair["high"].shift(-1), by_pair["low"].shift(-1)
@@ -45,12 +45,15 @@ def _side_returns(df: pd.DataFrame) -> pd.DataFrame:
     denom = np.maximum(entry, 1e-12)
     stop = df["rp_stop_pct"].astype(float).replace(0.0, 0.02)
     liq = df["rp_liq_distance"].astype(float).replace(0.0, 999.0)
+    finite = np.isfinite(ret.to_numpy())
     out = pd.DataFrame(index=df.index)
     for side, adverse, raw in (("long", (entry - next_low) / denom, ret), ("short", (next_high - entry) / denom, -ret)):
-        hit_liq = adverse >= liq
-        value = np.where(hit_liq, -liq, np.where(adverse >= stop, -stop, raw))
-        out[f"{side}_ret"] = np.where(np.isfinite(ret), value, np.nan)
-        out[f"{side}_liq"] = hit_liq.to_numpy() & np.isfinite(ret.to_numpy())
+        hit_liq = (adverse >= liq).to_numpy()
+        hit_stop = (~hit_liq) & (adverse >= stop).to_numpy() if use_stop else np.zeros(len(df), dtype=bool)
+        value = np.where(hit_liq, -liq, np.where(hit_stop, -stop, raw))
+        out[f"{side}_ret"] = np.where(finite, value, np.nan)
+        out[f"{side}_liq"] = hit_liq & finite
+        out[f"{side}_stop"] = hit_stop & finite
     return out
 
 
@@ -82,11 +85,15 @@ def simulate_dollar_ledger(
         raise ValueError(f"capital_usd must be > 0, got {capital_usd}")
     if not min_notional >= 0:
         raise ValueError(f"min_notional_usd must be >= 0, got {min_notional_usd}")
-    df = signals[["date", "pair", "open", "high", "low", "close", "rp_target_weight", "rp_stop_pct",
-                  "rp_liq_distance"]].copy()
+    has_rebalance = "rp_rebalance" in signals.columns
+    cols = ["date", "pair", "open", "high", "low", "close", "rp_target_weight", "rp_stop_pct", "rp_liq_distance"]
+    if has_rebalance:
+        cols.append("rp_rebalance")
+    df = signals[cols].copy()
     df["date"] = pd.to_datetime(df["date"], utc=True)
     df = df.sort_values(["pair", "date"]).reset_index(drop=True)
-    side = _side_returns(df)
+    use_stop = str(getattr(cfg, "stop_mode", "stateful") or "stateful").strip().lower() != "none"
+    side = _side_returns(df, use_stop=use_stop)
     dates = np.sort(df["date"].unique())
     pairs = sorted(df["pair"].astype(str).unique())
     di = np.searchsorted(dates, df["date"].to_numpy())
@@ -99,8 +106,10 @@ def simulate_dollar_ledger(
         return out
 
     target = grid(df["rp_target_weight"].fillna(0.0).astype(float).to_numpy(), 0.0)
+    rebal_grid = grid(df["rp_rebalance"].fillna(False).astype(bool).to_numpy(), False) if has_rebalance else None
     long_ret, short_ret = grid(side["long_ret"].to_numpy(), np.nan), grid(side["short_ret"].to_numpy(), np.nan)
     long_liq, short_liq = grid(side["long_liq"].to_numpy(), False), grid(side["short_liq"].to_numpy(), False)
+    long_stop, short_stop = grid(side["long_stop"].to_numpy(), False), grid(side["short_stop"].to_numpy(), False)
     funding = funding_panel if funding_panel is not None else _load_funding_panel(pairs)
     norm_pairs = [p.upper().replace(" ", "") for p in pairs]
     fee_rate, slip_rate = float(cfg.fee_rate), float(cfg.slippage)
@@ -108,18 +117,23 @@ def simulate_dollar_ledger(
     controller = AccountRiskController(cfg)
     equity = capital
     prev = np.zeros(len(pairs))
+    stopped_side = np.zeros(len(pairs), dtype=np.int8)
     prev_date: Optional[pd.Timestamp] = None
     totals = dict(gross=0.0, fee=0.0, slip=0.0, funding=0.0)
     pair_net = np.zeros(len(pairs))
     curve: List[float] = []
     bar_pnl: List[float] = []
-    bar_dates: List[pd.Timestamp] = []
-    trades = skips = liquidations = active_bars = wins = 0
+    bar_dates: List[float | pd.Timestamp] = []
+    trades = skips = liquidations = stop_exits = active_bars = wins = 0
     terminated_at: Any = None
     for t, raw_date in enumerate(dates):
         date = pd.Timestamp(raw_date)
         status = controller.update(date, equity / capital)
         w = target[t].copy()
+        if rebal_grid is not None:
+            stopped_side = np.where(rebal_grid[t], 0, stopped_side)
+            latched = (~rebal_grid[t]) & (stopped_side != 0) & (np.sign(w) == stopped_side)
+            w = np.where(latched, 0.0, w)
         if not status.allow_new_entries:
             w[:] = 0.0
         elif status.gross_cap is not None:
@@ -136,15 +150,17 @@ def simulate_dollar_ledger(
         live = (np.abs(w) > 0) & np.isfinite(ret)
         gross = np.where(live, np.abs(w) * np.nan_to_num(ret) * equity, 0.0)
         liq = live & np.where(w > 0, long_liq[t], short_liq[t])
+        hit_stop = live & np.where(w > 0, long_stop[t], short_stop[t])
         if liq.any():
             liquidations += int(liq.sum())
             terminated_at = date
+        stop_exits += int(hit_stop.sum())
         fund = np.zeros(len(pairs))
         held = np.flatnonzero(np.abs(prev) >= 1e-9)
         for instant in _settlements(prev_date, date) if held.size else []:
             for j in held:  # positive rate: longs pay, shorts receive
                 fund[j] += prev[j] * equity * funding.get((norm_pairs[j], instant), DEFAULT_FUNDING_8H)
-        turnover = np.abs(w - prev) * equity
+        turnover = (np.abs(w - prev) + np.where(hit_stop, np.abs(w), 0.0)) * equity
         fee, slip = turnover * fee_rate, turnover * slip_rate
         trades += int(((np.abs(prev) <= 1e-12) & (np.abs(w) > 1e-12)).sum())
         for key, vec in (("gross", gross), ("fee", fee), ("slip", slip), ("funding", fund)):
@@ -159,7 +175,9 @@ def simulate_dollar_ledger(
         equity = new_equity
         curve.append(equity)
         controller.update(date, equity / capital)
-        prev, prev_date = w, date
+        if rebal_grid is not None:
+            stopped_side = np.where(hit_stop, np.sign(w).astype(np.int8), stopped_side)
+        prev, prev_date = np.where(hit_stop, 0.0, w), date
         if terminated_at is not None:
             break
 
@@ -199,6 +217,7 @@ def simulate_dollar_ledger(
         "active_bars": int(active_bars),
         "win_bar_rate": float(wins / active_bars) if active_bars else 0.0,
         "min_notional_skips": int(skips),
+        "stop_exits": int(stop_exits),
         "simulated_liquidations": int(liquidations),
         "liquidation_terminated_at": str(terminated_at) if terminated_at is not None else None,
         "periods": len(curve),

@@ -91,16 +91,17 @@ def _fetch_endpoint_frame(
     sleep_fn = getattr(cg_client, "_sleep_fn", time.sleep)
     base_params: dict[str, Any] = {"exchange": exchange, "symbol": symbol, "interval": tf, "limit": int(limit)}
     windows: list[dict[str, Any]] = []
+    now_ms = int(pd.Timestamp.now(tz="UTC").value // 1_000_000)
     if fetch_start_ms is not None:
-        eff_end = end_ms if end_ms is not None else int(time.time() * 1000)
+        eff_end = min(end_ms, now_ms) if end_ms is not None else now_ms
         step_ms = max(1, int(limit)) * bar_ms
         cursor = int(fetch_start_ms)
         while cursor <= eff_end:
             w_end = min(eff_end, cursor + step_ms - 1)
-            windows.append({**base_params, "startTime": cursor, "endTime": w_end})
+            windows.append({**base_params, "start_time": cursor, "end_time": w_end})
             cursor = w_end + 1
     else:
-        windows.append({**base_params, **({"endTime": int(end_ms)} if end_ms is not None else {})})
+        windows.append({**base_params, **({"end_time": int(end_ms)} if end_ms is not None else {})})
 
     parsed: list[dict[str, Any]] = []
     for idx, params in enumerate(windows):
@@ -109,6 +110,8 @@ def _fetch_endpoint_frame(
             if not isinstance(item, Mapping) or item.get("time") is None:
                 continue
             ts_ms = int(float(item["time"]))
+            if ts_ms + bar_ms > now_ms:
+                continue
             if (fetch_start_ms is not None and ts_ms < fetch_start_ms) or (end_ms is not None and ts_ms > end_ms):
                 continue
             parsed.append({"_ts_ms": ts_ms, **{dst: item.get(src) for src, dst in col_map.items()}})
@@ -128,7 +131,7 @@ def _fetch_endpoint_frame(
 def download_coinglass_history(
     pairs: Sequence[str] | str | None = None, *, timeframe: str = "1h", exchange: str = "Binance",
     start: str | None = None, end: str | None = None, cg_dir: Path | str | None = None,
-    client: Any = None, limit: int = 1000, sleep_s: float = 0.25,
+    client: Any = None, limit: int = 4500, sleep_s: float = 0.25,
 ) -> dict[str, int]:
     """Download Coinglass OI, funding & liquidation history into <PAIR>-<tf>-cg.feather."""
     tf, tf_delta = _timeframe_delta(timeframe)

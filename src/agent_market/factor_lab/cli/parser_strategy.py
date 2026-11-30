@@ -47,6 +47,12 @@ def add_strategy_parsers(sub):
     rx.add_argument("--side-mode", default=None, choices=["both", "long", "short"])
     rx.add_argument("--score-threshold", type=float, default=None,
                     help="minimum abs(rp_score_z) required for new entries")
+    rx.add_argument("--hold-score-threshold", type=float, default=None,
+                    help="minimum aligned rp_sort_score_z required to retain an already-held pair")
+    rx.add_argument("--hold-buffer-k", type=int, default=None,
+                    help="extra rank slots beyond --top-k within which already-held pairs stay retained")
+    rx.add_argument("--stop-mode", default=None, choices=["stateful", "none"],
+                    help="intra-bar stop handling: stateful (exit to 0 until next rebalance) or none (FMZ rebalance-only)")
     rx.add_argument("--rebalance-hours", type=int, default=None)
     rx.add_argument("--rebalance-minutes", type=int, default=None,
                     help="rebalance cadence in wall-clock minutes; overrides --rebalance-hours")
@@ -128,6 +134,12 @@ def add_strategy_parsers(sub):
     rb.add_argument("--side-mode", default="short", choices=["both", "long", "short"])
     rb.add_argument("--score-threshold", type=float, default=1.5,
                     help="minimum abs(rp_score_z) required for new entries")
+    rb.add_argument("--hold-score-threshold", type=float, default=None,
+                    help="minimum aligned rp_sort_score_z required to retain an already-held pair")
+    rb.add_argument("--hold-buffer-k", type=int, default=None,
+                    help="extra rank slots beyond --top-k within which already-held pairs stay retained")
+    rb.add_argument("--stop-mode", default=None, choices=["stateful", "none"],
+                    help="intra-bar stop handling: stateful (exit to 0 until next rebalance) or none (FMZ rebalance-only)")
     rb.add_argument("--rebalance-hours", type=int, default=8)
     rb.add_argument("--rebalance-minutes", type=int, default=None,
                     help="rebalance cadence in wall-clock minutes; overrides --rebalance-hours")
@@ -211,6 +223,10 @@ def add_strategy_parsers(sub):
     fp.add_argument("--net-cap", type=float, default=None)
     fp.add_argument("--single-pair-cap", type=float, default=None)
     fp.add_argument("--side-mode", default=None, choices=["both", "long", "short"])
+    fp.add_argument("--score-threshold", type=float, default=None)
+    fp.add_argument("--hold-score-threshold", type=float, default=None)
+    fp.add_argument("--hold-buffer-k", type=int, default=None)
+    fp.add_argument("--stop-mode", default=None, choices=["stateful", "none"])
     fp.add_argument("--rebalance-hours", type=int, default=None)
     fp.add_argument("--rebalance-minutes", type=int, default=None)
     fp.add_argument("--leverage-cap", type=float, default=None)

@@ -131,6 +131,9 @@ class MiningConfig:
     lean_gate_single_pair_cap: float = 2.0
     lean_gate_side_mode: str = "short"
     lean_gate_score_threshold: float = 1.5
+    lean_gate_hold_score_threshold: Optional[float] = None
+    lean_gate_hold_buffer_k: int = 0
+    lean_gate_stop_mode: str = "stateful"
     lean_gate_rebalance_hours: int = 8
     lean_gate_rebalance_minutes: int = 0
     lean_gate_risk_per_trade: float = 0.08
@@ -237,6 +240,9 @@ def _lean_gate_rank_kwargs(cfg: MiningConfig) -> Dict[str, Any]:
         "single_pair_cap": float(getattr(cfg, "lean_gate_single_pair_cap", 2.0) or 2.0),
         "side_mode": str(getattr(cfg, "lean_gate_side_mode", "short") or "short"),
         "min_abs_score_z": float(getattr(cfg, "lean_gate_score_threshold", 1.5) or 0.0),
+        "hold_score_threshold": getattr(cfg, "lean_gate_hold_score_threshold", None),
+        "hold_buffer_k": int(getattr(cfg, "lean_gate_hold_buffer_k", 0) or 0),
+        "stop_mode": str(getattr(cfg, "lean_gate_stop_mode", "stateful") or "stateful"),
         "rebalance_hours": int(getattr(cfg, "lean_gate_rebalance_hours", 8) or 8),
         "rebalance_minutes": (
             int(getattr(cfg, "lean_gate_rebalance_minutes", 0))

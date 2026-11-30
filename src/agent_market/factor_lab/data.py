@@ -1051,24 +1051,73 @@ def download_funding(
     pairs: Sequence[str] = None,
     sleep_s: float = 0.2,
 ) -> Dict[str, int]:
-    """Download Gate.io funding rate. Returns {pair: rows}."""
+    """Download 8h historical perpetual funding rates (Binance Vision monthly archives + Gate recent + native OKX)."""
+    from .rank_portfolio_models import snap_funding_timestamp
+
     pairs = list(pairs or DEFAULT_PAIRS)
     FUNDING_DIR.mkdir(parents=True, exist_ok=True)
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT})
     start_s, end_s = _ts(start), _ts(end)
+    now_s = int(pd.Timestamp.now(tz="UTC").value // 1_000_000_000)
+    eff_end_s = min(end_s, now_s)
     window_sec = 30 * 86400
     results = {}
 
+    months = pd.period_range(
+        pd.Timestamp(start_s, unit="s").to_period("M"),
+        pd.Timestamp(eff_end_s, unit="s").to_period("M"),
+        freq="M",
+    )
+
+    def _fetch_vision_month(symbol: str, ym: str) -> list[tuple[int, float]]:
+        url = f"https://data.binance.vision/data/futures/um/monthly/fundingRate/{symbol}/{symbol}-fundingRate-{ym}.zip"
+        try:
+            r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=15)
+            if r.status_code != 200:
+                return []
+            with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+                names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+                if not names:
+                    return []
+                with zf.open(names[0]) as fh:
+                    mdf = pd.read_csv(fh)
+            out_items: list[tuple[int, float]] = []
+            if "calc_time" in mdf.columns and "last_funding_rate" in mdf.columns:
+                for ct, fr in zip(mdf["calc_time"], mdf["last_funding_rate"]):
+                    ts_val = int(float(ct)) // 1000
+                    if start_s <= ts_val <= eff_end_s:
+                        out_items.append((ts_val, float(fr)))
+            return out_items
+        except Exception:
+            return []
+
     for pair in pairs:
         sym = pair.split("/")[0]
+        symbol = f"{sym}USDT"
         contract = f"{sym}_USDT"
+        inst_id = f"{sym}-USDT-SWAP"
         out = FUNDING_DIR / f"{sym}_USDT-funding.feather"
-        print(f"[{sym}] {contract}", flush=True)
+        print(f"[{sym}] {inst_id}", flush=True)
+        existing_df = None
+        if out.exists():
+            try:
+                existing_df = pd.read_feather(out)
+                existing_df["date"] = pd.to_datetime(existing_df["date"], utc=True).map(snap_funding_timestamp)
+            except Exception:
+                existing_df = None
+
         all_rows: Dict[int, float] = {}
-        cursor = start_s
-        while cursor < end_s:
-            win_to = min(cursor + window_sec, end_s)
+        # 1. Multi-year monthly archive backfill via Binance Vision CDN (zero API rate limit)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for items in pool.map(lambda p: _fetch_vision_month(symbol, str(p)), months):
+                for ts_val, fr_val in items:
+                    all_rows[ts_val] = fr_val
+
+        # 2. Recent unarchived tail from Gate.io (last 65 days)
+        cursor = max(start_s, eff_end_s - 65 * 86400)
+        while cursor < eff_end_s:
+            win_to = min(cursor + window_sec, eff_end_s)
             try:
                 r = session.get(
                     "https://api.gateio.ws/api/v4/futures/usdt/funding_rate",
@@ -1077,22 +1126,42 @@ def download_funding(
                 )
                 if r.status_code == 200:
                     for it in r.json():
-                        all_rows[int(it["t"])] = float(it.get("r", 0))
+                        ts_val = int(it["t"])
+                        if start_s <= ts_val <= eff_end_s:
+                            all_rows[ts_val] = float(it.get("r", 0))
                 cursor = win_to + 1
                 time.sleep(sleep_s)
             except Exception as e:
                 print(f"    err: {e}"); time.sleep(2); cursor = win_to + 1
 
-        if not all_rows:
-            results[pair] = 0; continue
-        from .rank_portfolio_models import snap_funding_timestamp
-        df = pd.DataFrame(
-            [{"ts": t, "funding_rate": all_rows[t]} for t in sorted(all_rows.keys())]
-        )
-        df["date"] = pd.to_datetime(df["ts"], unit="s", utc=True).map(snap_funding_timestamp)
-        df = df[["date", "funding_rate"]].drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
-        df.to_feather(out)
+        # 3. Overlay recent native OKX settlements (exact exchange ground truth)
+        try:
+            r_okx = session.get(
+                "https://www.okx.com/api/v5/public/funding-rate-history",
+                params={"instId": inst_id, "limit": 100},
+                timeout=15,
+            )
+            if r_okx.status_code == 200:
+                for it in (r_okx.json().get("data") or []):
+                    settle_s = int(it["fundingTime"]) // 1000
+                    if start_s <= settle_s <= eff_end_s:
+                        all_rows[settle_s] = float(it["fundingRate"])
+        except Exception:
+            pass
+
+        if not all_rows and (existing_df is None or existing_df.empty):
+            results[pair] = 0
+            continue
+        frames = []
+        if existing_df is not None and not existing_df.empty:
+            frames.append(existing_df[["date", "funding_rate"]])
+        if all_rows:
+            fresh = pd.DataFrame([{"ts": t, "funding_rate": all_rows[t]} for t in sorted(all_rows.keys())])
+            fresh["date"] = pd.to_datetime(fresh["ts"], unit="s", utc=True).map(snap_funding_timestamp)
+            frames.append(fresh[["date", "funding_rate"]])
+        df = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
+        _write_feather_atomic(df, out)
         results[pair] = len(df)
-        print(f"    {len(df)} rows")
+        print(f"    {len(df)} rows  {df['date'].min()} -> {df['date'].max()}")
 
     return results

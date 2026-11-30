@@ -65,7 +65,7 @@ class CoinglassClient:
         *,
         session: Any = None,
         timeout: float = 20.0,
-        max_retries: int = 2,
+        max_retries: int = 3,
         sleep_fn: Callable[[float], None] = time.sleep,
         env_path: Path | None = None,
     ) -> None:
@@ -135,7 +135,15 @@ class CoinglassClient:
             if status in _RETRYABLE_STATUSES:
                 if attempt < self.max_retries:
                     delay = 2.0
-                    if (ra := lower_headers.get("retry-after")) is not None:
+                    ra = lower_headers.get("retry-after")
+                    if ra is None:
+                        try:
+                            j = resp.json()
+                            if isinstance(j, Mapping) and j.get("retry_after") is not None:
+                                ra = j.get("retry_after")
+                        except Exception:
+                            ra = None
+                    if ra is not None:
                         try:
                             if math.isfinite(val := float(ra)):
                                 delay = min(max(val, 0.05), 30.0)

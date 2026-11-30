@@ -290,6 +290,12 @@ def build_parser():
     m.add_argument("--lean-gate-single-pair-cap", type=float, default=2.0)
     m.add_argument("--lean-gate-side-mode", default="short", choices=["both", "long", "short"])
     m.add_argument("--lean-gate-score-threshold", type=float, default=1.5)
+    m.add_argument("--lean-gate-hold-score-threshold", type=float, default=None,
+                    help="[lean/rank gate] minimum same-side score z to retain an already-held pair")
+    m.add_argument("--lean-gate-hold-buffer-k", type=int, default=0,
+                    help="[lean/rank gate] rank buffer beyond top-k within which held pairs are retained")
+    m.add_argument("--lean-gate-stop-mode", default="stateful", choices=["stateful", "none"],
+                    help="[lean/rank gate] stateful (flat until next rebalance after stop) or none (FMZ rebalance-only)")
     m.add_argument("--lean-gate-rebalance-hours", type=int, default=8)
     m.add_argument("--lean-gate-rebalance-minutes", type=int, default=0,
                     help="[lean gate] wall-clock rebalance minutes; 0 uses hours")

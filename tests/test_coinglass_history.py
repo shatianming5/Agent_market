@@ -173,10 +173,10 @@ class _StubHistoryClient:
         p = dict(params or {})
         self.calls.append((path, p))
         rows = list(self.dataset.get(path, []))
-        if "startTime" in p:
-            rows = [r for r in rows if int(r["time"]) >= int(p["startTime"])]
-        if "endTime" in p:
-            rows = [r for r in rows if int(r["time"]) <= int(p["endTime"])]
+        if "start_time" in p:
+            rows = [r for r in rows if int(r["time"]) >= int(p["start_time"])]
+        if "end_time" in p:
+            rows = [r for r in rows if int(r["time"]) <= int(p["end_time"])]
         rows = rows[: int(p.get("limit", 1000))]
         return {"code": "0", "data": rows}, {}
 
@@ -213,6 +213,7 @@ def test_download_coinglass_history_pagination_and_incremental_dedupe(tmp_path: 
     )
     assert counts1 == {"BTC/USDT": 3}
     assert all(call[1]["symbol"] == "BTCUSDT" for call in batch1.calls)
+    assert all("start_time" in call[1] and "end_time" in call[1] for call in batch1.calls)
     # limit=2 over 3 hourly bars requires 2 paginated windows per endpoint (6 calls total)
     assert len(batch1.calls) == 6
 

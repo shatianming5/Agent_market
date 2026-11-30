@@ -51,6 +51,9 @@ class RiskConfig:
     low_pair_top_k: int = 2
     side_mode: str = "both"
     min_abs_score_z: float = 0.0
+    hold_score_threshold: Optional[float] = None
+    hold_buffer_k: int = 0
+    stop_mode: str = "stateful"
     rebalance_hours: int = 1
     timeframe: str = "1h"
     rebalance_minutes: int = 60
@@ -99,6 +102,9 @@ class RiskConfig:
         single_pair_cap: Optional[float] = None,
         side_mode: Optional[str] = None,
         min_abs_score_z: Optional[float] = None,
+        hold_score_threshold: Optional[float] = None,
+        hold_buffer_k: Optional[int] = None,
+        stop_mode: Optional[str] = None,
         rebalance_hours: Optional[int] = None,
         rebalance_minutes: Optional[int] = None,
         timeframe: str = "1h",
@@ -161,6 +167,8 @@ class RiskConfig:
             "daily_loss_limit": ("RP_DAILY_LOSS_LIMIT", float),
             "risk_per_trade": ("RP_RISK_PER_TRADE", float),
             "min_abs_score_z": ("RP_SCORE_THRESHOLD", float),
+            "hold_score_threshold": ("RP_HOLD_SCORE_THRESHOLD", float),
+            "hold_buffer_k": ("RP_HOLD_BUFFER_K", int),
             "rebalance_hours": ("RP_REBALANCE_HOURS", int),
             "leverage_cap": ("RP_MAX_LEVERAGE", float),
             "min_pairs_for_top_k": ("RP_MIN_PAIRS_FOR_TOP_K", int),
@@ -202,6 +210,9 @@ class RiskConfig:
         env_side = os.environ.get("RP_SIDE_MODE")
         if env_side:
             cfg.side_mode = str(env_side).strip().lower()
+        env_stop_mode = os.environ.get("RP_STOP_MODE")
+        if env_stop_mode:
+            cfg.stop_mode = str(env_stop_mode).strip().lower()
         env_edge = os.environ.get("RP_EDGE_MODE")
         if env_edge:
             cfg.edge_mode = str(env_edge).strip().lower()
@@ -231,6 +242,15 @@ class RiskConfig:
             cfg.side_mode = str(side_mode).strip().lower()
         if min_abs_score_z is not None:
             cfg.min_abs_score_z = float(min_abs_score_z)
+        if hold_score_threshold is not None:
+            cfg.hold_score_threshold = float(hold_score_threshold)
+        if hold_buffer_k is not None:
+            cfg.hold_buffer_k = max(0, int(hold_buffer_k))
+        if stop_mode is not None:
+            sm = str(stop_mode).strip().lower()
+            if sm not in {"stateful", "none"}:
+                raise ValueError(f"stop_mode must be 'stateful' or 'none', got {stop_mode!r}")
+            cfg.stop_mode = sm
         if rebalance_minutes is not None:
             cfg.rebalance_minutes = int(rebalance_minutes)
             cfg.rebalance_hours = bars_for_minutes(int(rebalance_minutes), cfg.timeframe)

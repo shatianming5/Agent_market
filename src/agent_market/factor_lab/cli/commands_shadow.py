@@ -47,6 +47,9 @@ def cmd_shadow_step(args) -> None:
         single_pair_cap=args.single_pair_cap,
         edge_mode=args.edge_mode,
         score_threshold=args.score_threshold,
+        hold_score_threshold=args.hold_score_threshold,
+        hold_buffer_k=args.hold_buffer_k,
+        stop_mode=args.stop_mode,
         risk_per_trade=args.risk_per_trade,
         leverage_cap=args.leverage_cap,
     )
@@ -103,6 +106,9 @@ def add_shadow_parsers(sub) -> None:
     ss.add_argument("--single-pair-cap", type=float, default=None)
     ss.add_argument("--edge-mode", default=None, choices=["off", "rolling_ic"])
     ss.add_argument("--score-threshold", type=float, default=None)
+    ss.add_argument("--hold-score-threshold", type=float, default=None)
+    ss.add_argument("--hold-buffer-k", type=int, default=None)
+    ss.add_argument("--stop-mode", default=None, choices=["stateful", "none"])
     ss.add_argument("--risk-per-trade", type=float, default=None)
     ss.add_argument("--leverage-cap", type=float, default=None)
     ss.set_defaults(func=cmd_shadow_step)

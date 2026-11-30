@@ -55,6 +55,9 @@ def rank_export(
     single_pair_cap: Optional[float] = None,
     side_mode: Optional[str] = None,
     min_abs_score_z: Optional[float] = None,
+    hold_score_threshold: Optional[float] = None,
+    hold_buffer_k: Optional[int] = None,
+    stop_mode: Optional[str] = None,
     rebalance_hours: Optional[int] = None,
     rebalance_minutes: Optional[int] = None,
     risk_per_trade: Optional[float] = None,
@@ -139,6 +142,9 @@ def rank_export(
         single_pair_cap=single_pair_cap,
         side_mode=side_mode,
         min_abs_score_z=min_abs_score_z,
+        hold_score_threshold=hold_score_threshold,
+        hold_buffer_k=hold_buffer_k,
+        stop_mode=stop_mode,
         rebalance_hours=rebalance_hours,
         rebalance_minutes=rebalance_minutes,
         timeframe=tf,
@@ -267,9 +273,13 @@ def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, A
 
     controller = AccountRiskController(cfg)
     prev_weights: Dict[str, float] = {}
+    stopped_sides: Dict[str, int] = {}
+    has_rebal = "rp_rebalance" in df.columns
+    use_stop = str(getattr(cfg, "stop_mode", "stateful") or "stateful").strip().lower() != "none"
     equity = 1.0
     rows: List[Dict[str, Any]] = []
     simulated_liquidations = 0
+    stop_exits = 0
     liquidation_terminated_at: Any = None
     trades = 0
     for date, group in df.groupby("date", sort=True):
@@ -277,6 +287,16 @@ def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, A
             break
         status = controller.update(date, equity)
         g = group.copy()
+        if has_rebal:
+            for idx_r in g.index:
+                p_r = str(g.at[idx_r, "pair"])
+                if bool(g.at[idx_r, "rp_rebalance"]):
+                    stopped_sides.pop(p_r, None)
+                else:
+                    w_r = float(g.at[idx_r, "rp_target_weight"] or 0.0)
+                    st_s = stopped_sides.get(p_r, 0)
+                    if st_s != 0 and int(np.sign(w_r)) == st_s:
+                        g.at[idx_r, "rp_target_weight"] = 0.0
         if not status.allow_new_entries:
             g["rp_target_weight"] = 0.0
             g["rp_leverage"] = 1.0
@@ -289,16 +309,18 @@ def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, A
             g["rp_kill_mode"] = status.mode
 
         pnl = 0.0
+        stop_exit_turnover = 0.0
         weights_now: Dict[str, float] = {}
+        end_weights: Dict[str, float] = {}
         for _, row in g.iterrows():
             pair = str(row["pair"])
             weight = float(row.get("rp_target_weight", 0.0) or 0.0)
             weights_now[pair] = weight
+            end_weights[pair] = weight
             if abs(weight) <= 0 or not np.isfinite(row.get("ret_next", np.nan)):
                 continue
             side = 1.0 if weight > 0 else -1.0
             stop = float(row.get("rp_stop_pct", 0.02) or 0.02)
-            # Use next_open as fill/reference price (avoids look-ahead vs current close)
             entry = float(row.get("next_open") or row["close"])
             if entry <= 0:
                 entry = float(row["close"])
@@ -312,33 +334,34 @@ def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, A
                 simulated_liquidations += 1
                 side_ret = -float(row.get("rp_liq_distance", stop))
                 liquidation_terminated_at = date
-            elif adverse >= stop:
+            elif use_stop and adverse >= stop:
                 side_ret = -stop
+                stop_exits += 1
+                stop_exit_turnover += abs(weight)
+                end_weights[pair] = 0.0
+                if has_rebal:
+                    stopped_sides[pair] = int(np.sign(weight))
             pnl += abs(weight) * side_ret
 
-        # Funding cost at 8h settlement periods (00:00 / 08:00 / 16:00 UTC)
         if hasattr(date, "hour") and date.hour in (0, 8, 16):
             for pair, w in prev_weights.items():
                 if abs(w) < 1e-9:
                     continue
                 norm = pair.upper().replace(" ", "")
                 fr = funding_panel.get((norm, date), DEFAULT_FUNDING_8H)
-                # Positive funding: longs pay, shorts receive (w encodes sign)
                 funding_adj = -w * fr
                 pnl += funding_adj
-                total_funding_paid -= funding_adj  # track total paid by portfolio
+                total_funding_paid -= funding_adj
 
         all_pairs = set(prev_weights) | set(weights_now)
-        turnover = sum(abs(weights_now.get(pair, 0.0) - prev_weights.get(pair, 0.0)) for pair in all_pairs)
+        turnover = sum(abs(weights_now.get(pair, 0.0) - prev_weights.get(pair, 0.0)) for pair in all_pairs) + stop_exit_turnover
         entry_count = sum(1 for pair in all_pairs if abs(prev_weights.get(pair, 0.0)) <= 1e-12 and abs(weights_now.get(pair, 0.0)) > 1e-12)
         trades += int(entry_count)
         cost = turnover * (float(cfg.fee_rate) + float(cfg.slippage))
         net_ret = pnl - cost
         equity *= max(0.0, 1.0 + net_ret)
-        # `consecutive_losses` is trade-level risk. Hourly portfolio marks are
-        # not closed trades, so do not feed them into that kill switch here.
         controller.update(date, equity)
-        prev_weights = weights_now
+        prev_weights = end_weights
         rows.append({
             "date": date,
             "equity": equity,
@@ -410,6 +433,9 @@ def rank_backtest(
     end: str = "2026-04-12",
     side_mode: Optional[str] = None,
     min_abs_score_z: Optional[float] = None,
+    hold_score_threshold: Optional[float] = None,
+    hold_buffer_k: Optional[int] = None,
+    stop_mode: Optional[str] = None,
     rebalance_hours: Optional[int] = None,
     rebalance_minutes: Optional[int] = None,
     risk_per_trade: Optional[float] = None,
@@ -466,6 +492,9 @@ def rank_backtest(
         single_pair_cap=single_pair_cap,
         side_mode=side_mode,
         min_abs_score_z=min_abs_score_z,
+        hold_score_threshold=hold_score_threshold,
+        hold_buffer_k=hold_buffer_k,
+        stop_mode=stop_mode,
         rebalance_hours=rebalance_hours,
         rebalance_minutes=rebalance_minutes,
         risk_per_trade=risk_per_trade,
@@ -513,6 +542,9 @@ def rank_backtest(
         single_pair_cap=single_pair_cap,
         side_mode=side_mode,
         min_abs_score_z=min_abs_score_z,
+        hold_score_threshold=hold_score_threshold,
+        hold_buffer_k=hold_buffer_k,
+        stop_mode=stop_mode,
         rebalance_hours=rebalance_hours,
         rebalance_minutes=rebalance_minutes,
         timeframe=tf,

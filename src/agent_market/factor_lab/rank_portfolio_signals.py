@@ -709,6 +709,7 @@ def build_rank_signals(
             rows.append(g)
             continue
         g["rp_rebalance"] = True
+        prev_held = dict(held)
         held = {}
         if k <= 0:
             rows.append(g)
@@ -719,20 +720,59 @@ def build_rank_signals(
             rows.append(g)
             continue
         valid_idx = g.loc[valid].sort_values("rp_sort_score", ascending=False).index.tolist()
-        long_idx = valid_idx[:k] if side_mode in {"both", "long"} else []
-        short_idx = valid_idx[-k:] if side_mode in {"both", "short"} else []
-        sleeve_count = (1 if long_idx else 0) + (1 if short_idx else 0)
+        buf_k = max(0, int(getattr(cfg, "hold_buffer_k", 0) or 0))
+        raw_hold_thr = getattr(cfg, "hold_score_threshold", None)
+        use_hysteresis = buf_k > 0 or raw_hold_thr is not None
+        hold_thr = float(raw_hold_thr) if raw_hold_thr is not None else float(getattr(cfg, "min_abs_score_z", 0.0) or 0.0)
+
+        def _select_sleeve(side: int, ordered_pool: List[int]) -> List[Tuple[int, bool]]:
+            if not ordered_pool:
+                return []
+            if not use_hysteresis or not prev_held:
+                return [(idx, False) for idx in ordered_pool[:k]]
+            keep_band = ordered_pool[: k + buf_k]
+            chosen: List[Tuple[int, bool]] = []
+            chosen_set: set[int] = set()
+            for idx in keep_band:
+                if len(chosen) >= k:
+                    break
+                p_name = str(g.at[idx, "__pair__"])
+                ph = prev_held.get(p_name)
+                if not ph or int(ph.get("side", 0)) != side:
+                    continue
+                if _should_exit_held(g.loc[idx], side, cfg):
+                    continue
+                z_val = float(g.at[idx, "rp_sort_score_z"] or 0.0)
+                if (z_val if side > 0 else -z_val) >= hold_thr:
+                    chosen.append((idx, True))
+                    chosen_set.add(idx)
+            for idx in ordered_pool[:k]:
+                if len(chosen) >= k:
+                    break
+                if idx not in chosen_set:
+                    chosen.append((idx, False))
+                    chosen_set.add(idx)
+            return chosen
+
+        long_sel = _select_sleeve(1, valid_idx) if side_mode in {"both", "long"} else []
+        short_sel = _select_sleeve(-1, list(reversed(valid_idx))) if side_mode in {"both", "short"} else []
+        sleeve_count = (1 if long_sel else 0) + (1 if short_sel else 0)
         gross_slot = float(cfg.gross_cap) / float(max(1, sleeve_count * k))
 
-        for side, indices in ((1, long_idx), (-1, short_idx)):
-            for side_rank, idx in enumerate(indices, start=1):
-                if not _passes_score_threshold(g.loc[idx], side, cfg):
-                    continue
-                if not _passes_entry_filters(g.loc[idx], side, cfg):
-                    continue
+        for side, sel_items in ((1, long_sel), (-1, short_sel)):
+            for side_rank, (idx, is_retained) in enumerate(sel_items, start=1):
+                if not is_retained:
+                    if not _passes_score_threshold(g.loc[idx], side, cfg):
+                        continue
+                    if not _passes_entry_filters(g.loc[idx], side, cfg):
+                        continue
                 stop_pct = stop_pct_from_atr(g.at[idx, "rp_atr_pct"], cfg)
                 risk_cap = float(cfg.risk_per_trade) / max(stop_pct, 1e-9)
-                target_abs = min(gross_slot, float(cfg.single_pair_cap), risk_cap)
+                pair_name = str(g.at[idx, "__pair__"])
+                if is_retained and pair_name in prev_held:
+                    target_abs = min(abs(float(prev_held[pair_name]["target_weight"])), gross_slot, float(cfg.single_pair_cap))
+                else:
+                    target_abs = min(gross_slot, float(cfg.single_pair_cap), risk_cap)
                 lev, liq_dist, rejected = choose_dynamic_leverage(
                     side_rank=side_rank,
                     score_z=float(g.at[idx, "rp_score_z"] or 0.0),
