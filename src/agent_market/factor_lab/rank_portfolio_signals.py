@@ -72,6 +72,9 @@ def load_feature_panel(
     tf = normalize_timeframe(timeframe)
     root = _market_data_root(data_venue=data_venue, data_dir=data_dir)
     feat_cfg = json.loads(FEATURE_FILE.read_text(encoding="utf-8-sig")) if FEATURE_FILE.exists() else {"features": []}
+    from .live_evaluator import enrich_pair_ohlcv_in_memory, side_feature_dirs  # local: live_evaluator imports us
+
+    side_dirs = side_feature_dirs(root)
     frames: List[pd.DataFrame] = []
     missing: List[str] = []
     for pair in pair_list:
@@ -81,7 +84,9 @@ def load_feature_panel(
             continue
         df = pd.read_feather(path)
         df["date"] = pd.to_datetime(df["date"], utc=True)
-        df = apply_configured_features(df, feat_cfg)
+        # Same causal side-feature merge as mining.build_big and the live evaluator.
+        df = (enrich_pair_ohlcv_in_memory(df, pair, timeframe=tf, feature_cfg=feat_cfg, **side_dirs)
+              if side_dirs else apply_configured_features(df, feat_cfg))
         df["__pair__"] = _normalize_pair(pair)
         frames.append(df)
     if not frames:

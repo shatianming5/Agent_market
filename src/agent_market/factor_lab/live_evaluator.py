@@ -409,6 +409,17 @@ def enrich_pair_ohlcv_in_memory(
     return work
 
 
+def side_feature_dirs(ohlcv_dir: str | Path) -> Dict[str, Path]:
+    """Funding / Coinglass / LSR dirs next to an OHLCV dir (``<data>/<venue>/futures`` or ``<data>/<exchange>``).
+
+    Empty when none exists, so panel builders keep their plain configured-feature path.
+    """
+    root = Path(ohlcv_dir)
+    base = root.parent.parent if root.name == "futures" else root.parent
+    dirs = {"funding_dir": base / "funding", "cg_dir": base / "coinglass", "lsr_dir": base / "lsr"}
+    return dirs if any(d.is_dir() for d in dirs.values()) else {}
+
+
 def resolve_consensus_brake(
     brake_or_path: RiskBrakeDecision | Mapping[str, Any] | str | Path | None,
 ) -> RiskBrakeDecision | Mapping[str, Any] | None:
@@ -651,4 +662,5 @@ __all__ = [
     "evaluate_live_rank_panel",
     "load_live_selected_factors",
     "resolve_consensus_brake",
+    "side_feature_dirs",
 ]

@@ -278,6 +278,9 @@ def build_big(
         pairs=pairs,
     )
     existing_paths = [p for p in feather_paths if p.exists()]
+    from .live_evaluator import enrich_pair_ohlcv_in_memory, side_feature_dirs  # local: live_evaluator imports mining
+
+    side_dirs = side_feature_dirs(data_root)
     cache_enabled = bool(cache_dir) and not bool(no_cache)
     cache = get_cache(cache_dir, no_cache=not cache_enabled)
     panel_key_payload = {
@@ -292,6 +295,7 @@ def build_big(
         "pairs": pair_list,
         "feature_file": file_fingerprint(FEATURE_FILE),
         "data_files": [file_fingerprint(path) for path in existing_paths],
+        "side_files": [file_fingerprint(p) for d in side_dirs.values() for p in sorted(d.glob("*.feather"))],
     }
     panel_key = stable_hash(panel_key_payload)
     if cache_enabled:
@@ -311,7 +315,9 @@ def build_big(
         df = pd.read_feather(f)
         df["date"] = pd.to_datetime(df["date"], utc=True)
         df = df.reset_index(drop=True)
-        df = apply_configured_features(df, feat_cfg)
+        # Same causal in-memory funding/Coinglass/LSR merge as the live evaluator, so mined columns exist live.
+        df = (enrich_pair_ohlcv_in_memory(df, pair, timeframe=timeframe, feature_cfg=feat_cfg, **side_dirs)
+              if side_dirs else apply_configured_features(df, feat_cfg))
         df["__pair__"] = pair
         frames.append(df)
     if not frames:

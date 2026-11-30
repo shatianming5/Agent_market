@@ -436,10 +436,15 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
         return subprocess.CompletedProcess(cmd, len(calls) - 1, stdout=f"turn {len(calls)}")
 
     monkeypatch.setattr(agent_miner.subprocess, "run", fake_run)
+    monkeypatch.setenv("ORCA_TOKEN", "x")
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(tmp_path))
     cfg = mining.MiningConfig(agent="claude", max_turns=7)
     assert agent_miner.run_agent("claude", tmp_path, "PROMPT", cfg, run_id="r") == "turn 1"
     cmd, kwargs = calls[0]
     assert cmd[:3] == ["claude", "-p", "PROMPT"] and kwargs["cwd"] == str(tmp_path)
+    assert "HOME" in kwargs["env"] and kwargs["env"]["AGENT_MARKET_USER_DATA_ROOT"] == str(tmp_path)
+    assert not {"ORCA_TOKEN", "OPENAI_API_KEY"} & set(kwargs["env"])  # allowlisted env only
     assert cmd[cmd.index("--max-turns") + 1] == "7" and "--model" not in cmd
     assert {"--restricted", "--strict-mcp-config"} <= set(cmd) and "--mcp-config" not in cmd
     assert cmd[cmd.index("--permission-mode") + 1] == "dontAsk"
@@ -456,6 +461,57 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
     cmd = calls[1][0]
     assert cmd[cmd.index("--model") + 1] == "sonnet"
     assert (tmp_path / "agent_response.txt").read_text(encoding="utf-8") == "turn 2"
+
+
+def test_panel_builders_merge_side_features_causally_like_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_market.factor_lab import live_evaluator, rank_portfolio_signals
+
+    data = tmp_path / "data"
+    fut, cg, fund = data / "okx" / "futures", data / "coinglass", data / "funding"
+    for d in (fut, cg, fund):
+        d.mkdir(parents=True)
+    rng = np.random.default_rng(3)
+    dates = pd.date_range("2026-10-01", periods=60, freq="4h", tz="UTC")
+    for sym in ("BTC", "ETH"):
+        close = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, len(dates))))
+        pd.DataFrame({"date": dates, "open": close, "high": close * 1.01, "low": close * 0.99, "close": close,
+                      "volume": 1e3}).to_feather(fut / f"{sym}_USDT_USDT-4h-futures.feather")
+        pd.DataFrame({"date": dates, "cg_oi_close": 1e8 + rng.normal(0, 1e6, len(dates)), "cg_funding_close": 0.001,
+                      "cg_liq_long_usd": 5e4, "cg_liq_short_usd": 2e4}).to_feather(cg / f"{sym}_USDT-4h-cg.feather")
+        pd.DataFrame({"date": pd.date_range("2026-09-28", periods=40, freq="8h", tz="UTC"),
+                      "funding_rate": rng.normal(0, 1e-4, 40)}).to_feather(fund / f"{sym}_USDT-funding.feather")
+    feat_file = tmp_path / "features.json"
+    feat_file.write_text('{"features": []}', encoding="utf-8")
+    monkeypatch.setattr(mining, "FEATURE_FILE", feat_file)
+    monkeypatch.setattr(rank_portfolio_signals, "FEATURE_FILE", feat_file)
+    side = ["funding_rate", "funding_z_200", "cg_oi_usd", "cg_oi_chg_4"]
+
+    def build() -> pd.DataFrame:
+        big, base_cols = mining.build_big(timeframe="4h", label_bars=3, data_dir=fut, data_venue="okx", pairs="auto",
+                                          cache_dir=tmp_path / "cache")
+        assert set(side) <= set(base_cols)
+        return big.set_index(["__pair__", "date"])[side].sort_index()
+
+    big = build()
+    assert big.notna().any().all()
+    feat = rank_portfolio_signals.load_feature_panel(pairs=["BTC/USDT", "ETH/USDT"], timeframe="4h",
+                                                     data_venue="okx", data_dir=fut)
+    pd.testing.assert_frame_equal(feat.set_index(["__pair__", "date"])[side].sort_index(), big, check_dtype=False)
+    live = live_evaluator.enrich_pair_ohlcv_in_memory(pd.read_feather(fut / "BTC_USDT_USDT-4h-futures.feather"),
+                                                      "BTC/USDT", timeframe="4h", feature_cfg={"features": []},
+                                                      **live_evaluator.side_feature_dirs(fut))
+    np.testing.assert_allclose(live[side].to_numpy(), big.loc["BTC/USDT"].to_numpy())
+
+    t = dates[30]  # rewrite every side row after t: no column at or before t may move
+    for path, col in [*((p, "cg_oi_close") for p in cg.glob("*.feather")),
+                      *((p, "funding_rate") for p in fund.glob("*.feather"))]:
+        df = pd.read_feather(path)
+        df.loc[df["date"] > t, col] *= 3.0
+        df.to_feather(path)
+    altered = build()  # new side-file fingerprint: the cached panel is not reused
+    before = big.index.get_level_values("date") <= t
+    pd.testing.assert_frame_equal(altered[before], big[before])
+    assert not np.allclose(altered[~before].to_numpy(), big[~before].to_numpy(), equal_nan=True)
 
 
 def test_holdout_audit_drops_rows_and_masks_labels_at_or_after_real_test3_end(
