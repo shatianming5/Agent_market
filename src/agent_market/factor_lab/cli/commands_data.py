@@ -105,6 +105,16 @@ def cmd_data(args):
             sleep_s=args.sleep,
         )
         print(json.dumps(res, indent=2))
+    elif args.source == "coinglass-pro":
+        from agent_market.factor_lab import coinglass_history
+        res = coinglass_history.download_coinglass_pro_history(
+            pairs=args.pairs,
+            timeframe=args.timeframe,
+            start=args.start,
+            end=args.end,
+            out_dir=Path(args.data_dir) if args.data_dir else None,
+        )
+        print(json.dumps(res, indent=2))
 
 
 def cmd_features(args):
