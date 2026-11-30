@@ -245,7 +245,10 @@ def run_agent(agent: str, workdir: Path, prompt: str, cfg: MiningConfig, *, run_
         if cfg.agent_model:
             cmd += ["--model", cfg.agent_model]
         cmd += ["--allowedTools", "Read", "Write", "Edit", "Glob", "Grep", f"Bash({PROBE_PREFIX}:*)"]
-        proc = _run(cmd, workdir, os.environ, cfg)
+        # Allowlisted env: Claude CLI auth needs only HOME (its credentials file); no tokens or API keys leak in.
+        env = {k: v for k, v in os.environ.items()
+               if k in {"HOME", "PATH", "LANG", "PYTHONPATH"} or k.startswith(("LC_", "AGENT_MARKET_"))}
+        proc = _run(cmd, workdir, env, cfg)
         response.write_text(proc.stdout or "", encoding="utf-8")
         if proc.returncode != 0:
             raise RuntimeError(f"claude CLI failed with exit code {proc.returncode}; see {response}")
