@@ -27,6 +27,7 @@ from .paths import (BINANCE_FUTURES_DIR, BYBIT_FUTURES_DIR, KUCOIN_DIR, OKX_FUTU
                     DEFAULT_LABEL_PERIOD, LAB_STATE,
                     TIMEFRAME_LABEL_BARS, feather_for_pair, resolve_feature_file, resolve_pairs)
 from . import fitness as F
+from . import tensor_factor
 from .cache import CACHE_VERSION, DEFAULT_CACHE_DIR, file_fingerprint, get_cache, panel_fingerprint, stable_hash
 from .purification import DEFAULT_EXPOSURE_GROUPS, apply_purification
 from .timeframes import (
@@ -738,6 +739,8 @@ _DSL_FUNCTION_NAMES = {
 
 
 def _expression_feature_names(expr: str) -> set[str]:
+    if tensor_factor.is_tensor(expr):
+        return tensor_factor.referenced_columns(expr)
     try:
         tree = ast.parse(str(expr or "").strip(), mode="eval")
     except SyntaxError:

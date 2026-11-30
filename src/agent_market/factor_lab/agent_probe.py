@@ -27,11 +27,14 @@ import pandas as pd
 
 from agent_market.factor_memory import _repair_recipe_from_failure_reasons
 
-from . import mining
+from . import mining, tensor_factor
 from .cache import panel_fingerprint
 from .mining_state import MiningConfig
 
 PROBE_VERSION = "factor-agent-probe-v1"
+# Compact per-variant table printed by --tensor-file (the full rows stay available in-process).
+TENSOR_TABLE_KEYS = ("name", "passes", "rejection_reasons", "val_ic", "train_ic", "neutralized_ic", "exposure_r2",
+                     "sign_agree", "turnover", "active_frac", "max_corr_to_pool", "collision_expression", "detail")
 _TUPLE_FIELDS = {"train", "oos", "train3", "val3", "real_test3", "label_horizons"}
 # Probe reasons -> factor_memory repair-recipe vocabulary.
 _MEMORY_REASON = {
@@ -153,13 +156,22 @@ def probe_expression(
         out["repair_hints"] = repair_hints([reason], {})
         return out
 
-    metrics = mining.eval_ic(panel, expr, cfg, return_oos_series=True)
+    return gate_metrics(out, panel, cfg, mining.eval_ic(panel, expr, cfg, return_oos_series=True), pool_ranks)
+
+
+def gate_metrics(out: Dict[str, Any], panel: pd.DataFrame, cfg: MiningConfig, metrics: Mapping[str, Any],
+                 pool_ranks: Mapping[str, np.ndarray]) -> Dict[str, Any]:
+    """The probe gates on ``eval_ic``-form metrics; shared by DSL probes and the tensor batch kernel."""
+    expr = out["expression"]
     if metrics.get("status") != "ok":
         out.update(rejection_reasons=["invalid_expr"], detail=str(metrics.get("error") or metrics.get("status")))
         out["repair_hints"] = repair_hints(["invalid_expr"], {})
         return out
 
-    max_corr, collision = pool_collision(expr, metrics.get("oos_series", []), pool_ranks)
+    if "max_corr_to_pool" in metrics:  # the tensor kernel already compared against the pool
+        max_corr, collision = float(metrics["max_corr_to_pool"]), str(metrics["collision_expression"])
+    else:
+        max_corr, collision = pool_collision(expr, metrics.get("oos_series", []), pool_ranks)
     oos_ic = float(metrics.get("oos_ic", 0.0) or 0.0)
     reasons = list(metrics.get("reject_reasons") or [])
     if abs(oos_ic) < float(cfg.ic_gate):
@@ -218,6 +230,8 @@ class Prober:
         self.feature_stats = dict(self.context.get("feature_stats") or {})
         pool = [str(row.get("expression") or "") for row in self.context.get("pool") or []]
         self.pool_ranks = pool_rank_cache(self.panel, [p for p in pool if p], self.cfg)
+        self._raw: Optional[Mapping[str, Any]] = None
+        self._kernel: Any = None
 
     def probe(self, expr: str) -> Dict[str, Any]:
         return probe_expression(
@@ -226,6 +240,52 @@ class Prober:
             feature_stats=self.feature_stats,
             pool_ranks=self.pool_ranks,
         )
+
+    def probe_tensor(
+        self, rows: Sequence[Mapping[str, Any]], *, timeout: float = tensor_factor.DEFAULT_TIMEOUT_S,
+    ) -> List[Dict[str, Any]]:
+        """Gate tensor variants (rows from ``tensor_factor.load_candidates``) and score survivors in one batch.
+
+        Per variant: feature/coverage check, AST whitelist, wall-clock limit, output checks and the
+        prefix-invariance gate (``lookahead_violation``); then ``TensorKernel.score`` and the same gates
+        as :func:`probe_expression`.
+        """
+        if self._raw is None:
+            cols = [c for c in self.panel.columns if c in self.allowed_columns or c in ("date", "__pair__")]
+            self._raw = tensor_factor.panel_to_raw(self.panel[cols])[0]  # agent code sees allowed columns only
+        outs, keep = [], []
+        for row in rows:
+            expr = str(row["expression"])
+            out: Dict[str, Any] = {
+                "expression": expr, "name": str(row.get("name") or ""), "passes": False, "status": "invalid",
+                "family": str(row.get("family") or ""), "family_tags": [str(row.get("family") or "")],
+                "max_corr_to_pool": 0.0, "collision_expression": "", "near_miss": False,
+            }
+            outs.append(out)
+            reason, detail = mining._feature_rejection_detail(  # noqa: SLF001
+                expr, allowed_columns=self.allowed_columns, feature_stats=self.feature_stats, cfg=self.cfg,
+            )
+            reasons = [reason] if reason else []
+            values = None
+            if not reasons:
+                spec = tensor_factor.tensor_record(expr)
+                values, reasons, detail = tensor_factor.run_variant(
+                    spec["source"], spec["function"], spec["params"], self._raw, timeout=timeout)
+            if reasons:
+                out.update(rejection_reasons=reasons, detail=detail, repair_hints=repair_hints(reasons, {}))
+            else:
+                keep.append((out, values))
+        if keep:
+            if self._kernel is None:
+                from .tensor_kernel import TensorKernel
+
+                self._kernel = TensorKernel.load(self.panel, self.cfg, self.context.get("kernel_cache_dir"))
+            scored = self._kernel.score([v for _, v in keep], [o["expression"] for o, _ in keep], self.pool_ranks)
+            for (out, _), metrics in zip(keep, scored):
+                gate_metrics(out, self.panel, self.cfg, metrics, self.pool_ranks)
+                out.update(active_frac=float(metrics.get("active_frac", 0.0)), kernel_path=metrics["kernel_path"],
+                           near_miss=False)  # shortcut: no directed repair for tensor variants yet
+        return outs
 
 
 def _expressions_from_file(path: str) -> List[str]:
@@ -243,11 +303,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--expr", action="append", default=[], help="factor expression to probe (repeatable)")
     p.add_argument("--candidates-file", default=None,
                    help='JSON file with {"candidates": [{"expression": ...}]} to probe as well')
+    p.add_argument("--tensor-file", default=None,
+                   help="candidates.py with tensor functions and CANDIDATES (batch mode; prints a compact table)")
     return p
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.tensor_file:
+        return _main_tensor(args)
     exprs = list(args.expr)
     if args.candidates_file:
         exprs += _expressions_from_file(args.candidates_file)
@@ -262,6 +326,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "results": [prober.probe(e) for e in exprs],
     }
     print(json.dumps(payload, indent=2, default=float))
+    return 0
+
+
+def _main_tensor(args: argparse.Namespace) -> int:
+    try:
+        rows = tensor_factor.load_candidates(args.tensor_file)
+    except (tensor_factor.UnsafeCode, ValueError, SyntaxError) as exc:
+        print(json.dumps({"version": PROBE_VERSION, "error": f"{type(exc).__name__}: {exc}"}))
+        return 2
+    prober = Prober(json.loads(Path(args.context).read_text(encoding="utf-8")))
+    results = prober.probe_tensor(rows)
+    table = [{k: r[k] for k in TENSOR_TABLE_KEYS if k in r} for r in results]
+    print(json.dumps({"version": PROBE_VERSION, "panel_max_date": str(prober.panel["date"].max()),
+                      "results": table}, default=float))
     return 0
 
 

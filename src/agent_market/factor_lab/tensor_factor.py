@@ -40,6 +40,8 @@ from agent_market.freqai.expression_engine import safe_eval_expression
 TENSOR_PREFIX = "tensor:"
 PREFIX_TOL = 1e-12
 TAMPER_SEED = 20261130
+DEFAULT_TIMEOUT_S = 30.0  # wall-clock limit per variant run
+RAW_META_KEYS = frozenset({"pairs", "btc_idx", "eth_idx", "dates"})
 
 
 # ============================================================
@@ -69,6 +71,16 @@ def factor_expression(factor: Any) -> str:
             return encode(factor["source"], factor["function"], factor.get("params") or {})
         return str(factor.get("expression") or factor.get("formula") or "").strip()
     return str(getattr(factor, "expression", "") or "").strip()
+
+
+def referenced_columns(expr: str) -> set[str]:
+    """Panel columns a tensor factor reads as ``raw["col"]`` literals (for the feature/coverage gate)."""
+    tree = ast.parse(tensor_record(expr)["source"])
+    return {
+        node.slice.value for node in ast.walk(tree)
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "raw"
+        and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str)
+    } - RAW_META_KEYS
 
 
 def factor_values(panel: pd.DataFrame, factor: Any) -> pd.Series:
@@ -484,7 +496,7 @@ def prefix_violation(fn, raw: Mapping[str, Any], params: Mapping[str, Any]) -> b
 
 
 def run_variant(source: str, function: str, params: Mapping[str, Any], raw: Mapping[str, Any], *,
-                timeout: float = 30.0) -> Tuple[Optional[np.ndarray], List[str], str]:
+                timeout: float = DEFAULT_TIMEOUT_S) -> Tuple[Optional[np.ndarray], List[str], str]:
     """AST check, full evaluation, output checks and prefix gate for one variant.
 
     Returns ``(values, rejection_reasons, detail)``; values is None when the variant is rejected.
