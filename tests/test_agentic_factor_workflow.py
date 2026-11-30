@@ -462,6 +462,33 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
     assert cmd[cmd.index("--model") + 1] == "sonnet"
     assert (tmp_path / "agent_response.txt").read_text(encoding="utf-8") == "turn 2"
 
+    # Reached max turns returns stdout instead of crashing, and prompt documents exact DSL functions & --expr=
+    monkeypatch.setattr(
+        agent_miner.subprocess,
+        "run",
+        lambda c, **kw: subprocess.CompletedProcess(c, 1, stdout="Error: Reached max turns (20)\n"),
+    )
+    max_out = agent_miner.run_agent("claude", tmp_path, "PROMPT", cfg, run_id="r_max")
+    assert "Reached max turns" in max_out
+    ctx_demo = agent_miner.write_context(
+        tmp_path / "loop_demo",
+        tag="t",
+        loop=1,
+        cfg=cfg,
+        panel_path=tmp_path / "p.feather",
+        panel_max_date="2026-06-01",
+        cut="2026-06-02",
+        allowed_columns=["close"],
+        feature_stats={},
+        usable_features=[],
+        survivors=[],
+        memory={},
+        rejection_stats={},
+    )
+    assert "rank_xs" in ctx_demo["allowed_functions"] and "roll_mean" in ctx_demo["allowed_functions"]
+    rendered = (tmp_path / "loop_demo" / "prompt.md").read_text(encoding="utf-8")
+    assert "`rank_xs(x)`" in rendered and '--expr="<EXPR>"' in rendered
+
 
 def test_panel_builders_merge_side_features_causally_like_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_market.factor_lab import live_evaluator, rank_portfolio_signals

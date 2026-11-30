@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from agent_market.factor_memory import FactorMemoryStore
+from agent_market.freqai.expression_engine import allowed_expression_functions
 from agent_market.freqai.llm_miner_v2 import FactorExample, build_refinement_prompt
 
 from . import mining
@@ -75,7 +76,7 @@ def loop_dir(root: Path, loop: int) -> Path:
 
 
 def probe_command(context_path: Path) -> str:
-    return f'{PROBE_PREFIX} --context {context_path} --expr "<EXPR>"'
+    return f'{PROBE_PREFIX} --context {context_path} --expr="<EXPR>"'
 
 
 def memory_examples(store: FactorMemoryStore, cfg: MiningConfig) -> Dict[str, List[Dict[str, Any]]]:
@@ -128,6 +129,7 @@ def write_context(
         "embargo_bars": int(cfg.embargo_bars),
         "config": asdict(cfg),
         "allowed_columns": sorted(allowed_columns),
+        "allowed_functions": sorted(allowed_expression_functions()),
         "feature_stats": {k: dict(v) for k, v in feature_stats.items()},
         "feature_dictionary": [
             {"name": c, "coverage": float(feature_stats.get(c, {}).get("coverage", 1.0) or 0.0),
@@ -165,6 +167,13 @@ Labels are {ctx['label_period']}-bar forward returns. Evaluation is locked to TR
 ## Allowed columns
 open, high, low, close, volume, {feats}
 
+## Allowed DSL functions (case-sensitive; no other functions exist — do NOT search outside this directory)
+- Cross-sectional (per timestamp across pairs): `rank_xs(x)`, `zscore_xs(x)`, `corr_xs(x, y)`, `neutralize(y, x1, ...)`
+- Rolling / time-series (per pair): `roll_mean(x, w)` (alias `rolling_mean`), `roll_std(x, w)` (alias `rolling_std`), `rolling_sum(x, w)`, `rolling_max(x, w)`, `rolling_min(x, w)`, `ema(x, span)`, `decay_linear(x, w)`, `ts_z(x, w)`, `zscore(x, w)` (1-arg `zscore(x)` / `z(x)`), `robust_z(x, w)`, `shift(x, n)` (`n >= 0` int), `diff(x, n)`, `pct_change(x, n)`
+- Elementwise / conditional: `winsorize(x, p)`, `clip(x, lo, hi)`, `ifelse(cond, a, b)`, `abs(x)`, `sign(x)`, `sqrt(x)`, `log(x)`, `log1p(x)`, `exp(x)`, `tanh(x)`
+- Microstructure proxies: `fill_prob(offset, horizon)`, `impact_proxy(w)`, `queue_pos_proxy()`
+- Operators: `+ - * / % ** // > >= < <= == !=` (numeric constants only; no keyword arguments)
+
 ## Family quota gaps (target count still missing)
 {json.dumps(ctx['family_quota_gaps'])}
 
@@ -181,7 +190,7 @@ open, high, low, close, volume, {feats}
 {json.dumps(ctx['last_rejection_stats'])}
 
 ## Probe before you submit
-Run each probe as a single standalone command from this directory (no `;`, `&&`, `||`, pipes, or shell loops):
+Run each probe as a single standalone command from this directory (no `;`, `&&`, `||`, pipes, `python -c`, or shell loops; always use `--expr="..."` with `=` so leading `-` is never parsed as a flag):
     {ctx['probe_command']}
 It prints JSON with passes, rejection_reasons, repair_hints, max_corr_to_pool and collision_expression.
 
@@ -250,10 +259,11 @@ def run_agent(agent: str, workdir: Path, prompt: str, cfg: MiningConfig, *, run_
         env = {k: v for k, v in os.environ.items()
                if k in {"HOME", "PATH", "LANG", "PYTHONPATH"} or k.startswith(("LC_", "AGENT_MARKET_"))}
         proc = _run(cmd, workdir, env, cfg)
-        response.write_text(proc.stdout or "", encoding="utf-8")
-        if proc.returncode != 0:
+        out_text = proc.stdout or ""
+        response.write_text(out_text, encoding="utf-8")
+        if proc.returncode != 0 and "Reached max turns" not in out_text:
             raise RuntimeError(f"claude CLI failed with exit code {proc.returncode}; see {response}")
-        return proc.stdout or ""
+        return out_text
     env = _opencode_cli_env()
     model = cfg.agent_model or env.get("OPENCODE_MODEL", "")
     if cfg.opencode_mode in {"sdk", "auto"}:
@@ -348,7 +358,8 @@ def repair_near_miss(
     }
     glossary = ", ".join(f["name"] for f in ctx["feature_dictionary"][:200])
     prompt = build_refinement_prompt(factor=factor, critique=critique, feature_glossary=glossary)
-    prompt += f"\n\nProbe with: {ctx['probe_command']}\nWrite the JSON object to {out_path}.\n"
+    funcs = ", ".join(ctx.get("allowed_functions") or [])
+    prompt += f"\n\nAllowed DSL functions (case-sensitive): {funcs}\nProbe with: {ctx['probe_command']}\nWrite the JSON object to {out_path}.\n"
     if not out_path.exists():
         text = run_agent(agent, rdir, prompt, cfg, run_id=run_id)
         data = _json_object(text) if not out_path.exists() else None

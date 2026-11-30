@@ -99,7 +99,14 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
     run_id = f"{tag}_loop{loop:04d}"
     text = "" if cpath.exists() else agent_miner.run_agent(agent, ldir, (ldir / "prompt.md").read_text(encoding="utf-8"),
                                                            cfg, run_id=run_id)
-    rows = agent_miner.read_candidates(cpath, response_text=text)
+    try:
+        rows = agent_miner.read_candidates(cpath, response_text=text)
+    except RuntimeError:
+        if "Reached max turns" not in text:
+            raise
+        print(f"[workflow] loop {loop}: hit max_turns before writing candidates.json; continuing with 0 candidates",
+              flush=True)
+        rows = []
     prober = agent_probe.Prober(ctx, panel=panel, cfg=cfg)
     pending = [(row, prober.probe(row["expression"])) for row in rows if row["expression"] not in evaluated]
     evaluated.update(r["expression"] for r, _ in pending)
