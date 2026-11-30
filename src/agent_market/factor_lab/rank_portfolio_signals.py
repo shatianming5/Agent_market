@@ -12,8 +12,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 from agent_market import paths as repo_paths
-from agent_market.freqai.expression_engine import safe_eval_expression
 from agent_market.freqai.features import apply_configured_features
+from . import tensor_factor
 from .paths import DEFAULT_PAIRS, FEATURE_FILE, KUCOIN_DIR, OKX_FUTURES_DIR, feather_for_pair, resolve_feature_file
 from .timeframes import bars_for_hours, normalize_timeframe, timeframe_minutes
 from .rank_portfolio_models import (
@@ -139,12 +139,7 @@ def load_venue_ohlcv(
 
 
 def _eval_expression_by_pair(panel: pd.DataFrame, expression: str) -> pd.Series:
-    out = pd.Series(np.nan, index=panel.index, dtype="float64")
-    for _, idx in panel.groupby("__pair__", sort=False).groups.items():
-        sub = panel.loc[idx]
-        values = safe_eval_expression(expression, sub)
-        out.loc[idx] = np.asarray(values, dtype=np.float64)
-    return out.replace([np.inf, -np.inf], np.nan)
+    return tensor_factor.factor_values(panel, expression)  # DSL per pair or tensor (T, N), one evaluator
 
 
 def _xs_z(values: pd.Series, dates: pd.Series) -> pd.Series:

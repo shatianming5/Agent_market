@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from . import tensor_factor
 from .mining_state import CandidateRecord, MiningConfig
 
 
@@ -396,9 +397,11 @@ def _prompt_elites_by_family(survivors: Sequence[CandidateRecord], limit: int = 
 
 def _candidate_export_row(cand: CandidateRecord, idx: int) -> Dict[str, Any]:
     annotate_diversity(cand)
+    tensor = tensor_factor.tensor_record(cand.expression) if tensor_factor.is_tensor(cand.expression) else {}
     return {
         "name": f"f{idx+1:03d}",
         "expression": cand.expression,
+        **tensor,  # kind/function/params/source: the record a loader re-checks with the AST guard
         "origin": cand.origin,
         "train_ic": cand.train_ic,
         "oos_ic": cand.oos_ic,
