@@ -161,6 +161,9 @@ def _risk_config_from_payload(payload: Mapping[str, Any], *, timeframe: str) -> 
         "single_pair_cap",
         "side_mode",
         "min_abs_score_z",
+        "hold_score_threshold",
+        "hold_buffer_k",
+        "stop_mode",
         "rebalance_hours",
         "rebalance_minutes",
         "risk_per_trade",
@@ -174,6 +177,8 @@ def _risk_config_from_payload(payload: Mapping[str, Any], *, timeframe: str) -> 
         "pair_edge_strong_ic",
         "pair_edge_very_strong_ic",
         "pair_edge_weak_cap",
+        "pair_edge_min_entry_ic",
+        "pair_edge_min_hold_ic",
         "regime_mode",
         "regime_min_edge_ic",
         "regime_min_pair_edge_ic",
@@ -795,6 +800,7 @@ class LeanBridgeAlgorithm(QCAlgorithm):
         self._entry_prices = {}   # symbol -> entry price
         self._entry_side   = {}   # symbol -> +1 long / -1 short
         self._stop_pct = float(self.risk.get("max_stop_pct", 0.30) or 0.30)
+        self._stop_mode = str(self.risk.get("stop_mode", "stateful") or "stateful").strip().lower()
         self._halted = False      # True after liquidation — stops all trading
 
         # Funding rates: (pair, naive-UTC-datetime) → rate (8h cadence)
@@ -891,7 +897,8 @@ class LeanBridgeAlgorithm(QCAlgorithm):
             return
 
         allow_new, allow_reduce = self._risk_state.update(self.Time, eq_frac)
-        self._check_stop_losses(data)
+        if self._stop_mode != "none":
+            self._check_stop_losses(data)
 
         # 8h funding settlement at 00:00, 08:00, 16:00 UTC
         if self.Time.minute == 0 and self.Time.hour in (0, 8, 16):

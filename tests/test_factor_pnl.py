@@ -197,6 +197,7 @@ def test_stateful_vs_none_stop_and_hysteresis_hold_buffer() -> None:
     led_stateful = factor_pnl.simulate_dollar_ledger(sig, cfg_stateful, capital_usd=10_000, min_notional_usd=0, funding_panel={})
     res_stateful = run_research_backtest(sig, cfg_stateful)
     assert led_stateful["stop_exits"] == 1
+    assert res_stateful["stop_exits"] == 1
     assert led_stateful["trades"] == 1
     # Stopped out at -3% on bar 0 + entry (7 bps) + stop-exit (7 bps) = -314.00, and bar 1 stayed FLAT (0 gain from 98->110)!
     assert led_stateful["gross_pnl_usd"] == pytest.approx(-300.0, abs=1e-6)
@@ -207,6 +208,7 @@ def test_stateful_vs_none_stop_and_hysteresis_hold_buffer() -> None:
     led_none = factor_pnl.simulate_dollar_ledger(sig, cfg_none, capital_usd=10_000, min_notional_usd=0, funding_panel={})
     res_none = run_research_backtest(sig, cfg_none)
     assert led_none["stop_exits"] == 0
+    assert res_none["stop_exits"] == 0
     assert led_none["end_equity_usd"] / 10_000 == pytest.approx(res_none["end_equity"], rel=1e-9)
     assert led_none["gross_pnl_usd"] > 900.0  # rode 100 -> 98 -> 110 without intra-bar stop
 
@@ -239,3 +241,18 @@ def test_stateful_vs_none_stop_and_hysteresis_hold_buffer() -> None:
     led_hyst = factor_pnl.simulate_dollar_ledger(sig_hyst, cfg_hyst, capital_usd=10_000, min_notional_usd=10, funding_panel={})
     assert led_hyst["trades"] < led_no_buf["trades"]
     assert led_hyst["fee_usd"] < led_no_buf["fee_usd"]
+
+    # Part 3: Stateful intra-bar stop clears held state so sub-entry-threshold rebalance does NOT re-enter via hysteresis
+    vf_stop = vf.copy()
+    vf_stop.loc[(vf_stop["__pair__"] == "C0/USDT") & (vf_stop["date"] == h_dates[1]), "low"] = 70.0  # -30% crash triggers stop
+    sf_sub = sf.copy()
+    # At rebalance bar h_dates[1], C0 has z=0.6 (above hold_score_threshold=0.2, below min_abs_score_z=1.0)
+    sf_sub.loc[(sf_sub["__pair__"] == "C0/USDT") & (sf_sub["date"] == h_dates[1]), ["rp_score", "rp_score_z"]] = [0.6, 0.6]
+    cfg_stateful_hyst = RiskConfig.from_profile(
+        "aggressive", timeframe="4h", rebalance_hours=4, side_mode="long", top_k=1, min_pairs_for_top_k=4,
+        gross_cap=1.0, net_cap=1.0, single_pair_cap=1.0, edge_mode="off", min_abs_score_z=1.0,
+        hold_score_threshold=0.2, hold_buffer_k=2, stop_mode="stateful",
+    )
+    sig_sh, _ = rank_portfolio.build_rank_signals(sf_sub, vf_stop, cfg_stateful_hyst)
+    c0_bar1 = sig_sh.loc[(sig_sh["pair"] == "C0/USDT") & (sig_sh["date"] == h_dates[1]), "rp_target_weight"].iloc[0]
+    assert c0_bar1 == 0.0

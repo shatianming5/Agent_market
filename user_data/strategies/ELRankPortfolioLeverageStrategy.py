@@ -98,6 +98,18 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
             if not hasattr(self, "config"):
                 self.config = dict(config or {})
         self.reset_signal_cache()
+        if self._effective_stop_mode() == "none":
+            self.stoploss = -0.99
+            self.use_custom_stoploss = False
+
+    def _effective_stop_mode(self) -> str:
+        raw = os.environ.get("RP_STOP_MODE")
+        if raw in (None, ""):
+            scfg = (self.config or {}).get("factor_lab_shadow") if isinstance(getattr(self, "config", None), dict) else None
+            if isinstance(scfg, dict) and scfg.get("stop_mode") is not None:
+                raw = str(scfg.get("stop_mode"))
+        mode = str(raw or "stateful").strip().lower()
+        return mode if mode in {"stateful", "none"} else "stateful"
 
     @staticmethod
     def _env_float(name: str, default: float) -> float:
@@ -475,6 +487,8 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
         after_fill: bool,
         **kwargs: Any,
     ) -> float:
+        if self._effective_stop_mode() == "none":
+            return 1.0
         row = self._current_signal_row(pair, current_time)
         stop = float(row.get("rp_stop_pct", 0.10) if row is not None else 0.10)
         stop = max(0.005, min(0.30, stop))

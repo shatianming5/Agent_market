@@ -663,6 +663,7 @@ def build_rank_signals(
     regime_blocks = 0
     held: Dict[str, Dict[str, float]] = {}
     side_mode = _side_mode(cfg)
+    use_stop_signals = str(getattr(cfg, "stop_mode", "stateful") or "stateful").strip().lower() != "none"
     rebalance_bars = max(1, int(getattr(cfg, "rebalance_hours", 1) or 1))
     trading_start_ts = _coerce_utc_timestamp(trading_start)
     trade_date_i = 0
@@ -686,6 +687,23 @@ def build_rank_signals(
             ranks = g.loc[valid, "rp_sort_score"].rank(method="first", ascending=False).astype(int)
             g.loc[valid, "rp_rank"] = ranks
         k = _effective_top_k(valid_count, cfg)
+        if held:
+            for idx in g.index:
+                pair = str(g.at[idx, "__pair__"])
+                prev = held.get(pair)
+                if not prev:
+                    continue
+                raw_open = g.at[idx, "open"] if "open" in g.columns else np.nan
+                entry_px = float(raw_open) if pd.notna(raw_open) and float(raw_open) > 0 else float(prev.get("close", 0.0) or 0.0)
+                if entry_px <= 0:
+                    continue
+                hi_px = float(g.at[idx, "high"]) if "high" in g.columns and pd.notna(g.at[idx, "high"]) else entry_px
+                lo_px = float(g.at[idx, "low"]) if "low" in g.columns and pd.notna(g.at[idx, "low"]) else entry_px
+                adv = (entry_px - lo_px) / entry_px if int(prev["side"]) > 0 else (hi_px - entry_px) / entry_px
+                liq_d = float(prev.get("liq_distance", 999.0) or 999.0)
+                stp_d = float(prev.get("stop_pct", 0.02) or 0.02)
+                if adv >= liq_d or (use_stop_signals and adv >= stp_d):
+                    held.pop(pair, None)
         is_rebalance = (date_i % rebalance_bars) == 0
         if not is_rebalance:
             for idx in g.index:
@@ -706,6 +724,9 @@ def build_rank_signals(
                 g.at[idx, "rp_leverage"] = float(prev["leverage"])
                 g.at[idx, "rp_stop_pct"] = stop_pct_from_atr(g.at[idx, "rp_atr_pct"], cfg)
                 g.at[idx, "rp_liq_distance"] = float(prev["liq_distance"])
+                prev["stop_pct"] = float(g.at[idx, "rp_stop_pct"])
+                if pd.notna(g.at[idx, "close"]) and float(g.at[idx, "close"]) > 0:
+                    prev["close"] = float(g.at[idx, "close"])
             rows.append(g)
             continue
         g["rp_rebalance"] = True
@@ -800,7 +821,9 @@ def build_rank_signals(
                 "side": float(row["rp_side"]),
                 "target_weight": float(row["rp_target_weight"]),
                 "leverage": float(row["rp_leverage"]),
+                "stop_pct": float(row["rp_stop_pct"]),
                 "liq_distance": float(row["rp_liq_distance"]),
+                "close": float(row["close"]) if pd.notna(row["close"]) else 0.0,
             }
         rows.append(g)
 

@@ -405,6 +405,12 @@ def build_parser():
     mlg.add_argument("--side-mode", default="short", choices=["both", "long", "short"])
     mlg.add_argument("--score-threshold", type=float, default=1.5,
                      help="minimum abs(rp_score_z) required for new entries")
+    mlg.add_argument("--hold-score-threshold", type=float, default=None,
+                     help="minimum same-side score z required to retain an already-held pair")
+    mlg.add_argument("--hold-buffer-k", type=int, default=0,
+                     help="rank buffer beyond top-k within which held pairs are retained")
+    mlg.add_argument("--stop-mode", default="stateful", choices=["stateful", "none"],
+                     help="stateful (flat until next rebalance after stop) or none (rebalance-only)")
     mlg.add_argument("--rebalance-hours", type=int, default=8)
     mlg.add_argument("--rebalance-minutes", type=int, default=None,
                      help="rebalance cadence in wall-clock minutes; overrides --rebalance-hours")

@@ -1107,12 +1107,15 @@ def download_funding(
             except Exception:
                 existing_df = None
 
+        def _snap_sec(raw_s: int) -> int:
+            return int(snap_funding_timestamp(pd.Timestamp(int(raw_s), unit="s", tz="UTC")).value // 1_000_000_000)
+
         all_rows: Dict[int, float] = {}
         # 1. Multi-year monthly archive backfill via Binance Vision CDN (zero API rate limit)
         with ThreadPoolExecutor(max_workers=8) as pool:
             for items in pool.map(lambda p: _fetch_vision_month(symbol, str(p)), months):
                 for ts_val, fr_val in items:
-                    all_rows[ts_val] = fr_val
+                    all_rows[_snap_sec(ts_val)] = fr_val
 
         # 2. Recent unarchived tail from Gate.io (last 65 days)
         cursor = max(start_s, eff_end_s - 65 * 86400)
@@ -1128,7 +1131,7 @@ def download_funding(
                     for it in r.json():
                         ts_val = int(it["t"])
                         if start_s <= ts_val <= eff_end_s:
-                            all_rows[ts_val] = float(it.get("r", 0))
+                            all_rows[_snap_sec(ts_val)] = float(it.get("r", 0))
                 cursor = win_to + 1
                 time.sleep(sleep_s)
             except Exception as e:
@@ -1145,7 +1148,7 @@ def download_funding(
                 for it in (r_okx.json().get("data") or []):
                     settle_s = int(it["fundingTime"]) // 1000
                     if start_s <= settle_s <= eff_end_s:
-                        all_rows[settle_s] = float(it["fundingRate"])
+                        all_rows[_snap_sec(settle_s)] = float(it["fundingRate"])
         except Exception:
             pass
 
