@@ -231,6 +231,7 @@ class Prober:
         pool = [str(row.get("expression") or "") for row in self.context.get("pool") or []]
         self.pool_ranks = pool_rank_cache(self.panel, [p for p in pool if p], self.cfg)
         self._raw: Optional[Mapping[str, Any]] = None
+        self._tampered: Dict[int, Mapping[str, Any]] = {}
         self._kernel: Any = None
 
     def probe(self, expr: str) -> Dict[str, Any]:
@@ -253,6 +254,7 @@ class Prober:
         if self._raw is None:
             cols = [c for c in self.panel.columns if c in self.allowed_columns or c in ("date", "__pair__")]
             self._raw = tensor_factor.panel_to_raw(self.panel[cols])[0]  # agent code sees allowed columns only
+            self._tampered = tensor_factor.tampered_views(self._raw)
         outs, keep = [], []
         for row in rows:
             expr = str(row["expression"])
@@ -270,7 +272,8 @@ class Prober:
             if not reasons:
                 spec = tensor_factor.tensor_record(expr)
                 values, reasons, detail = tensor_factor.run_variant(
-                    spec["source"], spec["function"], spec["params"], self._raw, timeout=timeout)
+                    spec["source"], spec["function"], spec["params"], self._raw, timeout=timeout,
+                    tampered=self._tampered)
             if reasons:
                 out.update(rejection_reasons=reasons, detail=detail, repair_hints=repair_hints(reasons, {}))
             else:

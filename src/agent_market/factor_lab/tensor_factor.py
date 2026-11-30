@@ -473,16 +473,22 @@ def cut_points(n_rows: int) -> Tuple[int, int]:
     return max(1, n_rows // 3), max(2, (2 * n_rows) // 3)
 
 
-def prefix_violation(fn, raw: Mapping[str, Any], params: Mapping[str, Any]) -> bool:
+def tampered_views(raw: Mapping[str, Any]) -> Dict[int, Mapping[str, Any]]:
+    """The tampered copy of ``raw`` for each cut; build once per panel and reuse for every variant."""
+    return {t: _tampered(raw, t, TAMPER_SEED + t) for t in cut_points(len(raw["dates"]))}
+
+
+def prefix_violation(fn, raw: Mapping[str, Any], params: Mapping[str, Any],
+                     tampered: Optional[Mapping[int, Mapping[str, Any]]] = None) -> bool:
     """True when the past of ``fn``'s output changes after the future inputs are tampered with.
 
     Two deterministic interior cuts ``t1 < t2``: ``f(raw[:t])`` must match ``f(tampered)[:t]`` (same NaN
     mask, max abs diff < 1e-12). Two cuts are a test, not a proof of causality.
     """
-    n_rows = len(raw["dates"])
-    for t in cut_points(n_rows):
+    tampered = tampered or tampered_views(raw)
+    for t in cut_points(len(raw["dates"])):
         a = np.asarray(fn(slice_raw(raw, t), OPS, **params), dtype=np.float64)
-        b = np.asarray(fn(_tampered(raw, t, TAMPER_SEED + t), OPS, **params), dtype=np.float64)[:t]
+        b = np.asarray(fn(tampered[t], OPS, **params), dtype=np.float64)[:t]
         if a.shape != b.shape:
             return True
         na, nb = ~np.isfinite(a), ~np.isfinite(b)
@@ -496,10 +502,12 @@ def prefix_violation(fn, raw: Mapping[str, Any], params: Mapping[str, Any]) -> b
 
 
 def run_variant(source: str, function: str, params: Mapping[str, Any], raw: Mapping[str, Any], *,
-                timeout: float = DEFAULT_TIMEOUT_S) -> Tuple[Optional[np.ndarray], List[str], str]:
+                timeout: float = DEFAULT_TIMEOUT_S, tampered: Optional[Mapping[int, Mapping[str, Any]]] = None,
+                ) -> Tuple[Optional[np.ndarray], List[str], str]:
     """AST check, full evaluation, output checks and prefix gate for one variant.
 
     Returns ``(values, rejection_reasons, detail)``; values is None when the variant is rejected.
+    ``tampered`` is :func:`tampered_views` of ``raw``, passed in when many variants share one panel.
     """
     shape = (len(raw["dates"]), len(raw["pairs"]))
     try:
@@ -513,7 +521,7 @@ def run_variant(source: str, function: str, params: Mapping[str, Any], raw: Mapp
             problem = output_problem(out, shape)
             if problem:
                 return None, [problem], f"output must be a float ndarray of shape {shape} without inf"
-            if prefix_violation(fn, raw, params):
+            if prefix_violation(fn, raw, params, tampered):
                 return None, ["lookahead_violation"], "past values changed when future rows were tampered"
     except TimeoutError as exc:
         return None, ["timeout"], str(exc)

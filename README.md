@@ -60,10 +60,12 @@ python scripts/factor_lab.py --help
 python scripts/factor_lab.py data okx-futures
 python scripts/factor_lab.py data coinglass --timeframe 1h --exchange Binance   # Coinglass OI / funding / liquidation history
 python scripts/factor_lab.py data coinglass --timeframe 4h --exchange Binance
+python scripts/factor_lab.py data coinglass-pro --timeframe 4h                  # Coinglass Pro 历史（taker / 大户多空 / 聚合 OI 与爆仓 / 盘口）+ Coinbase premium
 python scripts/factor_lab.py lsr-collect --mode trader                          # LSR 聪明钱/巨鲸自选池快照落盘
 python scripts/factor_lab.py features all
 python scripts/factor_lab.py features cg lsr                                    # 严格无前视合并 Coinglass (含4h MTF) 与 LSR 特征
 python scripts/factor_lab.py mine --tag exp1 --rounds 5 --agent opencode --model <provider/model>   # 5 阶段 Agentic workflow（或 --agent claude 走本机 claude CLI）
+python scripts/factor_lab.py mine --tag exp1 --rounds 5 --agent opencode --factor-kind tensor --stop-before-holdout   # agent 写受限 Python (T, N) 函数；停在 REAL_TEST3 之前
 python scripts/factor_lab.py mine --tag exp1 --rounds 50 --legacy-loop   # 旧的进程内 LLM / 搜索循环
 python scripts/factor_lab.py validate user_data/freqai_expressions_exp1.json
 python scripts/factor_lab.py rank-backtest --tag exp1 --venue okx --top-k 3 --gross-cap 10
@@ -74,12 +76,12 @@ python scripts/factor_lab.py shadow-step --shadow-id okx_4h_shadow --refresh-ohl
 python scripts/factor_lab.py shadow-reconcile --shadow-id okx_4h_shadow --fail-on-drift  # 影子盘虚拟净值 vs factor-pnl 预期对账
 ```
 
-`mine` 默认走 Agentic workflow，需要本机装有 `opencode` 或 `hermes`（或 `--agent openai`；`--agent claude` 用无头 `claude -p`，`auto` 不会选 claude，须显式指定，权限仅限循环目录内文件读写和 probe 命令），否则在加载数据前报错；REAL_TEST3 gate 不过时不导出、不同步 Factor Hub，退出码非 0。冻结前在 VAL3 上按美元账单剔除 `fee_vampire` / `loser` 因子（`--no-prune-vampires` 关闭），REAL_TEST3 美元账单（`workflow/holdout_factor_pnl.md`）只导出、不参与筛选。详见 [Factor Lab 说明](docs/features/factor_lab/README.md#agentic-mine-workflow)。
+`mine` 默认走 Agentic workflow，需要本机装有 `opencode` 或 `hermes`（或 `--agent openai`；`--agent claude` 用无头 `claude -p`，`auto` 不会选 claude，须显式指定，权限仅限循环目录内文件读写和 probe 命令），否则在加载数据前报错；REAL_TEST3 gate 不过时不导出、不同步 Factor Hub，退出码非 0。冻结前在 VAL3 上按美元账单剔除 `fee_vampire` / `loser` 因子（`--no-prune-vampires` 关闭），REAL_TEST3 美元账单（`workflow/holdout_factor_pnl.md`）只导出、不参与筛选。`--factor-kind tensor`（默认 `dsl`）让 agent 写 `candidates.py` 里的 (T, N) 函数，经 AST 白名单、前缀不变性 gate（`lookahead_violation`）和批量 kernel 后走同样的 gate；`--stop-before-holdout` 在 VAL3 剔除后写 `workflow/frozen_selection.json` 即停，不碰 REAL_TEST3。详见 [Factor Lab 说明](docs/features/factor_lab/README.md#agentic-mine-workflow)。
 
 ## 测试
 
 ```bash
-make test        # tests/ 下 20 个测试文件（factor_lab + factor_hub，共 281 个用例）
+make test        # tests/ 下 25 个测试文件（factor_lab + factor_hub，共 335 个用例）
 make compile     # AST 编译检查
 make cli-help    # factor_lab CLI --help
 ```
