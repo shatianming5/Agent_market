@@ -16,6 +16,20 @@ FEATURE_FILE = USER_DATA / "freqai_features_real.json"
 EXPRESSIONS_FILE = USER_DATA / "freqai_expressions.json"
 EXPRESSIONS_SCORED = USER_DATA / "freqai_expressions_scored_all.json"
 
+
+def resolve_feature_file(primary: Path | str | None = None) -> Path:
+    """Resolve feature config path, falling back to tracked ``freqai_features.json`` when ``freqai_features_real.json`` is absent."""
+    from agent_market import paths as repo_paths
+
+    cand = Path(primary) if primary is not None else FEATURE_FILE
+    if cand != FEATURE_FILE and cand.exists():
+        return cand
+    ud = repo_paths.user_data_root()
+    for alt in (ud / "freqai_features_real.json", ud / "freqai_features.json"):
+        if alt.exists():
+            return alt
+    return cand
+
 ARTIFACTS = ROOT / "artifacts"
 MODELS_DIR = ARTIFACTS / "models"
 LAB_STATE = ARTIFACTS / "factor_lab"

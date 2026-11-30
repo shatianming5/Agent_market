@@ -25,7 +25,7 @@ import pandas as pd
 
 from .paths import (BINANCE_FUTURES_DIR, BYBIT_FUTURES_DIR, KUCOIN_DIR, OKX_FUTURES_DIR, FEATURE_FILE, EXPRESSIONS_SCORED,
                     DEFAULT_LABEL_PERIOD, LAB_STATE,
-                    TIMEFRAME_LABEL_BARS, feather_for_pair, resolve_pairs)
+                    TIMEFRAME_LABEL_BARS, feather_for_pair, resolve_feature_file, resolve_pairs)
 from . import fitness as F
 from .cache import CACHE_VERSION, DEFAULT_CACHE_DIR, file_fingerprint, get_cache, panel_fingerprint, stable_hash
 from .purification import DEFAULT_EXPOSURE_GROUPS, apply_purification
@@ -281,6 +281,7 @@ def build_big(
     from .live_evaluator import enrich_pair_ohlcv_in_memory, side_feature_dirs  # local: live_evaluator imports mining
 
     side_dirs = side_feature_dirs(data_root)
+    feat_path = resolve_feature_file(FEATURE_FILE)
     cache_enabled = bool(cache_dir) and not bool(no_cache)
     cache = get_cache(cache_dir, no_cache=not cache_enabled)
     panel_key_payload = {
@@ -293,7 +294,7 @@ def build_big(
         "data_venue": venue,
         "data_root": str(data_root),
         "pairs": pair_list,
-        "feature_file": file_fingerprint(FEATURE_FILE),
+        "feature_file": file_fingerprint(feat_path),
         "data_files": [file_fingerprint(path) for path in existing_paths],
         "side_files": [file_fingerprint(p) for d in side_dirs.values() for p in sorted(d.glob("*.feather"))],
     }
@@ -308,7 +309,7 @@ def build_big(
             cached_big.attrs["factor_lab_cache_dir"] = str(cache.root)
             return cached_big, base_cols
 
-    feat_cfg = json.loads(FEATURE_FILE.read_text(encoding="utf-8-sig"))
+    feat_cfg = json.loads(feat_path.read_text(encoding="utf-8-sig")) if feat_path.exists() else {"features": []}
     frames = []
     for pair, f in zip(pair_list, feather_paths):
         if not f.exists(): continue

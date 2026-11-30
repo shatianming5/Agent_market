@@ -31,7 +31,7 @@ from .consensus_overlay import (
 )
 from .features import FUND_COLS
 from .lsr_collector import LSR_COLS, _LSR_SOURCE_MAP, apply_lsr_crowding_filter
-from .paths import EXPRESSIONS_FILE, FEATURE_FILE, FUNDING_DIR, USER_DATA
+from .paths import EXPRESSIONS_FILE, FEATURE_FILE, FUNDING_DIR, USER_DATA, resolve_feature_file
 from .rank_portfolio_models import (
     DEFAULT_TAG,
     RiskConfig,
@@ -317,8 +317,7 @@ def enrich_pair_ohlcv_in_memory(
 
     feat_cfg = feature_cfg
     if feat_cfg is None:
-        ud_feat = repo_paths.user_data_root() / "freqai_features.json"
-        target_feat = ud_feat if ud_feat.exists() else FEATURE_FILE
+        target_feat = resolve_feature_file(FEATURE_FILE)
         key = str(target_feat)
         if key not in _FEATURE_CFG_CACHE:
             _FEATURE_CFG_CACHE[key] = (

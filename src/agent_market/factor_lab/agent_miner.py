@@ -181,7 +181,7 @@ open, high, low, close, volume, {feats}
 {json.dumps(ctx['last_rejection_stats'])}
 
 ## Probe before you submit
-Run, from this directory:
+Run each probe as a single standalone command from this directory (no `;`, `&&`, `||`, pipes, or shell loops):
     {ctx['probe_command']}
 It prints JSON with passes, rejection_reasons, repair_hints, max_corr_to_pool and collision_expression.
 
@@ -238,9 +238,10 @@ def run_agent(agent: str, workdir: Path, prompt: str, cfg: MiningConfig, *, run_
         return text
     if agent == "claude":
         cmd = ["claude", "-p", prompt, "--max-turns", str(int(cfg.max_turns)),
-               # --restricted ignores user/project settings (owner's bypassPermissions default, hooks, plugins,
-               # CLAUDE.md) and confines file tools to cwd; dontAsk denies every tool call not allowed below.
-               "--restricted", "--strict-mcp-config", "--permission-mode", "dontAsk",
+               # --restricted confines file tools to cwd and ignores user/project settings;
+               # --safe-mode disables CLAUDE.md, skills, installed plugins, hooks, and MCP servers;
+               # dontAsk denies every tool call not explicitly allowed below.
+               "--restricted", "--safe-mode", "--strict-mcp-config", "--permission-mode", "dontAsk",
                "--tools", "Read,Write,Edit,Glob,Grep,Bash"]
         if cfg.agent_model:
             cmd += ["--model", cfg.agent_model]

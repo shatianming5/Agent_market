@@ -446,7 +446,7 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
     assert "HOME" in kwargs["env"] and kwargs["env"]["AGENT_MARKET_USER_DATA_ROOT"] == str(tmp_path)
     assert not {"ORCA_TOKEN", "OPENAI_API_KEY"} & set(kwargs["env"])  # allowlisted env only
     assert cmd[cmd.index("--max-turns") + 1] == "7" and "--model" not in cmd
-    assert {"--restricted", "--strict-mcp-config"} <= set(cmd) and "--mcp-config" not in cmd
+    assert {"--restricted", "--safe-mode", "--strict-mcp-config"} <= set(cmd) and "--mcp-config" not in cmd
     assert cmd[cmd.index("--permission-mode") + 1] == "dontAsk"
     assert not any("dangerously" in a or "bypass" in a.lower() for a in cmd)
     assert cmd[cmd.index("--tools") + 1] == "Read,Write,Edit,Glob,Grep,Bash"
@@ -512,6 +512,36 @@ def test_panel_builders_merge_side_features_causally_like_live(tmp_path: Path, m
     before = big.index.get_level_values("date") <= t
     pd.testing.assert_frame_equal(altered[before], big[before])
     assert not np.allclose(altered[~before].to_numpy(), big[~before].to_numpy(), equal_nan=True)
+
+    # Clean checkout fallback: when FEATURE_FILE (freqai_features_real.json) is absent, tracked freqai_features.json
+    # in AGENT_MARKET_USER_DATA_ROOT must be resolved identically by build_big, load_feature_panel, and live_evaluator.
+    ud_clean = tmp_path / "clean_ud"
+    ud_clean.mkdir()
+    (ud_clean / "freqai_features.json").write_text(
+        json.dumps({"features": [{"name": "feat_custom_mom", "type": "momentum", "period": 6}]}),
+        encoding="utf-8",
+    )
+    missing_real = ud_clean / "freqai_features_real.json"
+    monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(ud_clean))
+    monkeypatch.setattr(mining, "FEATURE_FILE", missing_real)
+    monkeypatch.setattr(rank_portfolio_signals, "FEATURE_FILE", missing_real)
+    monkeypatch.setattr(live_evaluator, "FEATURE_FILE", missing_real)
+    big_clean, cols_clean = mining.build_big(timeframe="4h", label_bars=3, data_dir=fut, data_venue="okx",
+                                             pairs="auto", no_cache=True)
+    feat_clean = rank_portfolio_signals.load_feature_panel(pairs=["BTC/USDT", "ETH/USDT"], timeframe="4h",
+                                                           data_venue="okx", data_dir=fut)
+    live_clean = live_evaluator.enrich_pair_ohlcv_in_memory(
+        pd.read_feather(fut / "BTC_USDT_USDT-4h-futures.feather"),
+        "BTC/USDT", timeframe="4h", **live_evaluator.side_feature_dirs(fut),
+    )
+    assert "feat_custom_mom" in cols_clean
+    assert "feat_custom_mom" in feat_clean.columns
+    assert "feat_custom_mom" in live_clean.columns
+    np.testing.assert_allclose(
+        pd.to_numeric(feat_clean.loc[feat_clean["__pair__"] == "BTC/USDT", "feat_custom_mom"], errors="coerce").to_numpy(),
+        pd.to_numeric(live_clean["feat_custom_mom"], errors="coerce").to_numpy(),
+        equal_nan=True,
+    )
 
 
 def test_holdout_audit_drops_rows_and_masks_labels_at_or_after_real_test3_end(

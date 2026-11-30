@@ -14,7 +14,7 @@ import pandas as pd
 from agent_market import paths as repo_paths
 from agent_market.freqai.expression_engine import safe_eval_expression
 from agent_market.freqai.features import apply_configured_features
-from .paths import DEFAULT_PAIRS, FEATURE_FILE, KUCOIN_DIR, OKX_FUTURES_DIR, feather_for_pair
+from .paths import DEFAULT_PAIRS, FEATURE_FILE, KUCOIN_DIR, OKX_FUTURES_DIR, feather_for_pair, resolve_feature_file
 from .timeframes import bars_for_hours, normalize_timeframe, timeframe_minutes
 from .rank_portfolio_models import (
     ALLOWED_LEVERAGES,
@@ -71,7 +71,8 @@ def load_feature_panel(
     pair_list = list(pairs or DEFAULT_PAIRS)
     tf = normalize_timeframe(timeframe)
     root = _market_data_root(data_venue=data_venue, data_dir=data_dir)
-    feat_cfg = json.loads(FEATURE_FILE.read_text(encoding="utf-8-sig")) if FEATURE_FILE.exists() else {"features": []}
+    feat_path = resolve_feature_file(FEATURE_FILE)
+    feat_cfg = json.loads(feat_path.read_text(encoding="utf-8-sig")) if feat_path.exists() else {"features": []}
     from .live_evaluator import enrich_pair_ohlcv_in_memory, side_feature_dirs  # local: live_evaluator imports us
 
     side_dirs = side_feature_dirs(root)
