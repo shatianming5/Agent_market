@@ -18,10 +18,14 @@ from agent_market import paths as repo_paths
 from agent_market.freqai.features import apply_configured_features
 
 from .coinglass_history import (
+    CB_PREMIUM_FILE,
+    CG_CB_PREMIUM_COLS,
     CG_COLS,
     CG_MTF4H_COLS,
+    CG_PRO_COLS,
     _engineer_mtf4h,
     _engineer_same_tf,
+    _sort_dedupe_utc,
     default_coinglass_dir,
 )
 from .consensus_overlay import (
@@ -300,6 +304,7 @@ def enrich_pair_ohlcv_in_memory(
     funding_dir: Optional[str | Path] = None,
     include_mtf4h: bool = True,
     max_lsr_staleness_hours: float = 12.0,
+    cg_pro_dir: Optional[str | Path] = None,
 ) -> pd.DataFrame:
     """Causally enrich a single pair's OHLCV DataFrame in memory without touching disk."""
     tf = normalize_timeframe(timeframe)
@@ -370,6 +375,24 @@ def enrich_pair_ohlcv_in_memory(
             tolerance=tf_delta,
         )
         work["cg_price_oi_div_4"] = pd.to_numeric(work["close"], errors="coerce").pct_change(4, fill_method=None) - work["cg_oi_chg_4"]
+    # Raw same-tf columns (intrabar OI/funding extremes, Pro history and market-wide Coinbase premium; Pro dir
+    # defaults to coinglass_pro/ next to cg_root) use the same-tf cg_* alignment: bar `date` gets the bar opened at `date`.
+    pro_root = Path(cg_pro_dir) if cg_pro_dir is not None else cg_root.parent / "coinglass_pro"
+    for p_raw, raw_cols in (
+        (p_cg, ["cg_oi_open", "cg_oi_high", "cg_oi_low", "cg_funding_open", "cg_funding_high", "cg_funding_low"]),
+        (pro_root / f"{sanitized}-{tf}-cgpro.feather", CG_PRO_COLS),
+        (pro_root / CB_PREMIUM_FILE.format(tf=tf), CG_CB_PREMIUM_COLS),
+    ):
+        if p_raw.exists():
+            raw = _sort_dedupe_utc(pd.read_feather(p_raw))
+            raw_cols = [c for c in raw_cols if c in raw.columns]  # cg feathers may hold only the close columns
+            work = pd.merge_asof(
+                work.drop(columns=[c for c in raw_cols if c in work.columns]),
+                raw.loc[raw["date"] <= max_date, ["date", *raw_cols]],
+                on="date",
+                direction="backward",
+                tolerance=tf_delta,
+            )
     p4_cg = cg_root / f"{sanitized}-4h-cg.feather"
     if include_mtf4h and tf == "1h" and p4_cg.exists():
         mtf4 = _engineer_mtf4h(pd.read_feather(p4_cg), max_date=max_date)
@@ -415,7 +438,7 @@ def side_feature_dirs(ohlcv_dir: str | Path) -> Dict[str, Path]:
     """
     root = Path(ohlcv_dir)
     base = root.parent.parent if root.name == "futures" else root.parent
-    dirs = {"funding_dir": base / "funding", "cg_dir": base / "coinglass", "lsr_dir": base / "lsr"}
+    dirs = {"funding_dir": base / "funding", "cg_dir": base / "coinglass", "lsr_dir": base / "lsr", "cg_pro_dir": base / "coinglass_pro"}
     return dirs if any(d.is_dir() for d in dirs.values()) else {}
 
 

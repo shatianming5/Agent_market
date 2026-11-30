@@ -88,7 +88,7 @@ def build_parser():
 
     # data
     d = sub.add_parser("data", help="download raw data")
-    d.add_argument("source", choices=["kucoin", "okx-futures", "bybit-futures", "binance-futures", "okx-universe", "funding", "coinglass"])
+    d.add_argument("source", choices=["kucoin", "okx-futures", "bybit-futures", "binance-futures", "okx-universe", "funding", "coinglass", "coinglass-pro"])
     d.add_argument("--timeframe", choices=["1m", "5m", "15m", "1h", "4h", "1d"], default="1h")
     d.add_argument("--exchange", default="Binance", help="[coinglass] futures exchange name (default: Binance)")
     d.add_argument("--pairs", default=None,
