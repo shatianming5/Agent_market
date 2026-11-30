@@ -64,6 +64,7 @@ from .commands_mining import (
 )
 from .common import FUTURES_VENUE_CHOICES, DATA_VENUE_CHOICES, MINING_DATA_VENUE_CHOICES, _default_lean_bin
 from .commands_coinglass import add_coinglass_parsers
+from .commands_fmz_basket import add_fmz_basket_parsers
 from .parser_strategy import add_strategy_parsers
 
 
@@ -572,5 +573,6 @@ def build_parser():
 
     add_strategy_parsers(sub)
     add_coinglass_parsers(sub)
+    add_fmz_basket_parsers(sub)
 
     return p
