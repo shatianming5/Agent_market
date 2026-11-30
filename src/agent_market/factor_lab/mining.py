@@ -552,21 +552,37 @@ def _eval_composite_purified(big: pd.DataFrame, expr: str, cfg: MiningConfig,
     raw_m = _eval_composite_series(big, versions["raw"], cfg, return_oos_series=False)
     clean_m = _eval_composite_series(big, versions["clean"], cfg, return_oos_series=False)
     neutral_m = _eval_composite_series(big, versions["neutralized"], cfg, return_oos_series=return_oos_series)
+    out = merge_composite_versions(big, cfg, raw_m, clean_m, neutral_m, versions["diagnostics"])
+    if "eval_mode" not in out:  # early insufficient result, returned as before without cache keys
+        return out
+    mode = _effective_purify_mode(cfg)
+    if return_oos_series and "oos_series" not in out:
+        selected_series = versions["selected"] if mode != "clean" else versions["clean"]
+        selected_m = _eval_composite_series(big, selected_series, cfg, return_oos_series=True)
+        if "oos_series" in selected_m:
+            out["oos_series"] = selected_m["oos_series"]
+    out["factor_cache_key"] = str(versions.get("cache_key", ""))
+    out["factor_cache_hit"] = bool(versions.get("cache_hit", False))
+    return out
 
+
+def merge_composite_versions(big: pd.DataFrame, cfg: MiningConfig, raw_m: Dict, clean_m: Dict,
+                             neutral_m: Dict, diagnostics: Dict) -> Dict:
+    """Combine raw/clean/neutralized composite metrics into the purified result (shared with tensor_kernel)."""
     mode = _effective_purify_mode(cfg)
     if _pure_residual_enabled(cfg):
-        out = _merge_purification_metrics(neutral_m, raw_m, clean_m, neutral_m, versions["diagnostics"], "neutralized")
+        out = _merge_purification_metrics(neutral_m, raw_m, clean_m, neutral_m, diagnostics, "neutralized")
         out["eval_mode"] = "composite"
         out = _apply_pure_residual_objective(out, cfg)
     elif mode == "blend":
         if clean_m.get("status") != "ok" and neutral_m.get("status") != "ok":
             return {"status": "insufficient"}
-        out = _blend_selected_metrics(raw_m, clean_m, neutral_m, versions["diagnostics"])
+        out = _blend_selected_metrics(raw_m, clean_m, neutral_m, diagnostics)
     else:
         selected = neutral_m if mode == "neutralized" else clean_m
         if selected.get("status") != "ok":
             return selected
-        out = _merge_purification_metrics(selected, raw_m, clean_m, neutral_m, versions["diagnostics"], mode)
+        out = _merge_purification_metrics(selected, raw_m, clean_m, neutral_m, diagnostics, mode)
 
     if not _pure_residual_enabled(cfg):
         out["eval_mode"] = "composite"
@@ -576,13 +592,6 @@ def _eval_composite_purified(big: pd.DataFrame, expr: str, cfg: MiningConfig,
             and int(out.get("sign_agree", 0) or 0) >= _effective_purify_sign_gate(big, cfg)
             and float(out.get("fitness", out.get("combined", 0.0)) or 0.0) > 0.0
         )
-    if return_oos_series and "oos_series" not in out:
-        selected_series = versions["selected"] if mode != "clean" else versions["clean"]
-        selected_m = _eval_composite_series(big, selected_series, cfg, return_oos_series=True)
-        if "oos_series" in selected_m:
-            out["oos_series"] = selected_m["oos_series"]
-    out["factor_cache_key"] = str(versions.get("cache_key", ""))
-    out["factor_cache_hit"] = bool(versions.get("cache_hit", False))
     return out
 
 

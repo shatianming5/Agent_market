@@ -12,6 +12,7 @@ import pandas as pd
 from agent_market.freqai.expression_engine import safe_eval_expression
 
 from . import fitness as F
+from . import tensor_factor
 from .cache import CACHE_VERSION, get_cache, panel_fingerprint, stable_hash
 from .mining_state import CandidateRecord, MiningConfig, _record_rejection
 from .purification import PurifyConfig, parse_exposure_groups
@@ -215,6 +216,8 @@ def _effective_purify_sign_gate(big: pd.DataFrame, cfg: MiningConfig) -> int:
 
 def _eval_factor_by_pair(big: pd.DataFrame, expr: str) -> pd.Series:
     """Evaluate an expression per pair to preserve rolling-window causality."""
+    if tensor_factor.is_tensor(expr):  # (T, N) factor: evaluated once on the whole panel
+        return tensor_factor.factor_values(big, expr)
     out = pd.Series(np.nan, index=big.index, dtype="float64")
     for _, indexer, sub in _iter_pair_frames(big):
         if sub.empty:

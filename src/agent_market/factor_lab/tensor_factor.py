@@ -101,8 +101,7 @@ def panel_to_raw(panel: pd.DataFrame) -> Tuple[Mapping[str, Any], np.ndarray, np
     Returns ``(raw, t_codes, p_codes)`` so ``matrix[t_codes, p_codes]`` maps back to panel rows. Columns
     starting with ``__`` (labels, pair key) are never exposed.
     """
-    dates, t_codes = np.unique(pd.to_datetime(panel["date"], utc=True).to_numpy(), return_inverse=True)
-    pairs, p_codes = np.unique(panel["__pair__"].astype(str).to_numpy(), return_inverse=True)
+    dates, pairs, t_codes, p_codes = grid_codes(panel)
     shape = (len(dates), len(pairs))
     raw: Dict[str, Any] = {}
     for col in panel.columns:
@@ -118,6 +117,13 @@ def panel_to_raw(panel: pd.DataFrame) -> Tuple[Mapping[str, Any], np.ndarray, np
     raw["eth_idx"] = bases.index("ETH") if "ETH" in bases else None
     raw["dates"] = tuple(pd.DatetimeIndex(dates, tz="UTC"))
     return types.MappingProxyType(raw), t_codes, p_codes
+
+
+def grid_codes(panel: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Sorted union dates, sorted pairs and each panel row's (t, n) cell on that grid."""
+    dates, t_codes = np.unique(pd.to_datetime(panel["date"], utc=True).to_numpy(), return_inverse=True)
+    pairs, p_codes = np.unique(panel["__pair__"].astype(str).to_numpy(), return_inverse=True)
+    return dates, pairs, t_codes, p_codes
 
 
 def slice_raw(raw: Mapping[str, Any], t: int) -> Mapping[str, Any]:

@@ -87,6 +87,20 @@ def pool_rank_cache(panel: pd.DataFrame, expressions: Iterable[str], cfg: Mining
     return cache
 
 
+def pool_collision(expr: str, oos_series: Any, pool_ranks: Mapping[str, np.ndarray]) -> tuple[float, str]:
+    """Highest |rank corr| of the VAL series against the pool, and the pool expression that hit it."""
+    ranks = mining._series_to_ranks(np.asarray(oos_series, dtype=np.float64))  # noqa: SLF001
+    max_corr, collision = 0.0, ""
+    if ranks is not None:
+        for other, other_ranks in pool_ranks.items():
+            if other == expr or len(other_ranks) != len(ranks):
+                continue
+            corr = abs(mining._rank_corr(ranks, other_ranks))  # noqa: SLF001
+            if np.isfinite(corr) and corr > max_corr:
+                max_corr, collision = float(corr), other
+    return max_corr, collision
+
+
 def repair_hints(reasons: Sequence[str], metrics: Mapping[str, Any]) -> Dict[str, List[str]]:
     memory_reasons = sorted({_MEMORY_REASON.get(r, "gate_fail") for r in reasons})
     recipe = _repair_recipe_from_failure_reasons(memory_reasons)
@@ -145,16 +159,7 @@ def probe_expression(
         out["repair_hints"] = repair_hints(["invalid_expr"], {})
         return out
 
-    ranks = mining._series_to_ranks(np.asarray(metrics.get("oos_series", []), dtype=np.float64))  # noqa: SLF001
-    max_corr, collision = 0.0, ""
-    if ranks is not None:
-        for other, other_ranks in pool_ranks.items():
-            if other == expr or len(other_ranks) != len(ranks):
-                continue
-            corr = abs(mining._rank_corr(ranks, other_ranks))  # noqa: SLF001
-            if np.isfinite(corr) and corr > max_corr:
-                max_corr, collision = float(corr), other
-
+    max_corr, collision = pool_collision(expr, metrics.get("oos_series", []), pool_ranks)
     oos_ic = float(metrics.get("oos_ic", 0.0) or 0.0)
     reasons = list(metrics.get("reject_reasons") or [])
     if abs(oos_ic) < float(cfg.ic_gate):
