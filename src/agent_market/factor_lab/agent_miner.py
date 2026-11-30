@@ -32,6 +32,9 @@ from .strategy_loop.config import (
 
 AGENT_CHOICES = ("auto", "opencode", "hermes", "claude", "openai")
 PROBE_PREFIX = f"{sys.executable} -m agent_market.factor_lab.agent_probe"
+# Factor Lab evaluates expressions per-pair and performs cross-sectional ranking/neutralization downstream;
+# exclude panel-grouped ops (constant/NaN on single-pair slices) and full-slice 1-arg `z` (non-rolling).
+_PER_PAIR_EXCLUDED_FUNCS = frozenset({"rank_xs", "zscore_xs", "corr_xs", "neutralize", "z"})
 CANDIDATES_SCHEMA = {
     "candidates": [
         {"name": "short_id", "expression": "DSL expression over listed columns",
@@ -129,7 +132,7 @@ def write_context(
         "embargo_bars": int(cfg.embargo_bars),
         "config": asdict(cfg),
         "allowed_columns": sorted(allowed_columns),
-        "allowed_functions": sorted(allowed_expression_functions()),
+        "allowed_functions": sorted(allowed_expression_functions() - _PER_PAIR_EXCLUDED_FUNCS),
         "feature_stats": {k: dict(v) for k, v in feature_stats.items()},
         "feature_dictionary": [
             {"name": c, "coverage": float(feature_stats.get(c, {}).get("coverage", 1.0) or 0.0),
@@ -167,12 +170,11 @@ Labels are {ctx['label_period']}-bar forward returns. Evaluation is locked to TR
 ## Allowed columns
 open, high, low, close, volume, {feats}
 
-## Allowed DSL functions (case-sensitive; no other functions exist — do NOT search outside this directory)
-- Cross-sectional (per timestamp across pairs): `rank_xs(x)`, `zscore_xs(x)`, `corr_xs(x, y)`, `neutralize(y, x1, ...)`
-- Rolling / time-series (per pair): `roll_mean(x, w)` (alias `rolling_mean`), `roll_std(x, w)` (alias `rolling_std`), `rolling_sum(x, w)`, `rolling_max(x, w)`, `rolling_min(x, w)`, `ema(x, span)`, `decay_linear(x, w)`, `ts_z(x, w)`, `zscore(x, w)` (1-arg `zscore(x)` / `z(x)`), `robust_z(x, w)`, `shift(x, n)` (`n >= 0` int), `diff(x, n)`, `pct_change(x, n)`
-- Elementwise / conditional: `winsorize(x, p)`, `clip(x, lo, hi)`, `ifelse(cond, a, b)`, `abs(x)`, `sign(x)`, `sqrt(x)`, `log(x)`, `log1p(x)`, `exp(x)`, `tanh(x)`
+## Allowed DSL functions (case-sensitive, evaluated per pair; cross-sectional ranking & exposure neutralization run automatically downstream — do NOT search outside this directory)
+- Rolling / time-series: `roll_mean(x, w)` (alias `rolling_mean`), `roll_std(x, w)` (alias `rolling_std`), `rolling_sum(x, w)`, `rolling_max(x, w)`, `rolling_min(x, w)`, `ema(x, span)`, `decay_linear(x, w)`, `ts_z(x, w)`, `zscore(x, w)` (always pass 2 args `w`), `robust_z(x, w)`, `shift(x, n)` (`n >= 0` int), `diff(x, n)` (`n > 0` int), `pct_change(x, n)` (`n > 0` int)
+- Elementwise / conditional: `winsorize(x, p)` (`0 < p < 0.5`), `clip(x, lo, hi)`, `ifelse(cond, a, b)`, `abs(x)`, `sign(x)`, `sqrt(x)`, `log(x)`, `log1p(x)`, `exp(x)`, `tanh(x)`
 - Microstructure proxies: `fill_prob(offset, horizon)`, `impact_proxy(w)`, `queue_pos_proxy()`
-- Operators: `+ - * / % ** // > >= < <= == !=` (numeric constants only; no keyword arguments)
+- Operators: `+ - * / % ** // > >= < <= == !=` (numeric constants only; no keyword arguments; `rank_xs`/`zscore_xs`/`corr_xs`/`neutralize` are disabled on per-pair slices)
 
 ## Family quota gaps (target count still missing)
 {json.dumps(ctx['family_quota_gaps'])}
@@ -288,8 +290,8 @@ def run_agent(agent: str, workdir: Path, prompt: str, cfg: MiningConfig, *, run_
     return proc.stdout or ""
 
 
-def _json_object(text: str) -> Optional[Dict[str, Any]]:
-    """First JSON dict in ```json fenced blocks, else in the raw text (prose braces are skipped)."""
+def _json_object(text: str, *, required_key: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """First JSON dict (optionally containing ``required_key``) in ```json fenced blocks, else in raw text."""
     text = text or ""
     decoder = json.JSONDecoder()
     for chunk in [*re.findall(r"```json\s*(.*?)```", text, re.DOTALL), text]:
@@ -298,7 +300,7 @@ def _json_object(text: str) -> Optional[Dict[str, Any]]:
                 data, _ = decoder.raw_decode(chunk, match.start())
             except json.JSONDecodeError:
                 continue
-            if isinstance(data, dict):
+            if isinstance(data, dict) and (required_key is None or required_key in data):
                 return data
     return None
 
@@ -308,7 +310,7 @@ def read_candidates(path: Path, *, response_text: str = "") -> List[Dict[str, st
     if path.exists():
         payload = json.loads(path.read_text(encoding="utf-8"))
     else:
-        payload = _json_object(response_text)
+        payload = _json_object(response_text, required_key="candidates")
         if payload is None:
             raise RuntimeError(f"agent did not write required {path}")
         path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

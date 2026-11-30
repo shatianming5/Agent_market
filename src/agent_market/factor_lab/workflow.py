@@ -101,10 +101,11 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
                                                            cfg, run_id=run_id)
     try:
         rows = agent_miner.read_candidates(cpath, response_text=text)
-    except RuntimeError:
+    except (RuntimeError, ValueError, json.JSONDecodeError):
         if "Reached max turns" not in text:
             raise
-        print(f"[workflow] loop {loop}: hit max_turns before writing candidates.json; continuing with 0 candidates",
+        cpath.unlink(missing_ok=True)
+        print(f"[workflow] loop {loop}: hit max_turns before writing valid candidates.json; continuing with 0 candidates",
               flush=True)
         rows = []
     prober = agent_probe.Prober(ctx, panel=panel, cfg=cfg)

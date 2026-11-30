@@ -462,32 +462,56 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
     assert cmd[cmd.index("--model") + 1] == "sonnet"
     assert (tmp_path / "agent_response.txt").read_text(encoding="utf-8") == "turn 2"
 
-    # Reached max turns returns stdout instead of crashing, and prompt documents exact DSL functions & --expr=
+    # Reached max turns returns stdout instead of crashing, and _run_loop records 0 candidates cleanly
     monkeypatch.setattr(
         agent_miner.subprocess,
         "run",
-        lambda c, **kw: subprocess.CompletedProcess(c, 1, stdout="Error: Reached max turns (20)\n"),
+        lambda c, **kw: subprocess.CompletedProcess(
+            c, 1, stdout='{"results": [{"passes": false}]}\nError: Reached max turns (20)\n'
+        ),
     )
     max_out = agent_miner.run_agent("claude", tmp_path, "PROMPT", cfg, run_id="r_max")
     assert "Reached max turns" in max_out
-    ctx_demo = agent_miner.write_context(
-        tmp_path / "loop_demo",
-        tag="t",
-        loop=1,
+    monkeypatch.setattr(mining, "LAB_STATE", tmp_path / "lab_state_max")
+    p_df = pd.DataFrame({
+        "date": pd.date_range("2026-01-01", periods=4, freq="4h", tz="UTC"),
+        "__pair__": "BTC/USDT", "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0,
+        "__fwd_ret__": 0.01, "__fwd_raw__": 0.01,
+    })
+    p_file = tmp_path / "p.feather"
+    p_df.to_feather(p_file)
+    from agent_market.factor_memory import FactorMemoryStore
+    survivors_demo: list = []
+    stats_out = workflow._run_loop(  # noqa: SLF001
+        1,
+        root=tmp_path / "run_max",
+        agent="claude",
+        tag="tmax",
         cfg=cfg,
-        panel_path=tmp_path / "p.feather",
-        panel_max_date="2026-06-01",
-        cut="2026-06-02",
-        allowed_columns=["close"],
-        feature_stats={},
-        usable_features=[],
-        survivors=[],
-        memory={},
+        resume=False,
+        panel=p_df,
+        prepared={
+            "panel_path": p_file,
+            "panel_max_date": "2026-01-01",
+            "cut": "2026-01-02",
+            "allowed_columns": ["close"],
+            "feature_stats": {},
+            "usable_features": [],
+        },
+        pairs=["BTC/USDT"],
+        survivors=survivors_demo,
+        evaluated=set(),
+        store=FactorMemoryStore(tmp_path / "mem.json"),
         rejection_stats={},
     )
-    assert "rank_xs" in ctx_demo["allowed_functions"] and "roll_mean" in ctx_demo["allowed_functions"]
-    rendered = (tmp_path / "loop_demo" / "prompt.md").read_text(encoding="utf-8")
-    assert "`rank_xs(x)`" in rendered and '--expr="<EXPR>"' in rendered
+    assert dict(stats_out) == {} and survivors_demo == []
+    eval_demo = json.loads((tmp_path / "run_max" / "iterations" / "loop_0001" / "evaluation.json").read_text(encoding="utf-8"))
+    assert eval_demo["candidates"] == []
+    ctx_demo = json.loads((tmp_path / "run_max" / "iterations" / "loop_0001" / "context" / "prepare.json").read_text(encoding="utf-8"))
+    assert "roll_mean" in ctx_demo["allowed_functions"]
+    assert not ({"rank_xs", "zscore_xs", "corr_xs", "neutralize", "z"} & set(ctx_demo["allowed_functions"]))
+    rendered = (tmp_path / "run_max" / "iterations" / "loop_0001" / "prompt.md").read_text(encoding="utf-8")
+    assert "`roll_mean(x, w)`" in rendered and '--expr="<EXPR>"' in rendered
 
 
 def test_panel_builders_merge_side_features_causally_like_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
