@@ -337,6 +337,27 @@ def test_pull_raw_mirrors_the_reference_root(tmp_path: Path, monkeypatch) -> Non
     assert again["cached"] == 4 and len(client.calls) == 8  # only the coin that came back empty is asked for again
 
 
+def test_pull_raw_keeps_rows_stamped_in_seconds_and_paces_failed_requests(tmp_path: Path) -> None:
+    like, out = tmp_path / "like", tmp_path / "out"
+    _write(like, "cg_v7", "cb_premium.json", [])
+    _write(like, "cg_v7", "oi_BOOM.json", [])
+
+    class Client(_FakeCoinglass):
+        def get_json(self, path: str, params: dict | None = None):
+            self.calls.append((path, params))
+            if params.get("symbol") == "BOOM":
+                raise RuntimeError("gateway error")
+            # coinbase-premium-index: one row at the window start and one before it, both stamped in seconds
+            return {"code": "0", "data": [{"time": T0 // 1000, "premium_rate": 0.01},
+                                          {"time": (T0 - H4) // 1000, "premium_rate": 0.02}]}, {}
+
+    client, slept = Client(), []
+    stat = raw_pull.pull_raw(like, out, T0, T0 + 10 * H4, client=client, sleep=slept.append)
+    assert (stat["ok"], stat["empty"], stat["failed"]) == (1, 0, 1)
+    assert [x["time"] for x in json.loads((out / "cg_v7" / "cb_premium.json").read_text())["data"]] == [T0 // 1000]
+    assert slept.count(raw_pull.PACE_SEC) == len(client.calls) == 2  # the failed request is paced as well
+
+
 def test_pull_raw_rejects_an_empty_or_unknown_reference(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="no raw files"):
         raw_pull.list_tasks(tmp_path)

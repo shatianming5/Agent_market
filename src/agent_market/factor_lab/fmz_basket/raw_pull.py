@@ -72,13 +72,16 @@ def fetch_coinglass(client: Any, kind: str, sym: str, start_ms: int, end_ms: int
     rows, cur = {}, start_ms
     while cur < end_ms:
         w_end = min(end_ms, cur + LIMIT * bar)
-        payload, _ = client.get_json(path, {**mk(sym), "interval": "8h" if bar == H8 else "4h", "limit": LIMIT,
-                                            "start_time": cur, "end_time": w_end})
+        try:
+            payload, _ = client.get_json(path, {**mk(sym), "interval": "8h" if bar == H8 else "4h", "limit": LIMIT,
+                                                "start_time": cur, "end_time": w_end})
+        finally:
+            sleep(PACE_SEC)  # after a failed request too, so a run of errors stays under the gateway limit
         for x in payload.get("data") or []:
-            if "time" in x and start_ms <= int(x["time"]) < end_ms:
-                rows[int(x["time"])] = x
+            t = int(x.get("time") or 0)  # coinbase-premium-index stamps rows in seconds, every other endpoint in ms
+            if start_ms <= (t if t > 10**11 else t * 1000) < end_ms:
+                rows[t] = x
         cur = w_end
-        sleep(PACE_SEC)
     return [rows[t] for t in sorted(rows)]
 
 
@@ -105,8 +108,10 @@ def pull_raw(like_root: Path, out_root: Path, start_ms: int, end_ms: int, *, dry
                 obj = {"code": "0", "data": fetch_binance_px(sym, start_ms, end_ms)}
                 sleep(0.3)
             elif kind == "fear":  # full-history endpoint, no window; stored as returned
-                obj, _ = client.get_json("/api/index/fear-greed-history")
-                sleep(PACE_SEC)
+                try:
+                    obj, _ = client.get_json("/api/index/fear-greed-history")
+                finally:
+                    sleep(PACE_SEC)
             else:
                 obj = {"code": "0", "data": fetch_coinglass(client, kind, sym, start_ms, end_ms, sleep)}
             if obj.get("data"):
