@@ -185,13 +185,25 @@ def _prune_vampires(panel: Any, selected: List[CandidateRecord], cfg: MiningConf
     return kept, report
 
 
-# With the frozen selection, what decides the REAL_TEST3 verdict: every `holdout_*` (audit) and `lean_gate_*`
-# (portfolio gate) setting, plus these: the data both are computed on and the gate's cost and sizing inputs.
-LOOK_FIELDS = ("pure_residual_exposure_r2_gate", "timeframe", "data_venue", "pairs", "label_period", "label_mode",
-               "fee_rate", "slippage", "capital_usd", "min_notional_usd")
+# With the frozen selection and the panel's pairs, every setting that decides the REAL_TEST3 verdict, and no other:
+# the data, the audit's thresholds, the purification behind its exposure_r2, the feature filter behind its random
+# baseline, and the FMZ gate's venue, portfolio (`_lean_gate_rank_kwargs` minus `recompute_corr`), account and
+# thresholds. Paths, binaries and timeouts change no verdict, so a run elsewhere is not a new look.
+LOOK_FIELDS = (
+    "timeframe", "data_venue", "label_period", "label_mode", "pair_reference",
+    "holdout_min_lift", "holdout_min_pass_rate", "pure_residual_exposure_r2_gate",
+    "purify_winsor", "purify_standardize", "purify_neutralize", "purify_exposures", "purify_ridge_alpha",
+    "llm_filter_low_coverage", "llm_min_feature_coverage", "llm_min_feature_rows",
+    "lean_gate_venue", "lean_gate_rank_top_k", "lean_gate_gross_cap", "lean_gate_net_cap", "lean_gate_single_pair_cap",
+    "lean_gate_side_mode", "lean_gate_score_threshold", "lean_gate_hold_score_threshold", "lean_gate_hold_buffer_k",
+    "lean_gate_stop_mode", "lean_gate_rebalance_hours", "lean_gate_rebalance_minutes", "lean_gate_risk_per_trade",
+    "lean_gate_leverage_cap", "lean_gate_min_final_equity", "lean_gate_max_drawdown_pct", "lean_gate_min_trades",
+    "capital_usd", "min_notional_usd",
+)
 
 
-def _record_holdout_look(tag: str, cfg: MiningConfig, selected: Sequence[CandidateRecord]) -> Dict[str, Any]:
+def _record_holdout_look(tag: str, cfg: MiningConfig, selected: Sequence[CandidateRecord], pairs: Sequence[str]
+                         ) -> Dict[str, Any]:
     """Append this run's look at REAL_TEST3 to the cross-tag ledger. Call it before any REAL_TEST3 row is read.
 
     ``look`` is how many distinct selection + settings fingerprints are recorded for this window, this run
@@ -207,8 +219,7 @@ def _record_holdout_look(tag: str, cfg: MiningConfig, selected: Sequence[Candida
         "fingerprint": stable_hash({
             # The three search-period IC signs fix every direction rule the audit and the gate apply.
             "selection": [[c.expression, sign(c.raw_ic), sign(c.neutralized_ic), sign(c.oos_ic)] for c in selected],
-            "config": {k: v for k, v in asdict(cfg).items()
-                       if k.startswith(("holdout_", "lean_gate_")) or k in LOOK_FIELDS},
+            "config": {**{k: getattr(cfg, k) for k in LOOK_FIELDS}, "pairs": sorted(pairs)},
         }),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -347,7 +358,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
             for cand, row in ((c, mining._candidate_export_row(c, i)) for i, c in enumerate(selected))  # noqa: SLF001
         ]})
         store.save()
-        look = _record_holdout_look(tag, cfg, selected)
+        look = _record_holdout_look(tag, cfg, selected, pairs)
         audit = holdout_audit.audit_factors(big, selected, cfg, out_dir=wdir, base_feats=usable or base_cols)
         # Read-only REAL_TEST3 bill: exported, never used to filter or reorder `selected`, never sent to memory.
         holdout_pnl = factor_pnl.mining_window_dollars(big, selected, cfg, start=cfg.real_test3[0],

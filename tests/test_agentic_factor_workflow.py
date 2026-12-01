@@ -506,8 +506,8 @@ def test_holdout_look_ledger_counts_distinct_fingerprints_per_window(
     down = mining.CandidateRecord(expression="close", origin="t", raw_ic=-0.1, neutralized_ic=-0.1, oos_ic=-0.1)
     cfg = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"))
 
-    def look(tag, cfg, selected):
-        out = workflow._record_holdout_look(tag, cfg, selected)  # noqa: SLF001
+    def look(tag, cfg, selected, pairs=("BTC/USDT", "ETH/USDT")):
+        out = workflow._record_holdout_look(tag, cfg, selected, pairs)  # noqa: SLF001
         return out["look"], out["rows"]
 
     assert look("a", cfg, [up]) == (1, 1)
@@ -516,13 +516,20 @@ def test_holdout_look_ledger_counts_distinct_fingerprints_per_window(
     assert look("b", cfg, [down]) == (2, 4)  # same expression, opposite direction
     loose = mining.MiningConfig(real_test3=("2024-03-25 00:00", "2024-05-20"), lean_gate_min_trades=1)
     assert look("b", loose, [down]) == (3, 5)  # a changed gate threshold; the window is the same instant
-    for n, other in enumerate(({"lean_gate_rank_top_k": 7}, {"pairs": "BTC/USDT"}, {"timeframe": "4h"}), start=1):
+    changes = ({"lean_gate_rank_top_k": 7}, {"timeframe": "4h"}, {"purify_exposures": "market"},
+               {"pair_reference": "ETH/USDT"}, {"llm_min_feature_coverage": 0.9})
+    for n, other in enumerate(changes, start=1):
         changed = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"), lean_gate_min_trades=1, **other)
-        assert look("b", changed, [down]) == (3 + n, 5 + n), other  # another portfolio or other data: a new look
+        assert look("b", changed, [down]) == (3 + n, 5 + n), other  # another portfolio, data or audit: a new look
+    assert look("b", loose, [down], pairs=("BTC/USDT",)) == (9, 11)  # other pairs read
+    # The same verdict inputs from another machine or with the pairs listed in another order: not a new look.
+    elsewhere = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"), lean_gate_min_trades=1,
+                                    lean_gate_bin="/opt/lean/bin/lean", lean_gate_timeout=600, lean_gate_data_root="/x")
+    assert look("b", elsewhere, [down], pairs=("ETH/USDT", "BTC/USDT")) == (9, 12)
     assert look("c", mining.MiningConfig(real_test3=("2024-06-01", "2024-07-01")), [up]) == (1, 1)  # another window
 
     rows = [json.loads(line) for line in (tmp_path / "factor_lab" / "holdout_looks.jsonl").read_text().splitlines()]
-    assert [r["tag"] for r in rows] == ["a", "a"] + ["b"] * 6 + ["c"]  # append-only, in order
+    assert [r["tag"] for r in rows] == ["a", "a"] + ["b"] * 10 + ["c"]  # append-only, in order
     assert all(set(r) == {"at", "tag", "real_test3", "fingerprint"} and r["at"].endswith("Z") for r in rows)
     assert rows[0]["real_test3"] == rows[4]["real_test3"] == ["2024-03-25T00:00:00+00:00", "2024-05-20T00:00:00+00:00"]
 
