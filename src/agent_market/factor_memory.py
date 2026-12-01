@@ -766,8 +766,8 @@ class FactorMemoryStore:
     ) -> list[dict[str, Any]]:
         requested_assets = set(_base_assets(universe or []))
         reason_blob = _text_blob(failure_reason)
-        results: list[tuple[float, dict[str, Any]]] = []
-        for card in self.failure_cards:
+        results: list[tuple[float, float, int, dict[str, Any]]] = []
+        for idx, card in enumerate(self.failure_cards):
             detail = card.get("detail") or {}
             if timeframe and str(detail.get("timeframe") or card.get("timeframe") or "").strip() not in {"", str(timeframe).strip()}:
                 continue
@@ -779,9 +779,10 @@ class FactorMemoryStore:
                 sub = _text_blob(card.get("subcategory"))
                 if reason_blob in sub:
                     score += 1.5
-            results.append((score, card))
-        results.sort(key=lambda item: item[0], reverse=True)
-        return [dict(card) for _, card in results[: max(0, int(top_n))]]
+            results.append((score, _parse_iso8601(card.get("generated_at")), idx, card))
+        # Equal scores: the most recent card first (then the later one in the file), not the oldest.
+        results.sort(key=lambda item: item[:3], reverse=True)
+        return [dict(item[3]) for item in results[: max(0, int(top_n))]]
 
     def retrieve_for_strategy(
         self,

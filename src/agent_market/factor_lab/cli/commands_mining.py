@@ -146,6 +146,7 @@ def cmd_mine(args):
         hermes_reasoning_effort=args.hermes_reasoning_effort,
         hermes_toolsets=args.hermes_toolsets,
         hermes_yolo=args.hermes_yolo,
+        allow_unsandboxed_agent=args.allow_unsandboxed_agent,
         max_turns=args.max_turns,
         stale_timeout=args.stale_timeout,
         export_n=args.export_n,

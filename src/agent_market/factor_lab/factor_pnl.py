@@ -401,13 +401,19 @@ def write_factor_pnl(report: Mapping[str, Any], out_dir: Path, *, stem: str = "f
     return path
 
 
+def mining_risk_config(cfg: Any) -> RiskConfig:
+    """mine's portfolio risk settings: ``_lean_gate_rank_kwargs`` on the aggressive profile, whose ``RP_*``
+    environment overrides apply too."""
+    kwargs = {k: v for k, v in _lean_gate_rank_kwargs(cfg).items() if k != "recompute_corr"}
+    return RiskConfig.from_profile(RISK_PROFILE_AGGRESSIVE, timeframe=cfg.timeframe, **kwargs)
+
+
 def _mining_window_inputs(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
                           ) -> Tuple[pd.DataFrame, pd.DataFrame, List[SelectedFactor], RiskConfig, Dict[str, Any]]:
     """Rows of ``panel`` strictly before ``end`` with the rank-export warm-up before ``start``, mine's
     portfolio risk settings (``_lean_gate_rank_kwargs``) and the warm-up report, which says whether the
     panel reaches back that far."""
-    kwargs = {k: v for k, v in _lean_gate_rank_kwargs(cfg).items() if k != "recompute_corr"}
-    risk_cfg = RiskConfig.from_profile(RISK_PROFILE_AGGRESSIVE, timeframe=cfg.timeframe, **kwargs)
+    risk_cfg = mining_risk_config(cfg)
     factors = factors_from_candidates(candidates)
     load_start, warmup = _warmup_start_for_rank_signals(str(start), risk_cfg, [f.expression for f in factors])
     dates = pd.to_datetime(panel["date"], utc=True)

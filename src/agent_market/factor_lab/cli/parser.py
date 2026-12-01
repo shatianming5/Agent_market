@@ -313,8 +313,11 @@ def build_parser():
     m.add_argument("--legacy-loop", action="store_true",
                     help="run the legacy seed/py/LLM batch loop instead of the 5-stage agentic workflow")
     m.add_argument("--agent", choices=["auto", "opencode", "hermes", "claude", "openai"], default="auto",
-                    help="[agentic] external agent; auto tries opencode then hermes and fails closed if neither exists "
-                         "(claude is never auto-picked)")
+                    help="[agentic] external agent; auto is the `claude` CLI and fails closed without it. "
+                         "opencode and hermes run without a sandbox and need --allow-unsandboxed-agent")
+    m.add_argument("--allow-unsandboxed-agent", action="store_true",
+                    help="[agentic] let --agent opencode / hermes run although nothing stops their terminal and file "
+                         "tools from reading REAL_TEST3 data; the run is recorded with agent_sandboxed: false")
     m.add_argument("--model", default="", help="[agentic] agent model (opencode provider/model, Hermes or Claude model)")
     m.add_argument("--opencode-mode", choices=["auto", "cli", "sdk"], default="cli")
     m.add_argument("--hermes-provider", default="")

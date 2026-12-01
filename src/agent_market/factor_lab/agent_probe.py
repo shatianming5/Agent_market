@@ -5,10 +5,12 @@ Usage (from inside an agent loop directory)::
     python -m agent_market.factor_lab.agent_probe --context context/prepare.json \
         --expr "ts_z(feature_a, 48) - ts_z(feature_b, 48)" [--expr ...] [--candidates-file candidates.json]
 
-The probe only reads the pre-truncated panel named in ``prepare.json``. That
-panel ends before ``real_test3[0]`` minus the embargo and its forward labels are
-masked wherever they would look past the cut, so REAL_TEST3 cannot leak into
-agent search. Evaluation is always the locked TRAIN3 + VAL3/val_windows
+The probe only reads the pre-truncated panel the prepare stage wrote for the run
+the context file belongs to (``run_panel_path``); the agent can write the context
+file, so a ``panel_path`` in it that points anywhere else is refused. That panel
+ends before ``real_test3[0]`` minus the embargo and its forward labels are masked
+wherever they would look past the cut, so REAL_TEST3 cannot leak into agent
+search. Evaluation is always the locked TRAIN3 + VAL3/val_windows
 composite mode. The workflow re-runs this same code in-process; an agent's own
 claims about metrics are never trusted.
 """
@@ -66,6 +68,11 @@ def config_from_dict(raw: Mapping[str, Any]) -> MiningConfig:
             value = tuple(tuple(w) for w in value)
         kwargs[key] = value
     return MiningConfig(**kwargs)
+
+
+def run_panel_path(root: Path) -> Path:
+    """Where the prepare stage writes the pre-holdout panel of the run rooted at ``root``."""
+    return Path(root) / "workflow" / "pre_holdout_panel.feather"
 
 
 def load_panel(path: str | Path) -> pd.DataFrame:
@@ -240,11 +247,10 @@ def probe_expression(
 class Prober:
     """Loads a prepare.json context once and probes expressions against it."""
 
-    def __init__(self, context: Mapping[str, Any], *, panel: Optional[pd.DataFrame] = None,
-                 cfg: Optional[MiningConfig] = None) -> None:
+    def __init__(self, context: Mapping[str, Any], *, panel: pd.DataFrame, cfg: Optional[MiningConfig] = None) -> None:
         self.context = dict(context)
         self.cfg = cfg or config_from_dict(self.context["config"])
-        self.panel = panel if panel is not None else load_panel(self.context["panel_path"])
+        self.panel = panel  # the caller's pre-holdout panel; never a path taken from the context
         self.allowed_columns = set(self.context.get("allowed_columns") or [])
         self.feature_stats = dict(self.context.get("feature_stats") or {})
         pool = [str(row.get("expression") or "") for row in self.context.get("pool") or []]
@@ -285,8 +291,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not exprs:
         print("agent_probe: pass at least one --expr or --candidates-file", file=sys.stderr)
         return 2
-    context = json.loads(Path(args.context).read_text(encoding="utf-8"))
-    prober = Prober(context)
+    ctx_path = Path(args.context).resolve()
+    # <run>/iterations/loop_XXXX/context/prepare.json -> the panel the prepare stage wrote for <run>.
+    run_root = ctx_path.parent.parent.parent.parent
+    panel_path = run_panel_path(run_root)
+    # The agent is started inside its own run (cwd = its loop or repair directory) and its Bash whitelist has no
+    # `cd`, so the working directory says which run is asking. Another run's panel can cover this run's REAL_TEST3.
+    if not Path.cwd().resolve().is_relative_to(run_root / "iterations"):
+        print(f"agent_probe: refusing --context {ctx_path}: the probe only serves the run it is started in, and "
+              f"the working directory {Path.cwd()} is not under {run_root / 'iterations'}", file=sys.stderr)
+        return 2
+    context = json.loads(ctx_path.read_text(encoding="utf-8"))
+    named = context.get("panel_path")
+    if not panel_path.is_file() or (named is not None and Path(str(named)).resolve() != panel_path):
+        print(f"agent_probe: refusing --context {ctx_path}: the probe only reads the pre-holdout panel of the run "
+              f"the context file belongs to ({panel_path}), not panel_path={named!r}", file=sys.stderr)
+        return 2
+    prober = Prober(context, panel=load_panel(panel_path))
     payload = {
         "version": PROBE_VERSION,
         "panel_max_date": str(prober.panel["date"].max()),

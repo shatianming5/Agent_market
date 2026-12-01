@@ -17,11 +17,13 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+import pandas as pd
+
 from agent_market.factor_memory import FactorMemoryStore
 from agent_market.freqai.expression_engine import allowed_expression_functions
 from agent_market.freqai.llm_miner_v2 import FactorExample, build_refinement_prompt
 
-from . import mining
+from . import holdout_audit, mining
 from .mining_state import CandidateRecord, MiningConfig
 from .strategy_loop.config import (
     _hermes_cli_env,
@@ -31,6 +33,8 @@ from .strategy_loop.config import (
 )
 
 AGENT_CHOICES = ("auto", "opencode", "hermes", "claude", "openai")
+# These run with their own terminal and file tools and no sandbox: nothing stops them reading REAL_TEST3 from disk.
+UNSANDBOXED_AGENTS = ("opencode", "hermes")
 PROBE_PREFIX = f"{sys.executable} -m agent_market.factor_lab.agent_probe"
 # Factor Lab evaluates expressions per-pair and performs cross-sectional ranking/neutralization downstream;
 # exclude panel-grouped ops (full-sample on single-pair slices) and the full-sample `z` / `winsorize`; the probe
@@ -51,17 +55,20 @@ def resolve_agent(cfg: MiningConfig) -> str:
     if agent not in AGENT_CHOICES:
         raise ValueError(f"unsupported --agent {agent!r}; choose from {', '.join(AGENT_CHOICES)}")
     if agent == "auto":
-        found = [name for name in ("opencode", "hermes") if shutil.which(name)]
-        if not found:
+        if not shutil.which("claude"):
             raise RuntimeError(
-                "agentic `mine` needs an external agent CLI but neither `opencode` nor `hermes` is on PATH. "
-                "Install one of them, pass `--agent claude` (Claude Code CLI) or `--agent openai` (OpenAI-compatible API), "
-                "or pass `--legacy-loop` for the previous batch miner."
+                "agentic `mine` with `--agent auto` needs the `claude` CLI on PATH. Install it, or choose: "
+                "`--agent openai` (OpenAI-compatible API, no tools); `--agent opencode` or `--agent hermes` together "
+                "with `--allow-unsandboxed-agent` (they run without a sandbox); or `--legacy-loop` for the previous "
+                "batch miner."
             )
-        agent = found[0]
-        # An opencode without a configured model falls through to hermes when hermes exists.
-        if agent == "opencode" and "hermes" in found and not (cfg.agent_model or _opencode_cli_env().get("OPENCODE_MODEL")):
-            agent = "hermes"
+        agent = "claude"
+    if agent in UNSANDBOXED_AGENTS and not cfg.allow_unsandboxed_agent:
+        raise RuntimeError(
+            f"`--agent {agent}` runs without a sandbox: its terminal and file tools can read any file this user can, "
+            "REAL_TEST3 data included. Pass `--allow-unsandboxed-agent` to run it anyway (the run is then recorded "
+            "with `agent_sandboxed: false`), or use `--agent claude` or `--agent openai`."
+        )
     if agent == "opencode":
         env = _opencode_cli_env()
         if not (cfg.agent_model or env.get("OPENCODE_MODEL")):
@@ -83,12 +90,36 @@ def probe_command(context_path: Path) -> str:
     return f'{PROBE_PREFIX} --context {context_path} --expr="<EXPR>"'
 
 
+# Everything a factor card may show an agent. All of it is TRAIN3 + VAL3: `gate_pass` (written by older runs only
+# after REAL_TEST3 passed), `metrics.holdout_ic` and anything else a card carries never selects, orders or
+# appears in a prompt.
+PROMPT_CARD_FIELDS = ("card_id", "name", "expression", "hypothesis", "timeframe", "universe", "category_tags")
+PROMPT_CARD_METRICS = ("weighted_score", "oos_ic", "neutralized_ic", "exposure_r2")
+
+
 def memory_examples(store: FactorMemoryStore, cfg: MiningConfig) -> Dict[str, List[Dict[str, Any]]]:
-    factor_cards = store.query_factor_cards(top_n=5, timeframe=cfg.timeframe, require_gate_pass=True)
+    def score(card: Mapping[str, Any]) -> float:  # TRAIN3 + VAL3 fitness
+        value = (card.get("metrics") or {}).get("weighted_score")
+        return float(value) if isinstance(value, (int, float)) else 0.0
+
+    # Only cards from runs whose data ended no later than this run's: another tag's search period can cover this
+    # run's REAL_TEST3. A card without `search_cut` (written before it existed) says nothing, so it is left out.
+    cut = holdout_audit.pre_holdout_cut(cfg)
+
+    def before_cut(card: Mapping[str, Any]) -> bool:
+        return bool(card.get("search_cut")) and pd.Timestamp(card["search_cut"]) <= cut
+
+    cards = [c for c in store.factor_cards
+             if str(c.get("timeframe") or "").strip() == str(cfg.timeframe).strip() and before_cut(c)]
+    factor_cards = [
+        {**{k: card.get(k) for k in PROMPT_CARD_FIELDS},
+         "metrics": {k: v for k, v in (card.get("metrics") or {}).items() if k in PROMPT_CARD_METRICS}}
+        for card in sorted(cards, key=score, reverse=True)[:5]
+    ]
     avoid = []
     cards = store.query_failure_cards(top_n=len(store.failure_cards), timeframe=cfg.timeframe)
     # Older runs wrote REAL_TEST3 (stage "holdout") failure cards; they must never reach the agent.
-    for card in [c for c in cards if (c.get("detail") or {}).get("stage") != "holdout"][:10]:
+    for card in [c for c in cards if (c.get("detail") or {}).get("stage") != "holdout" and before_cut(c)][:10]:
         detail = card.get("detail") or {}
         avoid.append({
             "expression": detail.get("expression", ""),
@@ -183,7 +214,7 @@ open, high, low, close, volume, {feats}
 ## Current elite pool (do not resubmit near-duplicates)
 {elites}
 
-## Validated factors from memory
+## Factors selected by earlier runs (from memory)
 {cards}
 
 ## Avoid these (failed before)

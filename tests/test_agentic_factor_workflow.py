@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +17,7 @@ import pytest
 from fmz_fake import FakeFmz, bars_from_panel
 
 from agent_market.factor_hub import db as hub_db
-from agent_market.factor_lab import agent_miner, agent_probe, factor_pnl, holdout_audit, mining, workflow
+from agent_market.factor_lab import agent_miner, agent_probe, factor_pnl, holdout_audit, live_evaluator, mining, workflow
 from agent_market.factor_lab.fmz_basket import backtest as fmz_backtest
 from agent_market.factor_lab.rank_portfolio import _candidate_from_row, select_factor_records
 
@@ -117,6 +118,8 @@ def env(market: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
     monkeypatch.setattr(hub_db, "DEFAULT_DB_PATH", tmp_path / "hub.db")
     monkeypatch.setattr(mining, "LAB_STATE", tmp_path / "lab_state")
     monkeypatch.setattr(mining, "FEATURE_FILE", market["features"])
+    for module in (workflow, live_evaluator):  # the repository's own user_data/, never the real one in tests
+        monkeypatch.setattr(module, "USER_DATA", tmp_path / "repo_user_data")
     monkeypatch.setattr(holdout_audit, "RANDOM_BASELINE_N", 4)  # production uses 20; keeps the suite fast
     fmz = FakeFmz(market["fmz_bars"])  # the portfolio gate's FMZ account: no network, no key file
     monkeypatch.setattr(fmz_backtest, "call_tool", fmz)
@@ -130,6 +133,7 @@ def _cfg(market: dict, **overrides) -> mining.MiningConfig:
     base = dict(
         timeframe="4h", data_venue="okx", data_dir=str(market["data_dir"]), pairs=",".join(f"{t}/USDT" for t in TOKENS),
         cache_dir=str(market["cache"]), rounds=1, workflow_mode=True, agent="opencode", agent_model="fake/model",
+        allow_unsandboxed_agent=True,  # the fake agents stand in for opencode / hermes
         **WINDOWS,  # default portfolio thresholds: equity > 1.0, drawdown <= 25%, trades >= 80
     )
     base.update(overrides)
@@ -175,30 +179,71 @@ def test_window_overlap_and_missing_agent_fail_before_any_data_work(
     monkeypatch.setattr(mining, "build_big", lambda **_: pytest.fail("data must not be loaded"))
     with pytest.raises(ValueError, match="real_test3"):
         workflow.run_agentic_factor_workflow(_cfg(market, val3=("2024-02-10", "2024-04-01")), tag="unit")
+    for agent in ("opencode", "hermes"):  # both are on PATH, and both run without a sandbox
+        with pytest.raises(RuntimeError, match="--allow-unsandboxed-agent"):
+            workflow.run_agentic_factor_workflow(_cfg(market, agent=agent, allow_unsandboxed_agent=False), tag="unit")
     monkeypatch.setenv("PATH", str(env["tmp"] / "empty"))
     with pytest.raises(RuntimeError, match="--legacy-loop"):
         workflow.run_agentic_factor_workflow(_cfg(market, agent="auto"), tag="unit")
+    assert not env["state"].exists()  # refused before the run directory, the data or an agent was touched
 
 
 # B2 --------------------------------------------------------------------------------------------
 
-def test_agent_probe_cli_scores_on_pre_holdout_panel_only(env: dict, market: dict) -> None:
+def _probe_run(env: dict, market: dict) -> tuple:
+    """A run directory as the prepare stage leaves it: the pre-holdout panel and one loop context."""
+    from dataclasses import asdict
+
     cfg = _cfg(market)
     workflow._prepare_config(cfg)  # noqa: SLF001
     big, base_cols = mining.build_big(timeframe="4h", label_bars=3, data_dir=cfg.data_dir, data_venue="okx",
                                       pairs=cfg.pairs, cache_dir=cfg.cache_dir)
-    panel_path = env["tmp"] / "panel.feather"
+    panel_path = env["tmp"] / "run" / "workflow" / "pre_holdout_panel.feather"
+    panel_path.parent.mkdir(parents=True)
     holdout_audit.pre_holdout_panel(big, cfg).to_feather(panel_path)
-    stats = mining._feature_quality_stats(big, base_cols)  # noqa: SLF001
-    from dataclasses import asdict
+    context = {"config": asdict(cfg), "panel_path": str(panel_path), "pool": [],
+               "allowed_columns": base_cols + ["close"],
+               "feature_stats": mining._feature_quality_stats(big, base_cols)}  # noqa: SLF001
+    ctx = env["tmp"] / "run" / "iterations" / "loop_0001" / "context" / "prepare.json"
+    ctx.parent.mkdir(parents=True)
+    ctx.write_text(json.dumps(context), encoding="utf-8")
+    return cfg, big, ctx, context
 
-    ctx = env["tmp"] / "prepare.json"
-    ctx.write_text(json.dumps({"config": asdict(cfg), "panel_path": str(panel_path), "pool": [],
-                               "allowed_columns": base_cols + ["close"], "feature_stats": stats}), encoding="utf-8")
+
+def test_agent_probe_refuses_a_panel_the_prepare_stage_did_not_write(env: dict, market: dict) -> None:
+    cfg, big, ctx, context = _probe_run(env, market)
+    full = env["tmp"] / "full_panel.feather"  # what a forged context would point at: REAL_TEST3 included
+    big.reset_index(drop=True).to_feather(full)
+    forged = ctx.with_name("forged.json")  # written next to the real context, as an agent could
+    forged.write_text(json.dumps({**context, "panel_path": str(full)}), encoding="utf-8")
+    elsewhere = env["tmp"] / "elsewhere" / "prepare.json"  # a context that belongs to no run
+    elsewhere.parent.mkdir()
+    elsewhere.write_text(forged.read_text(encoding="utf-8"), encoding="utf-8")
+
+    loop = ctx.parent.parent  # where the workflow starts the agent
+    (loop / "repair").mkdir()
+    other = env["tmp"] / "other_run" / "iterations" / "loop_0001"  # an agent of another run, whose REAL_TEST3
+    other.mkdir(parents=True)                                      # this run's pre-holdout panel may cover
+
+    def probe(path: Path, cwd: Path = loop) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-m", "agent_market.factor_lab.agent_probe", "--context", str(path),
+                               "--expr", GOOD], capture_output=True, text=True, cwd=cwd)
+
+    for path, cwd in ((forged, loop), (elsewhere, loop), (ctx, other), (ctx, env["tmp"])):
+        proc = probe(path, cwd)
+        assert proc.returncode == 2 and "refusing" in proc.stderr and not proc.stdout, (path, cwd)
+    for cwd in (loop, loop / "repair"):
+        ok = probe(ctx, cwd)
+        assert ok.returncode == 0, ok.stderr
+        assert pd.Timestamp(json.loads(ok.stdout)["panel_max_date"]) < pd.Timestamp(cfg.real_test3[0], tz="UTC")
+
+
+def test_agent_probe_cli_scores_on_pre_holdout_panel_only(env: dict, market: dict) -> None:
+    cfg, _, ctx, _ = _probe_run(env, market)
     proc = subprocess.run(
         [sys.executable, "-m", "agent_market.factor_lab.agent_probe", "--context", str(ctx),
          "--expr", GOOD, "--expr", BAD, "--expr", "missing_col + 1"],
-        capture_output=True, text=True, check=True, cwd=env["tmp"],
+        capture_output=True, text=True, check=True, cwd=ctx.parent.parent,
     )
     payload = json.loads(proc.stdout)
     good, bad, missing = payload["results"]
@@ -264,8 +309,11 @@ def _assert_published(env: dict) -> None:
     assert env["fmz"].names() == ["list_backtests", "run_backtest", "get_backtest", "get_backtest", "stop_backtest"]
 
     summary = json.loads((env["state"] / "workflow_summary.json").read_text())
-    assert summary["status"] == "passed" and (env["state"] / "workflow_summary.md").exists()
+    assert summary["status"] == "passed"
     export = json.loads(env["expressions"].read_text())
+    # --allow-unsandboxed-agent let opencode / hermes run; everything the run publishes says so.
+    assert summary["agent_sandboxed"] is False and export["agent_sandboxed"] is False
+    assert "agent_sandboxed: false" in (env["state"] / "workflow_summary.md").read_text()
     exported = export["expressions"]
     assert export["portfolio_gate"] == "fmz" and [r["expression"] for r in exported] == [GOOD]
     assert {"hypothesis", "orthogonality_claim", "train_ic", "oos_ic", "val_ic", "holdout_ic", "neutralized_ic",
@@ -275,8 +323,8 @@ def _assert_published(env: dict) -> None:
     assert exported[0]["frozen_direction"] == row["direction"] == frozen == 1.0
 
     memory = _memory(env)
-    assert [c["expression"] for c in memory["factor_cards"] if c["gate_pass"]] == [GOOD]
-    assert "holdout_ic" not in memory["factor_cards"][0]["metrics"]
+    assert [c["expression"] for c in memory["factor_cards"]] == [GOOD] and "gate_pass" not in memory["factor_cards"][0]
+    assert set(memory["factor_cards"][0]["metrics"]) == {"weighted_score", "oos_ic", "neutralized_ic", "exposure_r2"}
     assert BAD in [c["detail"]["expression"] for c in memory["failure_cards"]]
     with sqlite3.connect(env["hub"]) as conn:
         assert [r[0] for r in conn.execute("SELECT expression FROM factors")] == [GOOD]
@@ -312,6 +360,7 @@ def test_workflow_fails_closed_without_export(env: dict, market: dict, monkeypat
 
         summary = json.loads((env["state"] / "workflow_summary.json").read_text())
         assert summary["status"] == "gate_failed" and summary["failed_gates"] == ["portfolio_fmz"]
+        assert summary["agent_sandboxed"] is False
         gate = json.loads((env["state"] / "workflow" / "portfolio_gate.json").read_text())
         assert gate["mode"] == "fmz" and gate["status"] == "failed" and gate["failed_gates"] == ["fmz"]
         assert reason in gate["gates"]["fmz"]["reason"]
@@ -347,12 +396,92 @@ def test_workflow_publishes_and_failure_memory_reaches_next_round_and_resume_ski
     assert [(r["expression"], r["status"], r["probe"]["rejection_reasons"]) for r in loop2] == [
         ("zscore(noise_a)", "rejected", ["lookahead"])]
 
-    env["expressions"].unlink()
     passed = workflow.run_agentic_factor_workflow(_cfg(market, rounds=2), tag="unit", resume=True)
 
     assert [c.expression for c in passed] == [GOOD]
     assert len(_calls(env["log"])) == 3  # both loops were checkpointed; no new agent turns
-    assert env["expressions"].exists()
+    # The re-run moved the first export aside and, having passed, wrote its own export and Hub deployment.
+    assert env["expressions"].exists() and len(list((env["state"] / "superseded").glob("*/freqai_expressions_unit.json"))) == 1
+    with sqlite3.connect(env["hub"]) as conn:
+        assert conn.execute("SELECT count(*) FROM deployments WHERE name = 'mine_unit'").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM deployments").fetchone()[0] == 2
+
+
+def test_rerun_retires_the_earlier_export_and_hub_deployment_before_any_work(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_market.factor_lab.live_evaluator import load_live_selected_factors
+
+    workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
+    first = env["expressions"].read_text()
+    with sqlite3.connect(env["hub"]) as conn:
+        conn.execute("UPDATE deployments SET is_active = 1")  # as if someone activated it in the Hub UI
+    # What `rank-export --tag unit` leaves behind: a selection drawn from the ungated checkpoint survivors.
+    ungated = env["tmp"] / "artifacts" / "rank_portfolio" / "unit" / "selected_factors.json"
+    ungated.parent.mkdir(parents=True)
+    ungated.write_text(json.dumps({"factors": [{"expression": BAD, "oos_ic": 0.1}]}), encoding="utf-8")
+    assert load_live_selected_factors(tag="unit")[1]["source"] == str(env["expressions"])
+
+    def interrupted(**_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mining, "build_big", interrupted)  # the re-run dies before it reaches any gate
+    with pytest.raises(KeyboardInterrupt):
+        workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=True)
+
+    assert not env["expressions"].exists() and not (env["state"] / "workflow_summary.json").exists()
+    kept = list((env["state"] / "superseded").glob("*/freqai_expressions_unit.json"))
+    assert len(kept) == 1 and kept[0].read_text() == first  # moved aside, not deleted
+    assert (kept[0].parent / "workflow_summary.json").exists()
+    with sqlite3.connect(env["hub"]) as conn:
+        rows = conn.execute("SELECT name, is_active FROM deployments").fetchall()
+    assert len(rows) == 1 and rows[0][0].startswith("mine_unit.superseded_") and rows[0][1] == 0
+    with pytest.raises(FileNotFoundError, match="no gated export"):  # not the checkpoint survivors,
+        load_live_selected_factors(tag="unit")  # nor the rank-export selection drawn from them
+
+
+def test_rerun_retires_the_export_in_the_repository_user_data_too(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_market.factor_lab.live_evaluator import load_live_selected_factors
+
+    # An export a run with another AGENT_MARKET_USER_DATA_ROOT left in the repository's user_data/.
+    old = env["tmp"] / "repo_user_data" / "freqai_expressions_unit.json"
+    old.parent.mkdir()
+    old.write_text(json.dumps({"expressions": [{"name": "f1", "expression": GOOD, "direction": 1.0}]}), encoding="utf-8")
+    assert load_live_selected_factors(tag="unit")[1]["source"] == str(old)
+
+    def interrupted(**_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mining, "build_big", interrupted)  # the re-run dies before it reaches any gate
+    with pytest.raises(KeyboardInterrupt):
+        workflow.run_agentic_factor_workflow(_cfg(market), tag="unit")
+
+    assert not old.exists() and len(list((env["state"] / "superseded").glob("*/freqai_expressions_unit.json"))) == 1
+    with pytest.raises(FileNotFoundError, match="no gated export"):
+        load_live_selected_factors(tag="unit")
+
+
+def test_rerun_keeps_both_exports_when_each_user_data_root_holds_one(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = env["tmp"] / "repo_user_data" / "freqai_expressions_unit.json"
+    repo.parent.mkdir()
+    for path, name in ((env["expressions"], "from_root"), (repo, "from_repo")):
+        path.write_text(json.dumps({"expressions": [{"name": name, "expression": GOOD, "direction": 1.0}]}),
+                        encoding="utf-8")
+
+    def interrupted(**_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mining, "build_big", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        workflow.run_agentic_factor_workflow(_cfg(market), tag="unit")
+
+    kept = (env["state"] / "superseded").rglob("freqai_expressions_unit.json")
+    assert sorted(json.loads(p.read_text())["expressions"][0]["name"] for p in kept) == ["from_repo", "from_root"]
+    assert not repo.exists() and not env["expressions"].exists()
 
 
 def test_legacy_checkpoint_without_new_fields_still_loads(env: dict) -> None:
@@ -374,7 +503,9 @@ def test_resume_drops_checkpoint_survivors_the_probe_now_rejects(
     workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
     loop, survivors, evaluated = mining.load_state("unit")
     leaky = f"z({GOOD})"  # a survivor of an older run, saved before the probe rejected z() as look-ahead
-    mining.save_state("unit", loop, [survivors[0], replace(survivors[0], expression=leaky)], evaluated)
+    saved = _cfg(market)
+    workflow._prepare_config(saved)  # noqa: SLF001 - resume refuses a checkpoint that records no windows
+    mining.save_state("unit", loop, [survivors[0], replace(survivors[0], expression=leaky)], evaluated, saved)
 
     selected = workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=True)
 
@@ -397,9 +528,19 @@ def test_frozen_selection_passes_or_fails_as_a_whole_and_memory_keeps_search_per
     store.save()
     monkeypatch.setenv("FAKE_AGENT_PLAN", json.dumps({"1": [GOOD, FLIP], "repair": REPAIR}))
     wdir = env["state"] / "workflow"
+    ledger = env["tmp"] / "artifacts" / "factor_lab" / "holdout_looks.jsonl"
+    real_audit, rows_at_audit = holdout_audit.audit_factors, []
+
+    def audit(*args, **kwargs):  # the look is on record before the first REAL_TEST3 row is read
+        rows_at_audit.append(len(ledger.read_text().splitlines()))
+        return real_audit(*args, **kwargs)
+
+    monkeypatch.setattr(holdout_audit, "audit_factors", audit)
 
     with pytest.raises(RuntimeError, match="factor_audit"):
         workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
+    failed_look = json.loads((env["state"] / "workflow_summary.json").read_text())["holdout_look"]
+    assert (failed_look["look"], failed_look["rows"]) == (1, 1)
 
     ctx = json.loads((env["state"] / "iterations" / "loop_0001" / "context" / "prepare.json").read_text())
     assert "legacy_holdout_leak" not in [a["expression"] for a in ctx["avoid_examples"]]
@@ -409,17 +550,226 @@ def test_frozen_selection_passes_or_fails_as_a_whole_and_memory_keeps_search_per
     assert report["pass_rate"] == 0.5 and report["status"] == "failed"  # 1/2 < 0.7: the whole batch is rejected
     assert not (wdir / "holdout_candidates.json").exists() and not env["expressions"].exists()
     assert [c["detail"]["expression"] for c in _memory(env)["failure_cards"]] == ["legacy_holdout_leak"]
+    # The frozen selection is in memory although REAL_TEST3 rejected it: a card never says what the holdout said.
+    assert sorted(c["expression"] for c in _memory(env)["factor_cards"]) == sorted([GOOD, FLIP])
+    examples_after_failure = agent_miner.memory_examples(FactorMemoryStore(_memory_path(env)), _cfg(market))
 
-    selected = workflow.run_agentic_factor_workflow(_cfg(market, holdout_min_pass_rate=0.5), tag="unit", resume=True)
+    # Resumed with an agent that has no tools: the loops it keeps were still written by the unsandboxed one.
+    selected = workflow.run_agentic_factor_workflow(
+        _cfg(market, holdout_min_pass_rate=0.5, agent="openai", allow_unsandboxed_agent=False), tag="unit", resume=True)
 
     order = [c.expression for c in selected]
     assert sorted(order) == sorted([GOOD, FLIP])  # FLIP failed on its own and is still kept
     assert [c["expression"] for c in json.loads((wdir / "holdout_candidates.json").read_text())["survivors"]] == order
-    assert [r["expression"] for r in json.loads(env["expressions"].read_text())["expressions"]] == order
+    export = json.loads(env["expressions"].read_text())
+    assert [r["expression"] for r in export["expressions"]] == order
+    # Same window, same frozen selection, a looser pass rate: a second distinct look, and it is on the record.
+    summary = json.loads((env["state"] / "workflow_summary.json").read_text())
+    assert rows_at_audit == [1, 2] and (summary["holdout_look"]["look"], summary["holdout_look"]["rows"]) == (2, 2)
+    assert (summary["agent"], summary["agent_sandboxed"], export["agent_sandboxed"]) == ("openai", False, False)
+    assert export["holdout_look"] == summary["holdout_look"] != failed_look
+    assert "set #2 tried on this window, 2 holdout run(s)" in (env["state"] / "workflow_summary.md").read_text()
     memory = _memory(env)
-    assert sorted(c["expression"] for c in memory["factor_cards"] if c["gate_pass"]) == sorted(order)
-    assert all("holdout_ic" not in c["metrics"] for c in memory["factor_cards"])
+    assert sorted(c["expression"] for c in memory["factor_cards"]) == sorted(order)
+    assert {c["search_cut"] for c in memory["factor_cards"]} == {summary["pre_holdout_cut"]}
+    assert all("gate_pass" not in c and "holdout_ic" not in c["metrics"] for c in memory["factor_cards"])
+    assert agent_miner.memory_examples(FactorMemoryStore(_memory_path(env)), _cfg(market)) == examples_after_failure
     assert [c["detail"]["expression"] for c in memory["failure_cards"]] == ["legacy_holdout_leak"]
+
+
+def test_no_resume_moves_older_loops_aside_and_the_unsandboxed_mark_outlives_it(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workflow.run_agentic_factor_workflow(_cfg(market, rounds=2), tag="unit", resume=False)  # opencode writes loops 1-2
+    claude = env["bin"] / "claude"
+    claude.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")  # a sandboxed agent that dies at once
+    claude.chmod(0o755)
+    sandboxed = {"agent": "claude", "allow_unsandboxed_agent": False, "rounds": 2}
+    with pytest.raises(RuntimeError, match="claude CLI failed"):  # --no-resume, stopped before loop 1 is saved
+        workflow.run_agentic_factor_workflow(_cfg(market, **sandboxed), tag="unit", resume=False)
+
+    # opencode's checkpoint and loops were moved aside, not deleted, so no later resume can pick them up.
+    old = env["state"] / "superseded"
+    assert len(list(old.glob("*/latest.json"))) == 1 and len(list(old.glob("*/iterations/loop_0002/candidates.json"))) == 1
+    assert not (env["state"] / "latest.json").exists()
+    turns = []
+
+    def claude_turn(agent, ldir, prompt, cfg, *, run_id):
+        turns.append(run_id)
+        return json.dumps({"candidates": [{"name": "g", "expression": GOOD}]})
+
+    monkeypatch.setattr(agent_miner, "run_agent", claude_turn)
+    workflow.run_agentic_factor_workflow(_cfg(market, **sandboxed), tag="unit", resume=True)
+
+    assert turns == ["unit_loop0001", "unit_loop0002"]  # claude ran both loops: nothing of opencode's was reused
+    # The mark is per tag, --no-resume included: this result is still not recorded as a sandboxed one.
+    summary = json.loads((env["state"] / "workflow_summary.json").read_text())
+    assert (summary["agent"], summary["agent_sandboxed"]) == ("claude", False)
+    assert json.loads(env["expressions"].read_text())["agent_sandboxed"] is False
+
+
+def test_resume_refuses_a_checkpoint_the_legacy_loop_wrote(env: dict, market: dict) -> None:
+    # A --legacy-loop run of the same tag, windows and data: by default it scores survivors on an OOS window that
+    # covers REAL_TEST3.
+    legacy = _cfg(market)
+    workflow._prepare_config(legacy)  # noqa: SLF001
+    legacy.workflow_mode, legacy.eval_mode = False, "legacy"
+    mining.save_state("unit", 1, [mining.CandidateRecord(expression=GOOD, origin="legacy", oos_ic=0.5)], {GOOD}, legacy)
+
+    with pytest.raises(ValueError, match=r"other or unrecorded workflow_mode than this run.*--no-resume"):
+        workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=True)
+
+    assert not _calls(env["log"]) and (env["state"] / "latest.json").exists()  # refused before any work
+
+
+def test_resume_refuses_a_checkpoint_written_under_other_windows(env: dict, market: dict) -> None:
+    workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
+    calls = len(_calls(env["log"]))
+    # Every window moved earlier: the first run's VAL3 now lies inside this run's REAL_TEST3.
+    earlier = {"train3": ("2023-12-01", "2024-01-10"), "val3": ("2024-01-10", "2024-02-20"),
+               "val_windows": (("2024-01-10", "2024-02-20"),), "real_test3": ("2024-02-20", "2024-05-20")}
+
+    with pytest.raises(ValueError, match=r"real_test3, train3, val3, val_windows .*--no-resume"):
+        workflow.run_agentic_factor_workflow(_cfg(market, rounds=2, **earlier), tag="unit", resume=True)
+
+    assert len(_calls(env["log"])) == calls and env["expressions"].exists()  # refused before any work
+
+
+def test_prepare_json_from_before_the_mark_counts_as_unsandboxed(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wdir = env["state"] / "workflow"
+    wdir.mkdir(parents=True)
+    # Written before `agent_sandboxed` existed: it names the last agent only, not the ones that wrote earlier loops.
+    (wdir / "prepare.json").write_text(json.dumps({"tag": "unit", "agent": "claude"}), encoding="utf-8")
+
+    def interrupted(*_, **__):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(agent_miner, "run_agent", interrupted)  # stop once prepare.json is written
+    with pytest.raises(KeyboardInterrupt):
+        workflow.run_agentic_factor_workflow(_cfg(market, agent="openai", allow_unsandboxed_agent=False), tag="unit")
+
+    assert json.loads((wdir / "prepare.json").read_text())["agent_sandboxed"] is False
+
+
+def test_holdout_look_ledger_counts_distinct_fingerprints_per_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path))
+    up = mining.CandidateRecord(expression="close", origin="t", raw_ic=0.1, neutralized_ic=0.1, oos_ic=0.1)
+    down = mining.CandidateRecord(expression="close", origin="t", raw_ic=-0.1, neutralized_ic=-0.1, oos_ic=-0.1)
+    cfg = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"))
+
+    def look(tag, cfg, selected, pairs=("BTC/USDT", "ETH/USDT")):
+        out = workflow._record_holdout_look(tag, cfg, selected, pairs)  # noqa: SLF001
+        return out["look"], out["rows"]
+
+    assert look("a", cfg, [up]) == (1, 1)
+    assert look("a", cfg, [up]) == (1, 2)  # the same look again: one more row, no new fingerprint
+    assert look("b", cfg, [up]) == (1, 3)  # a new tag does not reset the count for the window
+    assert look("b", cfg, [down]) == (2, 4)  # same expression, opposite direction
+    loose = mining.MiningConfig(real_test3=("2024-03-25 00:00", "2024-05-20"), lean_gate_min_trades=1)
+    assert look("b", loose, [down]) == (3, 5)  # a changed gate threshold; the window is the same instant
+    changes = ({"lean_gate_rank_top_k": 7}, {"timeframe": "4h"}, {"purify_exposures": "market"},
+               {"pair_reference": "ETH/USDT"}, {"llm_min_feature_coverage": 0.9})
+    for n, other in enumerate(changes, start=1):
+        changed = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"), lean_gate_min_trades=1, **other)
+        assert look("b", changed, [down]) == (3 + n, 5 + n), other  # another portfolio, data or audit: a new look
+    assert look("b", loose, [down], pairs=("BTC/USDT",)) == (9, 11)  # other pairs read
+    # The same verdict inputs from another machine or with the pairs listed in another order: not a new look.
+    elsewhere = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"), lean_gate_min_trades=1,
+                                    lean_gate_bin="/opt/lean/bin/lean", lean_gate_timeout=600, lean_gate_data_root="/x")
+    assert look("b", elsewhere, [down], pairs=("ETH/USDT", "BTC/USDT")) == (9, 12)
+
+    def two(agree: int) -> list:
+        return [replace(down, sign_agree=agree), replace(down, expression="open", sign_agree=5)]
+
+    assert look("b", loose, two(5)) == (10, 13)
+    assert look("b", loose, two(9)) == (11, 14)  # same expressions and IC signs, other weights in the gate
+    monkeypatch.setenv("RP_DAILY_LOSS_LIMIT", "0.01")
+    assert look("b", loose, two(9)) == (12, 15)  # an RP_* variable changes the gate's risk settings
+    assert look("c", mining.MiningConfig(real_test3=("2024-06-01", "2024-07-01")), [up]) == (1, 1)  # another window
+
+    rows = [json.loads(line) for line in (tmp_path / "factor_lab" / "holdout_looks.jsonl").read_text().splitlines()]
+    assert [r["tag"] for r in rows] == ["a", "a"] + ["b"] * 13 + ["c"]  # append-only, in order
+    assert all(set(r) == {"at", "tag", "real_test3", "fingerprint"} and r["at"].endswith("Z") for r in rows)
+    assert rows[0]["real_test3"] == rows[4]["real_test3"] == ["2024-03-25T00:00:00+00:00", "2024-05-20T00:00:00+00:00"]
+
+
+EARLY_CUT = "2024-01-01 00:00:00+00:00"  # before the default REAL_TEST3, so the cards below may reach the prompt
+
+
+def test_prompt_uses_only_cards_whose_data_ends_by_this_runs_cut(tmp_path: Path) -> None:
+    from agent_market.factor_memory import FactorMemoryStore
+
+    cfg = mining.MiningConfig(timeframe="4h", real_test3=("2024-03-25", "2024-05-20"))  # cut: 2024-03-25 00:00 UTC
+    cuts = {"earlier": EARLY_CUT, "equal": "2024-03-25 00:00:00+00:00", "later": "2024-03-25 04:00:00+00:00",
+            "unrecorded": None}
+    store = FactorMemoryStore(tmp_path / "memory.json")
+    store.merge_payload({
+        "factor_cards": [{"card_id": f"t:{k}", "name": k, "expression": f"f_{k}", "timeframe": "4h",
+                          "universe": ["BTC/USDT"], "target_col": "y", "metrics": {"weighted_score": 0.1},
+                          **({"search_cut": c} if c else {})} for k, c in cuts.items()],
+        "failure_cards": [{"failure_id": f"mining:{k}", "timeframe": "4h", **({"search_cut": c} if c else {}),
+                           "detail": {"expression": f"x_{k}", "stage": "mining", "timeframe": "4h",
+                                      "reasons": ["low_neutralized_ic"]}} for k, c in cuts.items()],
+    })
+
+    memory = agent_miner.memory_examples(store, cfg)
+
+    assert sorted(c["expression"] for c in memory["factor_cards"]) == ["f_earlier", "f_equal"]
+    assert sorted(a["expression"] for a in memory["avoid_examples"]) == ["x_earlier", "x_equal"]
+    assert len(store.factor_cards) == len(store.failure_cards) == 4  # left out of the prompt, kept in the store
+
+
+def test_avoid_examples_are_the_most_recent_failures(tmp_path: Path) -> None:
+    from agent_market.factor_memory import FactorMemoryStore
+
+    def card(i: int, at: str) -> dict:
+        return {"failure_id": f"mining:{i}", "timeframe": "4h", "generated_at": at, "search_cut": EARLY_CUT,
+                "detail": {"expression": f"e{i}", "stage": "mining", "timeframe": "4h", "reasons": ["low_neutralized_ic"]}}
+
+    store = FactorMemoryStore(tmp_path / "memory.json")
+    store.merge_payload({"failure_cards": [card(i, f"2026-01-{i + 1:02d}T00:00:00Z") for i in range(12)]})
+    store.merge_payload({"failure_cards": [card(0, "2026-02-01T00:00:00Z")]})  # rejected again: same slot, new date
+
+    avoid = agent_miner.memory_examples(store, mining.MiningConfig(timeframe="4h"))["avoid_examples"]
+
+    assert [a["expression"] for a in avoid] == ["e0", *(f"e{i}" for i in range(11, 2, -1))]  # e1 and e2 are the oldest
+
+
+def test_prompt_is_the_same_whatever_real_test3_wrote_on_the_cards(tmp_path: Path) -> None:
+    from agent_market.factor_memory import FactorMemoryStore
+
+    cfg = mining.MiningConfig(timeframe="4h")
+
+    def prompt(holdout: dict) -> tuple:
+        """Three 4h cards with TRAIN3 + VAL3 scores 0.3 / 0.2 / 0.1, plus whatever REAL_TEST3 left on each."""
+        store = FactorMemoryStore(tmp_path / "memory.json")  # never saved: each call starts empty
+        store.merge_payload({"factor_cards": [
+            {"card_id": f"t:{i}", "name": f"f{i}", "expression": f"e{i}", "hypothesis": "h", "timeframe": tf,
+             "universe": ["BTC/USDT:USDT"], "target_col": "y", "run_id": "t", "category_tags": ["momentum"],
+             "search_cut": EARLY_CUT, **holdout.get(i, {}), "metrics": {"weighted_score": 0.3 - i / 10, "oos_ic": 0.03, "neutralized_ic": 0.02,
+                                               "exposure_r2": 0.1, **holdout.get(i, {}).get("metrics", {})}}
+            for i, tf in enumerate(["4h", "4h", "4h", "1h"])]})
+        ctx = agent_miner.write_context(
+            tmp_path / "loop", tag="t", loop=1, cfg=cfg, panel_path=tmp_path / "panel.feather", panel_max_date="2024-03-01",
+            cut="2024-03-20", allowed_columns=[], feature_stats={}, usable_features=[], survivors=[],
+            memory=agent_miner.memory_examples(store, cfg), rejection_stats={})
+        return (ctx["factor_cards"], (tmp_path / "loop" / "prompt.md").read_text(),
+                (tmp_path / "loop" / "context" / "prepare.json").read_text())
+
+    passed_first = prompt({0: {"gate_pass": True, "pareto": True, "metrics": {"holdout_ic": 0.4, "blind_ic": 0.4}}})
+    passed_last = prompt({1: {"gate_pass": True, "holdout_turnover": 0.2},
+                          2: {"gate_pass": True, "metrics": {"holdout_ic": 0.9, "holdout_exposure_r2": 0.0}}})
+
+    assert passed_first == passed_last == prompt({})
+    cards = passed_first[0]
+    assert [c["expression"] for c in cards] == ["e0", "e1", "e2"]  # best TRAIN3 + VAL3 score first; the 1h card is out
+    assert {k for c in cards for k in [*c, *c["metrics"]]} == {
+        "card_id", "name", "expression", "hypothesis", "timeframe", "universe", "category_tags", "metrics",
+        "weighted_score", "oos_ic", "neutralized_ic", "exposure_r2"}
 
 
 def test_openai_reply_json_skips_prose_braces(tmp_path: Path) -> None:
@@ -431,27 +781,28 @@ def test_openai_reply_json_skips_prose_braces(tmp_path: Path) -> None:
     assert [r["expression"] for r in rows] == [GOOD]
 
 
-def test_auto_agent_falls_back_to_hermes_when_opencode_has_no_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    for name in ("opencode", "hermes"):
+def test_unsandboxed_agents_need_the_flag_and_auto_means_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def resolve(**cfg) -> str:
+        return agent_miner.resolve_agent(mining.MiningConfig(agent_model="p/m", **cfg))
+
+    def install(name: str) -> None:
         (tmp_path / name).write_text("#!/bin/sh\n", encoding="utf-8")
         (tmp_path / name).chmod(0o755)
+
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setattr(agent_miner, "_opencode_cli_env", lambda: {})  # no OPENCODE_MODEL from .env either
-    assert agent_miner.resolve_agent(mining.MiningConfig(agent="auto")) == "hermes"
-    assert agent_miner.resolve_agent(mining.MiningConfig(agent="auto", agent_model="p/m")) == "opencode"
-
-
-def test_claude_agent_is_explicit_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("PATH", str(tmp_path))
+    for name in ("opencode", "hermes"):
+        install(name)
+        with pytest.raises(RuntimeError, match="--allow-unsandboxed-agent"):
+            resolve(agent=name)
+        assert resolve(agent=name, allow_unsandboxed_agent=True) == name
+    for allow in (False, True):  # auto never falls back to an agent without a sandbox, flag or no flag
+        with pytest.raises(RuntimeError, match="(?s)--agent openai.*--allow-unsandboxed-agent.*--legacy-loop"):
+            resolve(agent="auto", allow_unsandboxed_agent=allow)
     with pytest.raises(RuntimeError, match="`claude` on PATH"):
-        agent_miner.resolve_agent(mining.MiningConfig(agent="claude"))
-    (tmp_path / "claude").write_text("#!/bin/sh\n", encoding="utf-8")
-    (tmp_path / "claude").chmod(0o755)
-    assert agent_miner.resolve_agent(mining.MiningConfig(agent="claude")) == "claude"
-    with pytest.raises(RuntimeError, match="--agent claude"):  # auto never spends Claude quota silently
-        agent_miner.resolve_agent(mining.MiningConfig(agent="auto"))
+        resolve(agent="claude")
+    install("claude")
+    assert resolve(agent="claude") == resolve(agent="auto") == resolve(agent="auto", allow_unsandboxed_agent=True) == "claude"
 
 
 def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -514,7 +865,6 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
         agent="claude",
         tag="tmax",
         cfg=cfg,
-        resume=False,
         panel=p_df,
         prepared={
             "panel_path": p_file,
