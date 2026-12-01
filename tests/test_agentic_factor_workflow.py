@@ -16,8 +16,9 @@ import pytest
 from fmz_fake import FakeFmz, bars_from_panel
 
 from agent_market.factor_hub import db as hub_db
-from agent_market.factor_lab import agent_miner, agent_probe, holdout_audit, mining, workflow
+from agent_market.factor_lab import agent_miner, agent_probe, factor_pnl, holdout_audit, mining, workflow
 from agent_market.factor_lab.fmz_basket import backtest as fmz_backtest
+from agent_market.factor_lab.rank_portfolio import _candidate_from_row, select_factor_records
 
 # 24 pairs: the per-date exposure regression has 11 regressors, so 12 pairs would leave ~1 dof and
 # strip most of any factor's IC (residual_ic_ratio < the rank portfolio's 0.8 selection gate).
@@ -266,6 +267,8 @@ def _assert_published(env: dict) -> None:
     assert {"hypothesis", "orthogonality_claim", "train_ic", "oos_ic", "val_ic", "holdout_ic", "neutralized_ic",
             "exposure_r2", "turnover", "primary_family", "sign_agree", "origin"} <= set(exported[0])
     assert exported[0]["origin"].startswith("agent:") and exported[0]["holdout_ic"] > 0.1
+    frozen = json.loads((wdir / "holdout_candidates.json").read_text())["survivors"][0]["frozen_direction"]
+    assert exported[0]["frozen_direction"] == row["direction"] == frozen == 1.0
 
     memory = _memory(env)
     assert [c["expression"] for c in memory["factor_cards"] if c["gate_pass"]] == [GOOD]
@@ -724,6 +727,32 @@ def test_mine_export_refuses_the_gated_path_for_an_agentic_tag(
     (mining.state_dir("unit_diverse") / "workflow").mkdir()
     with pytest.raises(RuntimeError, match="tag `unit_diverse` was mined by the agentic workflow.*tag `unit` collides"):
         mining.export_top("unit", diverse=True)
+
+
+def test_audit_ledger_gate_and_export_read_the_one_frozen_direction(env: dict, market: dict) -> None:
+    cfg = _cfg(market)
+    workflow._prepare_config(cfg)  # noqa: SLF001
+    big, _ = mining.build_big(timeframe="4h", label_bars=3, data_dir=cfg.data_dir, data_venue="okx",
+                              pairs=cfg.pairs, cache_dir=cfg.cache_dir)
+
+    def split() -> mining.CandidateRecord:  # the raw and the neutralized validation IC disagree on the sign
+        return mining.CandidateRecord(expression=GOOD, origin="unit", raw_ic=0.3, neutralized_ic=-0.02, oos_ic=-0.02,
+                                      residual_ic_ratio=1.0, sign_agree=10)
+
+    def directions(cand: mining.CandidateRecord) -> list:
+        audit = holdout_audit.audit_factors(big, [cand], cfg, out_dir=env["tmp"], base_feats=["noise_a"])
+        return [audit["factors"][0]["direction"],
+                factor_pnl.factors_from_candidates([cand])[0].direction,  # the dollar ledger and the FMZ gate
+                select_factor_records([cand])[0][0].direction]  # rank-export
+
+    cand = split()
+    holdout_audit.freeze_directions([cand])
+    assert cand.frozen_direction == 1.0  # the series every consumer trades is the raw expression
+    assert directions(cand) == [1.0, 1.0, 1.0]
+    row = {**mining._candidate_export_row(cand, 0), "frozen_direction": cand.frozen_direction}  # noqa: SLF001
+    assert directions(_candidate_from_row(row)) == [1.0, 1.0, 1.0]  # and survives the export file
+    # a row saved before the selection carried a direction: every reader falls back to the same rule
+    assert directions(split()) == [-1.0, -1.0, -1.0]
 
 
 def test_holdout_lift_check_fails_when_no_random_expression_evaluates(env: dict, market: dict) -> None:

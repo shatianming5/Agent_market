@@ -19,7 +19,7 @@ from .rank_portfolio_models import (  # noqa: F401
     _normalize_pair, _parse_pair_list, snap_funding_timestamp,
 )
 from .rank_portfolio_selection import (  # noqa: F401
-    _candidate_from_row, load_candidates, _ic_for_direction, _residual_ratio, _factor_score,
+    _candidate_from_row, load_candidates, _ic_for_direction, factor_direction, _residual_ratio, _factor_score,
     _passes_factor_gates, _rank_corr_from_cache, _greedy_select, select_factor_records,
     _mining_config_from_tag, _mining_config_from_candidate_state, _candidate_state_manifest,
     _resolve_rank_pair_universe, build_rank_cache_for_selection,

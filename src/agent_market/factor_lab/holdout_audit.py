@@ -21,6 +21,7 @@ from . import fitness as F
 from . import fmz_gate, mining, validation
 from .mining_state import CandidateRecord, MiningConfig
 from .purification import residual_exposure_r2
+from .rank_portfolio_selection import factor_direction
 from .timeframes import timeframe_minutes
 
 LABEL_COLUMNS = ("__fwd_ret__", "__fwd_raw__", "__fwd_ref__")
@@ -76,6 +77,13 @@ def _cut_panel(big: pd.DataFrame, cut: pd.Timestamp, label_period: int) -> pd.Da
             out.loc[leaks.loc[keep], col] = np.nan
     out.attrs = {}
     return out.reset_index(drop=True)
+
+
+def freeze_directions(candidates: Sequence[CandidateRecord]) -> None:
+    """Fix each selected factor's direction before anything prices it: the sign of the raw expression's
+    validation IC, since the raw expression is the series the audit, the ledger, the gate and live all use."""
+    for cand in candidates:
+        cand.frozen_direction = float(np.sign(cand.raw_ic or cand.oos_ic) or 1.0)
 
 
 def _long_short(hold: pd.DataFrame, factor: pd.Series, direction: float) -> Dict[str, float]:
@@ -138,7 +146,7 @@ def audit_factors(
     for cand, row in zip(candidates, exprs):
         versions = mining.factor_versions(big, cand.expression, cfg)
         raw = versions["raw"].loc[mask]
-        direction = float(np.sign(cand.raw_ic or cand.oos_ic) or 1.0)
+        direction = factor_direction(cand)
         per = val["per_factor"].get(row["name"], {})
         holdout_ic = float(per.get("full", float("nan")))
         holdout_ic = holdout_ic if np.isfinite(holdout_ic) else 0.0

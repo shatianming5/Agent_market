@@ -23,7 +23,7 @@ from agent_market import paths as repo_paths
 
 from .rank_portfolio import (
     DEFAULT_FUNDING_8H, DEFAULT_TAG, RISK_PROFILE_AGGRESSIVE, AccountRiskController, RiskConfig, SelectedFactor,
-    _candidate_state_manifest, _coerce_utc_timestamp, _eval_expression_by_pair, _factor_score, _ic_for_direction,
+    _candidate_state_manifest, _coerce_utc_timestamp, _eval_expression_by_pair, _factor_score, factor_direction,
     _load_funding_panel, _resolve_rank_pair_universe, _settlements, _warmup_start_for_rank_signals, _xs_z,
     add_risk_columns,
     build_rank_signals, load_candidates, load_feature_panel, load_venue_ohlcv,
@@ -243,7 +243,7 @@ def factors_from_candidates(candidates: Sequence[Any]) -> List[SelectedFactor]:
     weights = scores / total if total > 0 else np.full(scores.shape, 1.0 / max(len(scores), 1))
     return [
         SelectedFactor(
-            name=f"f{i + 1:03d}", expression=c.expression, direction=float(np.sign(_ic_for_direction(c)) or 1.0),
+            name=f"f{i + 1:03d}", expression=c.expression, direction=factor_direction(c),
             weight=float(w), ensemble_score=float(s), neutralized_ic=float(getattr(c, "neutralized_ic", 0.0) or 0.0),
             oos_ic=float(getattr(c, "oos_ic", 0.0) or 0.0),
             residual_ic_ratio=float(getattr(c, "residual_ic_ratio", 0.0) or 0.0),

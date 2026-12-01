@@ -255,6 +255,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
             survivors, rank_cache, n=int(cfg.export_n), corr_gate=float(cfg.export_corr_gate), score_mode="portfolio",
             family_max=mining._family_limit_for_top_n(int(cfg.max_same_family_in_top40), int(cfg.export_n)),  # noqa: SLF001
         )
+        holdout_audit.freeze_directions(selected)  # the VAL3 pruning ledger below already trades it
     val_pnl: Dict[str, Any] = {}
     if cfg.prune_vampire_factors and len(selected) > 1:
         selected, val_pnl = _prune_vampires(panel, selected, cfg, wdir, tag)
@@ -306,6 +307,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
             **mining._candidate_export_row(cand, i),  # noqa: SLF001
             "hypothesis": cand.hypothesis, "orthogonality_claim": cand.orthogonality_claim,
             "val_ic": cand.oos_ic, "holdout_ic": cand.holdout_ic, "turnover": cand.turnover,
+            "frozen_direction": cand.frozen_direction,
             "holdout_turnover": audit_row["turnover"], "holdout_exposure_r2": audit_row["exposure_r2"],
             **_holdout_dollars(pnl_by_expr[cand.expression]),
         })
