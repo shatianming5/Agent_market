@@ -167,6 +167,28 @@ def test_funding_settles_once_per_8h_boundary_for_any_bar_size() -> None:
     assert factor_pnl._settlements(None, ts("2024-01-02")) == []
 
 
+@pytest.mark.parametrize("freq, timeframe, n", [("15min", "15m", 200), ("1D", "1d", 6)])
+def test_research_backtest_charges_each_settlement_once(monkeypatch: pytest.MonkeyPatch, freq, timeframe, n) -> None:
+    """A constant long pays every 8h settlement once on any bar size, at the panel's rate for that instant."""
+    from agent_market.factor_lab import rank_portfolio
+
+    dates = pd.date_range("2024-01-01", periods=n, freq=freq, tz="UTC")
+    signals = pd.DataFrame({"date": dates, "pair": "AAA/USDT", "open": 100.0, "close": 100.0, "high": 100.0,
+                            "low": 100.0, "rp_target_weight": 0.5, "rp_leverage": 1.0, "rp_stop_pct": 0.02,
+                            "rp_liq_distance": 0.15})
+    instants = pd.date_range(dates[0], dates[-1], freq="8h")[1:]  # the first bar holds nothing yet
+    panel = {("AAA/USDT", t): 0.0001 * (k + 1) for k, t in enumerate(instants)}
+    monkeypatch.setattr(rank_portfolio, "_load_funding_panel", lambda pairs: panel)
+    cfg = RiskConfig(timeframe=timeframe, fee_rate=0.0, slippage=0.0)
+
+    research = run_research_backtest(signals, cfg)
+
+    assert research["total_funding_cost"] == pytest.approx(0.5 * sum(panel.values()), rel=1e-12)
+    ledger = factor_pnl.simulate_dollar_ledger(signals, cfg, capital_usd=10_000, min_notional_usd=0,
+                                               funding_panel=panel)
+    assert ledger["end_equity_usd"] / 10_000 == pytest.approx(research["end_equity"], rel=1e-9)
+
+
 def test_stateful_vs_none_stop_and_hysteresis_hold_buffer() -> None:
     from agent_market.factor_lab import rank_portfolio
 

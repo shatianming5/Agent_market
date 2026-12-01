@@ -24,14 +24,14 @@ from agent_market import paths as repo_paths
 from .rank_portfolio import (
     DEFAULT_FUNDING_8H, DEFAULT_TAG, RISK_PROFILE_AGGRESSIVE, AccountRiskController, RiskConfig, SelectedFactor,
     _candidate_state_manifest, _coerce_utc_timestamp, _eval_expression_by_pair, _factor_score, _ic_for_direction,
-    _load_funding_panel, _resolve_rank_pair_universe, _warmup_start_for_rank_signals, _xs_z, add_risk_columns,
+    _load_funding_panel, _resolve_rank_pair_universe, _settlements, _warmup_start_for_rank_signals, _xs_z,
+    add_risk_columns,
     build_rank_signals, load_candidates, load_feature_panel, load_venue_ohlcv,
 )
 from .mining_state import _lean_gate_rank_kwargs
 from .timeframes import manifest_matches_profile, normalize_timeframe
 
 VAMPIRE_VERDICTS = frozenset({"fee_vampire", "loser"})  # pruned by `mine` on VAL3
-FUNDING_STEP = pd.Timedelta(hours=8)  # settlements at 00:00 / 08:00 / 16:00 UTC
 
 
 def _side_returns(df: pd.DataFrame, *, use_stop: bool = True) -> pd.DataFrame:
@@ -55,13 +55,6 @@ def _side_returns(df: pd.DataFrame, *, use_stop: bool = True) -> pd.DataFrame:
         out[f"{side}_liq"] = hit_liq & finite
         out[f"{side}_stop"] = hit_stop & finite
     return out
-
-
-def _settlements(prev: Optional[pd.Timestamp], now: pd.Timestamp) -> List[pd.Timestamp]:
-    """Funding instants in (prev, now]; one per 8h boundary whatever the bar size."""
-    if prev is None:
-        return []
-    return list(pd.date_range(prev.floor("8h") + FUNDING_STEP, now, freq="8h"))
 
 
 def _worst_segment(pnl: np.ndarray) -> float:

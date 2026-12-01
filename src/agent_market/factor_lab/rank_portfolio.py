@@ -247,6 +247,14 @@ def _load_funding_panel(pairs: Iterable[str]) -> Dict[Tuple[str, pd.Timestamp], 
 
 
 DEFAULT_FUNDING_8H: float = DEFAULT_FUNDING_DAILY / 3  # per-8h fallback when feather absent
+FUNDING_STEP = pd.Timedelta(hours=8)  # settlements at 00:00 / 08:00 / 16:00 UTC
+
+
+def _settlements(prev: Optional[pd.Timestamp], now: pd.Timestamp) -> List[pd.Timestamp]:
+    """Funding instants in (prev, now]; one per 8h boundary whatever the bar size."""
+    if prev is None:
+        return []
+    return list(pd.date_range(prev.floor("8h") + FUNDING_STEP, now, freq="8h"))
 
 
 def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, Any]:
@@ -273,6 +281,7 @@ def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, A
 
     controller = AccountRiskController(cfg)
     prev_weights: Dict[str, float] = {}
+    prev_date: Optional[pd.Timestamp] = None
     stopped_sides: Dict[str, int] = {}
     has_rebal = "rp_rebalance" in df.columns
     use_stop = str(getattr(cfg, "stop_mode", "stateful") or "stateful").strip().lower() != "none"
@@ -343,12 +352,12 @@ def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, A
                     stopped_sides[pair] = int(np.sign(weight))
             pnl += abs(weight) * side_ret
 
-        if hasattr(date, "hour") and date.hour in (0, 8, 16):
+        for instant in _settlements(prev_date, date):  # a sub-8h bar has at most one, a 1d bar three
             for pair, w in prev_weights.items():
                 if abs(w) < 1e-9:
                     continue
                 norm = pair.upper().replace(" ", "")
-                fr = funding_panel.get((norm, date), DEFAULT_FUNDING_8H)
+                fr = funding_panel.get((norm, instant), DEFAULT_FUNDING_8H)
                 funding_adj = -w * fr
                 pnl += funding_adj
                 total_funding_paid -= funding_adj
@@ -362,6 +371,7 @@ def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, A
         equity *= max(0.0, 1.0 + net_ret)
         controller.update(date, equity)
         prev_weights = end_weights
+        prev_date = date
         rows.append({
             "date": date,
             "equity": equity,
