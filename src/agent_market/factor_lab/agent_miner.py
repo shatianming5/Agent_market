@@ -102,11 +102,11 @@ def memory_examples(store: FactorMemoryStore, cfg: MiningConfig) -> Dict[str, Li
         return float(value) if isinstance(value, (int, float)) else 0.0
 
     # Only cards from runs whose data ended no later than this run's: another tag's search period can cover this
-    # run's REAL_TEST3. A card without `pre_holdout_cut` (written before it existed) says nothing, so it is left out.
+    # run's REAL_TEST3. A card without `search_cut` (written before it existed) says nothing, so it is left out.
     cut = holdout_audit.pre_holdout_cut(cfg)
 
     def before_cut(card: Mapping[str, Any]) -> bool:
-        return bool(card.get("pre_holdout_cut")) and pd.Timestamp(card["pre_holdout_cut"]) <= cut
+        return bool(card.get("search_cut")) and pd.Timestamp(card["search_cut"]) <= cut
 
     cards = [c for c in store.factor_cards
              if str(c.get("timeframe") or "").strip() == str(cfg.timeframe).strip() and before_cut(c)]

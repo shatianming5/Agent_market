@@ -500,7 +500,7 @@ def test_frozen_selection_passes_or_fails_as_a_whole_and_memory_keeps_search_per
     assert "set #2 tried on this window, 2 holdout run(s)" in (env["state"] / "workflow_summary.md").read_text()
     memory = _memory(env)
     assert sorted(c["expression"] for c in memory["factor_cards"]) == sorted(order)
-    assert {c["pre_holdout_cut"] for c in memory["factor_cards"]} == {summary["pre_holdout_cut"]}
+    assert {c["search_cut"] for c in memory["factor_cards"]} == {summary["pre_holdout_cut"]}
     assert all("gate_pass" not in c and "holdout_ic" not in c["metrics"] for c in memory["factor_cards"])
     assert agent_miner.memory_examples(FactorMemoryStore(_memory_path(env)), _cfg(market)) == examples_after_failure
     assert [c["detail"]["expression"] for c in memory["failure_cards"]] == ["legacy_holdout_leak"]
@@ -617,8 +617,8 @@ def test_prompt_uses_only_cards_whose_data_ends_by_this_runs_cut(tmp_path: Path)
     store.merge_payload({
         "factor_cards": [{"card_id": f"t:{k}", "name": k, "expression": f"f_{k}", "timeframe": "4h",
                           "universe": ["BTC/USDT"], "target_col": "y", "metrics": {"weighted_score": 0.1},
-                          **({"pre_holdout_cut": c} if c else {})} for k, c in cuts.items()],
-        "failure_cards": [{"failure_id": f"mining:{k}", "timeframe": "4h", **({"pre_holdout_cut": c} if c else {}),
+                          **({"search_cut": c} if c else {})} for k, c in cuts.items()],
+        "failure_cards": [{"failure_id": f"mining:{k}", "timeframe": "4h", **({"search_cut": c} if c else {}),
                            "detail": {"expression": f"x_{k}", "stage": "mining", "timeframe": "4h",
                                       "reasons": ["low_neutralized_ic"]}} for k, c in cuts.items()],
     })
@@ -634,7 +634,7 @@ def test_avoid_examples_are_the_most_recent_failures(tmp_path: Path) -> None:
     from agent_market.factor_memory import FactorMemoryStore
 
     def card(i: int, at: str) -> dict:
-        return {"failure_id": f"mining:{i}", "timeframe": "4h", "generated_at": at, "pre_holdout_cut": EARLY_CUT,
+        return {"failure_id": f"mining:{i}", "timeframe": "4h", "generated_at": at, "search_cut": EARLY_CUT,
                 "detail": {"expression": f"e{i}", "stage": "mining", "timeframe": "4h", "reasons": ["low_neutralized_ic"]}}
 
     store = FactorMemoryStore(tmp_path / "memory.json")
@@ -657,7 +657,7 @@ def test_prompt_is_the_same_whatever_real_test3_wrote_on_the_cards(tmp_path: Pat
         store.merge_payload({"factor_cards": [
             {"card_id": f"t:{i}", "name": f"f{i}", "expression": f"e{i}", "hypothesis": "h", "timeframe": tf,
              "universe": ["BTC/USDT:USDT"], "target_col": "y", "run_id": "t", "category_tags": ["momentum"],
-             "pre_holdout_cut": EARLY_CUT, **holdout.get(i, {}), "metrics": {"weighted_score": 0.3 - i / 10, "oos_ic": 0.03, "neutralized_ic": 0.02,
+             "search_cut": EARLY_CUT, **holdout.get(i, {}), "metrics": {"weighted_score": 0.3 - i / 10, "oos_ic": 0.03, "neutralized_ic": 0.02,
                                                "exposure_r2": 0.1, **holdout.get(i, {}).get("metrics", {})}}
             for i, tf in enumerate(["4h", "4h", "4h", "1h"])]})
         ctx = agent_miner.write_context(
@@ -772,7 +772,6 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
         agent="claude",
         tag="tmax",
         cfg=cfg,
-        resume=False,
         panel=p_df,
         prepared={
             "panel_path": p_file,

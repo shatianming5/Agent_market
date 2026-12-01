@@ -87,7 +87,7 @@ def _failure_card(tag: str, cfg: MiningConfig, pairs: Sequence[str], *, expressi
                                 if k in metrics}},
         "repair_recipe": dict(metrics.get("repair_hints") or agent_probe.repair_hints(reasons, metrics)),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "pre_holdout_cut": str(holdout_audit.pre_holdout_cut(cfg)),  # the run saw no data from this instant on
+        "search_cut": str(holdout_audit.pre_holdout_cut(cfg)),  # the run saw no data from this instant on
     }
 
 
@@ -387,7 +387,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
              "hypothesis": cand.hypothesis, "timeframe": cfg.timeframe, "universe": pairs, "target_col": TARGET_COL,
              "metrics": {"weighted_score": row["fitness"], "oos_ic": row["oos_ic"],  # TRAIN3 + VAL3 metrics only
                          "neutralized_ic": row["neutralized_ic"], "exposure_r2": row["exposure_r2"]},
-             "run_id": tag, "category_tags": list(row["family_tags"]), "pre_holdout_cut": cut}
+             "run_id": tag, "category_tags": list(row["family_tags"]), "search_cut": cut}
             for cand, row in ((c, mining._candidate_export_row(c, i)) for i, c in enumerate(selected))  # noqa: SLF001
         ]})
         store.save()
