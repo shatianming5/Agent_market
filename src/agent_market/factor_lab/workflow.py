@@ -217,7 +217,8 @@ def _record_holdout_look(tag: str, cfg: MiningConfig, selected: Sequence[Candida
             # The three search-period IC signs fix every direction rule the audit applies.
             "selection": [[c.expression, sign(c.raw_ic), sign(c.neutralized_ic), sign(c.oos_ic)] for c in selected],
             # What the gate replays: its factors' directions and weights (from |IC|, sign_agree, residual ratio and
-            # fitness) under its risk settings, which are the lean_gate_* portfolio fields plus any RP_* variable.
+            # fitness) under its risk settings, which are the lean_gate_* portfolio fields plus the RP_* variables
+            # those fields do not override.
             "gate_factors": [[f.expression, f.direction, round(f.weight, 12)]
                              for f in factor_pnl.factors_from_candidates(selected)],
             "config": {**{k: getattr(cfg, k) for k in LOOK_FIELDS}, "pairs": sorted(pairs),
