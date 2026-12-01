@@ -280,7 +280,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         pair_reference=cfg.pair_reference, data_dir=cfg.data_dir, data_venue=cfg.data_venue, pairs=cfg.pairs,
         cache_dir=cfg.cache_dir, no_cache=cfg.no_cache,
     )
-    panel_path = wdir / "pre_holdout_panel.feather"
+    panel_path = agent_probe.run_panel_path(root)
     holdout_audit.pre_holdout_panel(big, cfg).to_feather(panel_path)
     panel = agent_probe.load_panel(panel_path)  # identical bytes to what the agent's probe reads
     feature_stats = mining._feature_quality_stats(panel, base_cols)  # noqa: SLF001

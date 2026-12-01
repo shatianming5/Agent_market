@@ -181,19 +181,50 @@ def test_window_overlap_and_missing_agent_fail_before_any_data_work(
 
 # B2 --------------------------------------------------------------------------------------------
 
-def test_agent_probe_cli_scores_on_pre_holdout_panel_only(env: dict, market: dict) -> None:
+def _probe_run(env: dict, market: dict) -> tuple:
+    """A run directory as the prepare stage leaves it: the pre-holdout panel and one loop context."""
+    from dataclasses import asdict
+
     cfg = _cfg(market)
     workflow._prepare_config(cfg)  # noqa: SLF001
     big, base_cols = mining.build_big(timeframe="4h", label_bars=3, data_dir=cfg.data_dir, data_venue="okx",
                                       pairs=cfg.pairs, cache_dir=cfg.cache_dir)
-    panel_path = env["tmp"] / "panel.feather"
+    panel_path = env["tmp"] / "run" / "workflow" / "pre_holdout_panel.feather"
+    panel_path.parent.mkdir(parents=True)
     holdout_audit.pre_holdout_panel(big, cfg).to_feather(panel_path)
-    stats = mining._feature_quality_stats(big, base_cols)  # noqa: SLF001
-    from dataclasses import asdict
+    context = {"config": asdict(cfg), "panel_path": str(panel_path), "pool": [],
+               "allowed_columns": base_cols + ["close"],
+               "feature_stats": mining._feature_quality_stats(big, base_cols)}  # noqa: SLF001
+    ctx = env["tmp"] / "run" / "iterations" / "loop_0001" / "context" / "prepare.json"
+    ctx.parent.mkdir(parents=True)
+    ctx.write_text(json.dumps(context), encoding="utf-8")
+    return cfg, big, ctx, context
 
-    ctx = env["tmp"] / "prepare.json"
-    ctx.write_text(json.dumps({"config": asdict(cfg), "panel_path": str(panel_path), "pool": [],
-                               "allowed_columns": base_cols + ["close"], "feature_stats": stats}), encoding="utf-8")
+
+def test_agent_probe_refuses_a_panel_the_prepare_stage_did_not_write(env: dict, market: dict) -> None:
+    cfg, big, ctx, context = _probe_run(env, market)
+    full = env["tmp"] / "full_panel.feather"  # what a forged context would point at: REAL_TEST3 included
+    big.reset_index(drop=True).to_feather(full)
+    forged = ctx.with_name("forged.json")  # written next to the real context, as an agent could
+    forged.write_text(json.dumps({**context, "panel_path": str(full)}), encoding="utf-8")
+    elsewhere = env["tmp"] / "elsewhere" / "prepare.json"  # a context that belongs to no run
+    elsewhere.parent.mkdir()
+    elsewhere.write_text(forged.read_text(encoding="utf-8"), encoding="utf-8")
+
+    def probe(path: Path) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-m", "agent_market.factor_lab.agent_probe", "--context", str(path),
+                               "--expr", GOOD], capture_output=True, text=True, cwd=env["tmp"])
+
+    for path in (forged, elsewhere):
+        proc = probe(path)
+        assert proc.returncode == 2 and "refusing" in proc.stderr and not proc.stdout, path
+    ok = probe(ctx)
+    assert ok.returncode == 0, ok.stderr
+    assert pd.Timestamp(json.loads(ok.stdout)["panel_max_date"]) < pd.Timestamp(cfg.real_test3[0], tz="UTC")
+
+
+def test_agent_probe_cli_scores_on_pre_holdout_panel_only(env: dict, market: dict) -> None:
+    cfg, _, ctx, _ = _probe_run(env, market)
     proc = subprocess.run(
         [sys.executable, "-m", "agent_market.factor_lab.agent_probe", "--context", str(ctx),
          "--expr", GOOD, "--expr", BAD, "--expr", "missing_col + 1"],
