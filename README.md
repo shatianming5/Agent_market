@@ -70,6 +70,7 @@ python scripts/factor_lab.py rank-backtest --tag exp1 --venue okx --top-k 3 --gr
 python scripts/factor_lab.py factor-pnl --expressions-file user_data/freqai_expressions_exp1.json --timeframe 4h   # 美元账单 + 单因子贡献
 python scripts/factor_lab.py lsr-ranking --sort delta_30m_abs --limit 20        # 去噪 LSR 异动排行榜
 python scripts/factor_lab.py consensus-brake --symbols BTC,ETH,SOL --with-funding-arb  # KOL 大周期风控刹车 + 费率套利扫描
+python scripts/factor_lab.py fmz-basket build --raw-root <raw root>             # FMZ 554997 篮子策略：数据包 + FMZ 源码（pull / backtest 见 docs/features/factor_lab/fmz_basket.md）
 python scripts/factor_lab.py shadow-step --shadow-id okx_4h_shadow --refresh-ohlcv --refresh-lsr --refresh-consensus-brake  # 16 币种 Arm 3 零实盘密钥影子盘推进
 python scripts/factor_lab.py shadow-reconcile --shadow-id okx_4h_shadow --fail-on-drift  # 影子盘虚拟净值 vs factor-pnl 预期对账
 ```
@@ -79,7 +80,7 @@ python scripts/factor_lab.py shadow-reconcile --shadow-id okx_4h_shadow --fail-o
 ## 测试
 
 ```bash
-make test        # tests/ 下 20 个测试文件（factor_lab + factor_hub，共 281 个用例）
+make test        # tests/ 下 21 个测试文件（factor_lab + factor_hub，共 301 个用例）
 make compile     # AST 编译检查
 make cli-help    # factor_lab CLI --help
 ```

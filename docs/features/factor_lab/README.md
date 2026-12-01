@@ -24,6 +24,7 @@ Factor Lab 是 crypto / Freqtrade 研究方向的统一 CLI，覆盖数据下载
 | `lsr-collect` | 批量拉取自选池 LSR 聪明钱/巨鲸快照并幂等追加至 `user_data/data/lsr/*.feather` |
 | `lsr-ranking` | 分页拉取 LSR 异动榜并过滤小分母碎单与非加密/美股永续噪音 |
 | `consensus-brake` | 计算 KOL 大周期共识净敞口风控刹车（`RiskBrakeDecision`）及跨所资金费率套利扫描 |
+| `fmz-basket pull` / `build` / `backtest` | FMZ 策略 554997（山寨永续篮子）：按窗口拉原始数据、构建数据包和 FMZ 源码、跑 4 组 FMZ 云回测并算指标（见 [fmz_basket.md](fmz_basket.md)） |
 | `mine` | 默认：5 阶段 Agentic 因子挖掘 workflow（见下文）；`--legacy-loop`：旧的 IC / 组合 / LLM / LEAN gate 迭代循环 |
 | `mine-export` | 导出挖掘结果 Top-N |
 | `mine-lean-gate` | 对挖掘候选做 LEAN gate |
