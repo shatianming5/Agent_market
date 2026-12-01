@@ -151,3 +151,16 @@ def test_llm_required_stops_when_no_usable_llm_candidate(tmp_path, monkeypatch) 
 
     with pytest.raises(RuntimeError, match="LLM required"):
         mining.mine(cfg, tag="unit_llm_required", resume=False)
+
+
+def test_mine_cli_passes_the_unsandboxed_agent_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts import factor_lab
+
+    captured: list = []
+    monkeypatch.setattr(factor_lab.mining, "mine", lambda cfg, *, tag, resume: captured.append(cfg) or [])
+    parser = factor_lab.build_parser()
+    for flag in ([], ["--allow-unsandboxed-agent"]):
+        args = parser.parse_args(["mine", "--agent", "hermes", *flag])
+        args.func(args)
+
+    assert [(cfg.agent, cfg.allow_unsandboxed_agent) for cfg in captured] == [("hermes", False), ("hermes", True)]

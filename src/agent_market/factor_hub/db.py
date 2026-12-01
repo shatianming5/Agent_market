@@ -395,6 +395,14 @@ def activate_deployment(conn: sqlite3.Connection, deployment_id: int) -> None:
                {"deployment_id": deployment_id, "name": row["name"]})
 
 
+def retire_deployments(conn: sqlite3.Connection, name: str, suffix: str) -> int:
+    """Rename every deployment called ``name`` to ``name + suffix`` and deactivate it; rows are kept as history."""
+    n = conn.execute("UPDATE deployments SET name = name || ?, is_active = 0 WHERE name = ?", (suffix, name)).rowcount
+    if n:
+        _log_event(conn, "deployment.switched", None, {"name": name, "retired_as": name + suffix, "n_deployments": n})
+    return n
+
+
 # ============================================================
 # Event operations
 # ============================================================

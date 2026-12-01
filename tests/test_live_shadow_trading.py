@@ -222,6 +222,20 @@ def test_safety_gate_enforces_dry_run_and_zero_keys(tmp_path: Path) -> None:
         ft_cli._preflight_safe_trade(["trade", "--config", str(bad_key)])  # noqa: SLF001
 
 
+def test_live_fallback_takes_the_direction_rank_export_and_the_gate_use(tmp_path: Path) -> None:
+    split = {"raw_ic": 0.3, "neutralized_ic": -0.02, "oos_ic": -0.02}
+    expr_path = tmp_path / "freqai_expressions_live.json"
+    expr_path.write_text(json.dumps({"expressions": [
+        {"name": "agentic", "expression": "close", "origin": "agent:hermes:loop1", **split},
+        {"name": "frozen", "expression": "open", "origin": "agent:hermes:loop1", "frozen_direction": -1.0, **split},
+        {"name": "legacy", "expression": "volume", "origin": "seed", **split}]}), encoding="utf-8")
+
+    factors, meta = load_live_selected_factors(expressions_file=expr_path)
+
+    assert meta["mode"] == "ic_weighted_expressions"
+    assert {f.name: f.direction for f in factors} == {"agentic": 1.0, "frozen": -1.0, "legacy": -1.0}
+
+
 def test_live_evaluator_enriches_sidecars_without_contaminating_raw_ohlcv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fx = _make_synthetic_fixture(tmp_path, timeframe="1h", n_bars=60)
     monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(fx["udir"]))

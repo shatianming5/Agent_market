@@ -156,7 +156,7 @@ def judge(run: Mapping[str, Any], pack: Mapping[str, Any], thresholds: Mapping[s
 def _replay(cfg: MiningConfig, panel: pd.DataFrame, selected: Sequence[Any], thresholds: Mapping[str, Any],
             out_dir: Path, call: fmz.Call, sleep: Callable[[float], None]) -> Tuple[List[str], Dict[str, Any]]:
     start, end = cfg.real_test3
-    signals, errors, risk_cfg = factor_pnl.mining_window_signals(panel, selected, cfg, start=start, end=end)
+    signals, errors, risk_cfg, warmup = factor_pnl.mining_window_signals(panel, selected, cfg, start=start, end=end)
     if errors:  # the local ledger counts such a factor as zero; here the frozen set must evaluate in full
         raise RuntimeError("factor(s) failed to evaluate on REAL_TEST3: "
                            + "; ".join(f"{e['name']} ({e['error'][:80]})" for e in errors))
@@ -171,6 +171,7 @@ def _replay(cfg: MiningConfig, panel: pd.DataFrame, selected: Sequence[Any], thr
         "fee_pct": exchange["fee_taker"], **numbers, "target_bars": len(pack["targets"]),
         "source_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(), "elapsed_sec": run["wall_sec"],
         "curve": str(out_dir / "portfolio_gate_fmz_curve.json"),
+        "signal_warmup": warmup,  # panel_covers_warmup False: the first bars were scored on too little history
     }
     Path(result["curve"]).write_text(json.dumps({"task_id": run["task_id"], "final_stats": stats,
                                                  "curve_pts": run["curve_pts"]}), encoding="utf-8")

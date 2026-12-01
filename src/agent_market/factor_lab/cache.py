@@ -252,6 +252,9 @@ class FactorLabCache:
                 return None
             payload = json.loads(meta_path.read_text(encoding="utf-8"))
             metrics = dict(payload.get("metrics") or {})
+            if metrics.get("status") == "error":  # left by a run that still cached failures: recompute
+                self._record("eval_misses")
+                return None
             if need_oos_series:
                 npz_path = base.with_suffix(".npz")
                 if not npz_path.exists():
@@ -269,7 +272,7 @@ class FactorLabCache:
             return None
 
     def save_eval(self, key: str, metrics: Dict[str, Any]) -> None:
-        if not self.enabled:
+        if not self.enabled or metrics.get("status") == "error":  # a failure may be transient: never keep it
             return
         try:
             base = self._kind_dir("eval") / key

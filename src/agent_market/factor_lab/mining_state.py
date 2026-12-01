@@ -137,6 +137,7 @@ class MiningConfig:
     hermes_reasoning_effort: str = ""
     hermes_toolsets: str = "terminal,file"
     hermes_yolo: bool = False
+    allow_unsandboxed_agent: bool = False  # opencode / hermes run with terminal + file tools and no sandbox
     max_turns: int = 16
     stale_timeout: float = 300.0
     export_n: int = 30
@@ -184,6 +185,7 @@ class CandidateRecord:
     hypothesis: str = ""
     orthogonality_claim: str = ""
     holdout_ic: float = 0.0
+    frozen_direction: float = 0.0  # +1 / -1 once the selection is frozen (holdout_audit.freeze_directions); 0 = not set
 
 
 FUTURES_LEAN_VENUES = {"okx", "bybit", "binance"}
