@@ -25,7 +25,7 @@ from .rank_portfolio import (
     DEFAULT_FUNDING_8H, DEFAULT_TAG, RISK_PROFILE_AGGRESSIVE, AccountRiskController, RiskConfig, SelectedFactor,
     _candidate_state_manifest, _coerce_utc_timestamp, _eval_expression_by_pair, _factor_score, factor_direction,
     _hold_spans, _load_funding_panel, _resolve_rank_pair_universe, _settlements, _warmup_start_for_rank_signals, _xs_z,
-    add_risk_columns,
+    add_risk_columns, panel_warmup_report,
     build_rank_signals, load_candidates, load_feature_panel, load_venue_ohlcv,
 )
 from .mining_state import _lean_gate_rank_kwargs
@@ -421,10 +421,10 @@ def _mining_window_inputs(panel: pd.DataFrame, candidates: Sequence[Any], cfg: A
 def mining_window_dollars(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
                           ) -> Dict[str, Any]:
     """Ledger for mine's frozen selection on rows of ``panel`` strictly before ``end``, trading from ``start``."""
-    sub, venue, factors, risk_cfg, _ = _mining_window_inputs(panel, candidates, cfg, start=start, end=end)
-    return evaluate_factor_dollars(sub, venue, factors, risk_cfg,
-                                   capital_usd=float(cfg.capital_usd), min_notional_usd=float(cfg.min_notional_usd),
-                                   trading_start=start)
+    sub, venue, factors, risk_cfg, warmup = _mining_window_inputs(panel, candidates, cfg, start=start, end=end)
+    report = evaluate_factor_dollars(sub, venue, factors, risk_cfg, capital_usd=float(cfg.capital_usd),
+                                     min_notional_usd=float(cfg.min_notional_usd), trading_start=start)
+    return {**report, "signal_warmup": warmup}
 
 
 def mining_window_signals(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
@@ -478,14 +478,15 @@ def run_factor_pnl(
         cfg.fee_rate = float(fee_rate)
     if slippage is not None:
         cfg.slippage = float(slippage)
-    load_start, _ = _warmup_start_for_rank_signals(start, cfg, [f.expression for f in factors])
+    load_start, warmup = _warmup_start_for_rank_signals(start, cfg, [f.expression for f in factors])
     feature_panel = load_feature_panel(pairs=pair_list, timeframe=tf, data_venue=feature_venue, start=load_start,
                                        end=end)
     venue_panel = load_venue_ohlcv(venue=venue, timeframe=tf, pairs=pair_list, start=load_start, end=end)
     report = evaluate_factor_dollars(feature_panel, venue_panel, factors, cfg, capital_usd=capital_usd,
                                      min_notional_usd=min_notional_usd, trading_start=start)
     report.update(tag=tag, candidate_source=cand_source, venue=venue, data_venue=feature_venue,
-                  pair_universe=pair_report, risk_config=asdict(cfg))
+                  pair_universe=pair_report, risk_config=asdict(cfg),
+                  signal_warmup=panel_warmup_report(warmup, load_start, feature_panel["date"]))
     target = Path(out_dir) if out_dir else repo_paths.artifacts_root() / "factor_lab" / "factor_pnl" / tag
     report["output"] = str(write_factor_pnl(report, target, title=tag))
     return report

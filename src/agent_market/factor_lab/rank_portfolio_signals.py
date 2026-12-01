@@ -655,6 +655,13 @@ def _warmup_start_for_rank_signals(start: Optional[str], cfg: RiskConfig, expres
     }
 
 
+def panel_warmup_report(warmup: Dict[str, Any], load_start: Optional[str], dates: pd.Series) -> Dict[str, Any]:
+    """``warmup`` plus where the loaded panel starts and whether that reaches back to ``load_start``."""
+    first = pd.to_datetime(dates, utc=True).min()
+    covers = load_start is None or bool(first <= _coerce_utc_timestamp(load_start))
+    return {**warmup, "panel_start": first.isoformat(), "panel_covers_warmup": covers}
+
+
 def build_rank_signals(
     score_frame: pd.DataFrame,
     venue_panel: pd.DataFrame,

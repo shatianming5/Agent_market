@@ -668,6 +668,9 @@ def test_val3_dollar_ledger_prunes_fee_vampire_before_freeze_and_holdout_bill_is
     assert holdout["start"] == WINDOWS["real_test3"][0] and holdout["exprs"] == [GOOD]
     assert holdout["feature_max"] < pd.Timestamp(WINDOWS["real_test3"][1], tz="UTC")
     assert (wdir / "holdout_factor_pnl.json").exists() and (wdir / "holdout_factor_pnl.md").exists()
+    for stem in ("val_factor_pnl", "holdout_factor_pnl"):  # each ledger says whether the panel covers its warm-up
+        warmup = json.loads((wdir / f"{stem}.json").read_text())["signal_warmup"]
+        assert warmup["panel_covers_warmup"] is True and warmup["warmup_bars"] > 0
     exported = json.loads(env["expressions"].read_text())["expressions"]
     assert [r["expression"] for r in exported] == [GOOD]
     assert {"holdout_standalone_net_usd", "holdout_marginal_net_usd", "holdout_gross_usd", "holdout_friction_usd",

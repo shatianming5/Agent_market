@@ -162,7 +162,7 @@ def test_tag_readers_of_an_agentic_checkpoint_take_the_gate_direction(tmp_path: 
     """The checkpoint keeps survivors from before the selection froze a direction; for an agentic survivor
     every --tag reader still takes the sign the gate freezes (the raw IC), and a legacy one keeps its rule."""
     from agent_market.factor_lab import mining
-    from agent_market.factor_lab.rank_portfolio import factor_direction, load_candidates
+    from agent_market.factor_lab.rank_portfolio import factor_direction, load_candidates, rank_export
 
     monkeypatch.setattr(mining, "LAB_STATE", tmp_path / "state")
     split = dict(raw_ic=0.3, neutralized_ic=-0.02, oos_ic=-0.02, sign_agree=10, residual_ic_ratio=1.0)
@@ -187,6 +187,12 @@ def test_tag_readers_of_an_agentic_checkpoint_take_the_gate_direction(tmp_path: 
 
     report = json.loads((out / "factor_pnl.json").read_text())
     assert {r["expression"]: r["direction"] for r in report["factors"]} == {"good_sig": 1.0, "churn_sig": -1.0}
+    # The warm-up report, with whether the panel reaches back over it, travels with factor-pnl and rank-export.
+    assert report["signal_warmup"]["panel_covers_warmup"] is False  # panel starts 01-01, warm-up asks for more
+    monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
+    export = rank_export(tag="ftag", venue="okx", timeframe="1h", data_venue="okx", start="2024-01-03",
+                         pairs=sorted(panel["__pair__"].unique()), recompute_corr=False)
+    assert export["signal_warmup"] == report["signal_warmup"]
 
 
 def test_funding_settles_once_per_8h_boundary_for_any_bar_size() -> None:
