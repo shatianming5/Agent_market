@@ -122,13 +122,15 @@ def judge(run: Mapping[str, Any], pack: Mapping[str, Any], thresholds: Mapping[s
     init_eq, final_eq = float(stats["init_equity"]), float(stats["final_equity"])
 
     bar_sec, ts = int(pack["bar_sec"]), [p[0] // 1000 for p in pts]
-    # one point per signal bar. FMZ acts late in a bar where its own data has a gap, so the spacing is not fixed
+    # one point per signal bar. FMZ can hand a bar over late (seen: 2.5 h on one bar), so the spacing is not fixed
     breaks = sum(b // bar_sec - a // bar_sec != 1 for a, b in zip(ts, ts[1:]))
     if not ts or breaks:
         violations.append(f"equity curve skips or repeats a {bar_sec} s bar in {breaks} place(s)" if ts
                           else "the backtest recorded no equity curve")
     elif _ms(end) // 1000 - ts[-1] > MAX_GAP_BARS * bar_sec:
         violations.append("equity curve stops before the window end")
+    elif len(ts) != stats.get("bars"):  # points missing at the start: the drawdown would be read from part of the run
+        violations.append(f"equity curve has {len(ts)} points for the {stats.get('bars')} bars the strategy logged")
     if stats.get("missed_targets"):
         violations.append(f"{stats['missed_targets']} target(s) not executed: FMZ has no such contract or no bar")
     if stats.get("target_bars") != len(pack["targets"]):

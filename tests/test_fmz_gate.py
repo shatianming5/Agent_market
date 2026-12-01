@@ -260,6 +260,7 @@ def _pts(reply: dict, pick) -> dict:
     (lambda r: {**r, "errors": 2, "error_lines": ["Traceback: boom"]}, "backtest reported 2 error(s): Traceback: boom"),
     (_full(lambda r: _logs(r, lambda row: not row[7].startswith("FINAL_STATS="))), "no FINAL_STATS"),
     (_full(lambda r: _pts(r, lambda p: p[:60] + p[62:])), "equity curve skips or repeats a 14400 s bar in 1 place(s)"),
+    (_full(lambda r: _pts(r, lambda p: p[150:])), "equity curve has "),
     (_full(lambda r: _pts(r, lambda p: p[:-2])), "equity curve stops before the window end"),
     (_full(lambda r: _pts(r, lambda p: [])), "recorded no equity curve"),
 ])
