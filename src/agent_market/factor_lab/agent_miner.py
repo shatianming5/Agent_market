@@ -145,6 +145,7 @@ def write_context(
     survivors: Sequence[CandidateRecord],
     memory: Mapping[str, Any],
     rejection_stats: Mapping[str, int],
+    knowledge: str = "",
 ) -> Dict[str, Any]:
     from dataclasses import asdict
 
@@ -177,6 +178,7 @@ def write_context(
         "factor_cards": list(memory.get("factor_cards") or []),
         "avoid_examples": list(memory.get("avoid_examples") or []),
         "last_rejection_stats": dict(rejection_stats),
+        "knowledge": knowledge,
         "request_count": int(cfg.llm_per_loop or 6),
         "probe_command": probe_command(ctx_path),
         "candidates_path": str(ldir / "candidates.json"),
@@ -223,6 +225,9 @@ open, high, low, close, volume, {feats}
 ## Last loop rejection stats
 {json.dumps(ctx['last_rejection_stats'])}
 
+## Knowledge page (lessons from earlier loops and runs; the same text is in knowledge.md in this directory)
+{ctx['knowledge'].strip() or '(empty: no lessons recorded yet)'}
+
 ## Probe before you submit
 Run each probe as a single standalone command from this directory (no `;`, `&&`, `||`, pipes, `python -c`, or shell loops; always use `--expr="..."` with `=` so leading `-` is never parsed as a flag):
     {ctx['probe_command']}
@@ -231,7 +236,8 @@ It prints JSON with passes, rejection_reasons, repair_hints, max_corr_to_pool an
 ## Deliverable
 Write {ctx['candidates_path']} with exactly this JSON shape:
 {json.dumps(ctx['candidates_schema'], indent=2)}
-Optionally write analysis.md next to it. Do not write any other files.
+Then, with candidates.json written, update knowledge.md in this directory: the current best short set of lessons for future loops and runs (which mechanisms and feature families worked or failed on TRAIN3 + VAL3 and why, DSL and data quirks). Revise and merge, do not append; at most 80 lines; no secrets, no file paths.
+Optionally write analysis.md next to them. Do not write any other files.
 """
 
 
