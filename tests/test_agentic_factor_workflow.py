@@ -209,6 +209,23 @@ def test_agent_probe_cli_scores_on_pre_holdout_panel_only(env: dict, market: dic
     assert missing["rejection_reasons"] == ["invalid_expr"]
 
 
+@pytest.mark.parametrize("expr", ["z(x)", "close - zscore(x)", "roll_mean(winsorize(x, 0.05), 5)",
+                                  "pct_change(close, -3)", "pct_change(close, 0 - 3)"])
+def test_probe_rejects_lookahead_functions_without_scoring_them(expr: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mining, "eval_ic", lambda *a, **k: pytest.fail("a look-ahead candidate must not be scored"))
+
+    res = agent_probe.probe_expression(pd.DataFrame(), expr, mining.MiningConfig(), allowed_columns={"x", "close"},
+                                       feature_stats={}, pool_ranks={})
+
+    assert not res["passes"] and res["rejection_reasons"] == ["lookahead"]
+    assert res["detail"] in res["repair_hints"]["mutation_hints"]  # the failure card carries the fix
+    assert "pct_change" in expr or "ts_z(x, window)" in res["detail"]
+
+
+def test_causal_forms_pass_the_lookahead_check() -> None:
+    assert agent_probe.lookahead_detail("zscore(x, 20) + ts_z(x, 20) - pct_change(close, 3) + clip(x, -3, 3)") == ""
+
+
 # B3 --------------------------------------------------------------------------------------------
 
 def _assert_published(env: dict) -> None:
@@ -318,6 +335,10 @@ def test_workflow_publishes_and_failure_memory_reaches_next_round_and_resume_ski
     assert BAD in [a["expression"] for a in ctx2["avoid_examples"]]
     assert GOOD in [p["expression"] for p in ctx2["pool"]]
     assert BAD in (env["state"] / "iterations" / "loop_0002" / "prompt.md").read_text()
+    # loop 2's `zscore(noise_a)` is the full-sample form: the workflow's own re-evaluation rejects it too
+    loop2 = json.loads((it / "loop_0002" / "evaluation.json").read_text())["candidates"]
+    assert [(r["expression"], r["status"], r["probe"]["rejection_reasons"]) for r in loop2] == [
+        ("zscore(noise_a)", "rejected", ["lookahead"])]
 
     env["expressions"].unlink()
     passed = workflow.run_agentic_factor_workflow(_cfg(market, rounds=2), tag="unit", resume=True)
@@ -488,9 +509,10 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
     assert eval_demo["candidates"] == []
     ctx_demo = json.loads((tmp_path / "run_max" / "iterations" / "loop_0001" / "context" / "prepare.json").read_text(encoding="utf-8"))
     assert "roll_mean" in ctx_demo["allowed_functions"]
-    assert not ({"rank_xs", "zscore_xs", "corr_xs", "neutralize", "z"} & set(ctx_demo["allowed_functions"]))
+    assert not ({"rank_xs", "zscore_xs", "corr_xs", "neutralize", "z", "winsorize"} & set(ctx_demo["allowed_functions"]))
     rendered = (tmp_path / "run_max" / "iterations" / "loop_0001" / "prompt.md").read_text(encoding="utf-8")
     assert "`roll_mean(x, w)`" in rendered and '--expr="<EXPR>"' in rendered
+    assert "`winsorize(x, p)`" not in rendered and "`z(x)`" not in rendered  # full-sample forms are not offered
 
 
 def test_panel_builders_merge_side_features_causally_like_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
