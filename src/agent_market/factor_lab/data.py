@@ -151,7 +151,7 @@ def download_kucoin(
 
 
 # ============================================================
-# Exchange USDT perpetual futures OHLCV (for backtest/LEAN gate)
+# Exchange USDT perpetual futures OHLCV (for backtest)
 # ============================================================
 
 OKX_BAR_MAP = {

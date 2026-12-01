@@ -24,7 +24,7 @@ from .artifacts import (
 )
 from .scoring import (
     _assert_candidate_state_pre_search, _best_compact, _candidate_state_should_use_fallback,
-    _compact_leaderboard_row, _lean_gate_active, _metric_value, _resolve_candidate_state_value,
+    _compact_leaderboard_row, _metric_value, _resolve_candidate_state_value,
     _row_signature, _score_component, build_pareto_pool,
 )
 
@@ -38,8 +38,6 @@ def _loop_memory(run_id: str, iteration: int, *, recent_limit: int = 8) -> dict[
         "best_freqtrade_profit": None,
         "best_freqtrade_profit_over_drawdown": None,
         "best_research_profit_over_drawdown": None,
-        "best_lean_candidate": None,
-        "lean_metrics_history": [],
         "pareto_memory": {},
         "recent_score_history": [],
         "previous_failure": None,
@@ -68,26 +66,6 @@ def _loop_memory(run_id: str, iteration: int, *, recent_limit: int = 8) -> dict[
         memory["best_freqtrade_profit"] = _best_compact(history, lambda r: _metric_value(r, "freqtrade", "profit_pct"))
         memory["best_freqtrade_profit_over_drawdown"] = _best_compact(history, lambda r: _metric_value(r, "freqtrade", "profit_over_max_drawdown"))
         memory["best_research_profit_over_drawdown"] = _best_compact(history, lambda r: _metric_value(r, "research", "profit_over_max_drawdown"))
-        memory["best_lean_candidate"] = _best_compact(history, lambda r: r.get("lean_score") if r.get("lean_score") is not None else float("-inf"))
-        lean_history: list[dict[str, Any]] = []
-        for row in state.score_history[-recent_limit:]:
-            if not isinstance(row, Mapping):
-                continue
-            compact = _compact_leaderboard_row(row)
-            la_summary = compact.get("lean_analysis_summary") or {}
-            lm = compact.get("lean_metrics") or {}
-            if lm or la_summary or compact.get("lean_score") is not None:
-                lean_history.append({
-                    "iteration": compact.get("iteration"),
-                    "lean_score": compact.get("lean_score"),
-                    "lean_gate_status": compact.get("lean_gate_status"),
-                    "lean_metrics": {k: lm.get(k) for k in ("final_equity", "max_drawdown", "trades") if lm.get(k) is not None},
-                    "monthly_worst": la_summary.get("monthly_worst"),
-                    "monthly_best": la_summary.get("monthly_best"),
-                    "drawdown_worst": la_summary.get("drawdown_worst"),
-                    "consecutive_loss_months": la_summary.get("consecutive_loss_months"),
-                })
-        memory["lean_metrics_history"] = lean_history
         pareto_payload = state.pareto_pool if isinstance(state.pareto_pool, Mapping) and state.pareto_pool else build_pareto_pool(history)
         axes = pareto_payload.get("axes") if isinstance(pareto_payload.get("axes"), Mapping) else {}
         memory["pareto_memory"] = {
@@ -333,7 +311,7 @@ def _compact_direct_agent_context(context: Mapping[str, Any]) -> dict[str, Any]:
         compact["previous_iteration"] = {
             key: _bounded_prompt_value(value, max_chars=6_000)
             for key, value in previous.items()
-            if key in {"candidate.json", "evaluation.json", "error.json", "analysis.md", "lean_analysis.json", "lean_analysis.md"}
+            if key in {"candidate.json", "evaluation.json", "error.json", "analysis.md"}
         }
 
     memory = context.get("loop_memory") if isinstance(context.get("loop_memory"), Mapping) else {}
@@ -345,14 +323,12 @@ def _compact_direct_agent_context(context: Mapping[str, Any]) -> dict[str, Any]:
             "best_freqtrade_profit",
             "best_freqtrade_profit_over_drawdown",
             "best_research_profit_over_drawdown",
-            "best_lean_candidate",
         ):
             if key in memory:
                 compact_memory[key] = _compact_candidate_row_for_prompt(memory.get(key))
         for key in (
             "best_research_result",
             "best_freqtrade_result",
-            "lean_metrics_history",
             "stagnation",
             "previous_failure",
             "negative_feedback",
@@ -411,16 +387,13 @@ def prepare_context(config: StrategyLoopConfig, run_id: str, iteration: int) -> 
     previous_iter = iteration_dir(run_id, iteration - 1) if iteration > 1 else None
     previous: dict[str, Any] = {}
     if previous_iter is not None:
-        for name in ("analysis.md", "backtest.json", "candidate.json", "evaluation.json", "error.json", "lean_analysis.json"):
+        for name in ("analysis.md", "backtest.json", "candidate.json", "evaluation.json", "error.json"):
             path = previous_iter / name
             if path.exists():
                 if path.suffix == ".json":
                     previous[name] = load_json(path, {})
                 else:
                     previous[name] = path.read_text(encoding="utf-8")[:12_000]
-        lean_md_path = previous_iter / "lean_analysis.md"
-        if lean_md_path.exists():
-            previous["lean_analysis.md"] = lean_md_path.read_text(encoding="utf-8")[:12_000]
 
     venue_dir = repo_paths.user_data_root() / "data" / config.venue / "futures"
     if config.venue == "okx" and not venue_dir.exists():
@@ -476,11 +449,6 @@ def prepare_context(config: StrategyLoopConfig, run_id: str, iteration: int) -> 
             "eval_mode": config.eval_mode,
             "score_mode": config.score_mode,
             "validation_protocol": validation_protocol_summary(config),
-            "lean_gate": {
-                "mode": config.lean_gate_mode,
-                "required_status": config.lean_required_status,
-                "fail_closed": _lean_gate_active(config),
-            },
             "hard_gates": {
                 "max_drawdown_pct": config.max_drawdown_pct,
                 "min_trades": config.min_trades,

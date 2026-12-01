@@ -41,9 +41,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
-import os
 
-from agent_market.factor_lab import mine_lean_gate
 from agent_market.factor_lab.cache import DEFAULT_CACHE_DIR
 
 from .commands_data import (
@@ -60,9 +58,8 @@ from .commands_data import (
 from .commands_mining import (
     cmd_mine,
     cmd_mine_export,
-    cmd_mine_lean_gate,
 )
-from .common import FUTURES_VENUE_CHOICES, DATA_VENUE_CHOICES, MINING_DATA_VENUE_CHOICES, _default_lean_bin
+from .common import FUTURES_VENUE_CHOICES, DATA_VENUE_CHOICES, MINING_DATA_VENUE_CHOICES
 from .commands_coinglass import add_coinglass_parsers
 from .commands_fmz_basket import add_fmz_basket_parsers
 from .parser_strategy import add_strategy_parsers
@@ -257,57 +254,33 @@ def build_parser():
                     help="persistent FactorLab cache directory")
     m.add_argument("--no-cache", action="store_true",
                     help="disable persistent panel/exposure/eval cache")
-    m.add_argument("--lean-gate-every", type=int, default=0,
-                    help="run post-loop LEAN gate every N mining loops; 1 means every loop, 0 disables")
-    m.add_argument("--lean-gate-fail-fast", action="store_true",
-                    help="stop mining immediately if a scheduled LEAN gate fails")
-    m.add_argument("--lean-gate-no-force", action="store_true",
-                    help="reuse an existing per-loop LEAN gate summary when present")
-    m.add_argument("--lean-gate-n", type=int, default=30,
-                    help="[lean gate] number of mined factors selected for rank portfolio")
     m.add_argument("--lean-gate-venue", default="auto", choices=["auto", *FUTURES_VENUE_CHOICES],
-                    help="[lean/FMZ gate] execution venue; auto follows futures --data-venue; the agentic FMZ gate "
+                    help="[FMZ gate] execution venue; auto follows futures --data-venue; the agentic FMZ gate "
                          "runs on okx or binance only")
-    m.add_argument("--lean-gate-data-venue", default="auto", choices=DATA_VENUE_CHOICES,
-                    help="[lean gate] feature data venue; auto follows mining --data-venue")
-    m.add_argument("--lean-gate-start", default="2025-12-01",
-                    help="[lean gate] rank/LEAN backtest start date")
-    m.add_argument("--lean-gate-end", default="2026-04-12",
-                    help="[lean gate] rank/LEAN backtest end date")
-    m.add_argument("--lean-gate-bin", default=os.environ.get("LEAN_BIN", "lean"),
-                    help="[lean gate] LEAN CLI binary")
-    m.add_argument("--lean-gate-timeout", type=int, default=0,
-                    help="[lean gate] LEAN backtest timeout seconds; 0 disables timeout")
-    m.add_argument("--lean-gate-data-root", default="",
-                    help="[lean gate] override futures feather root for LEAN export")
-    m.add_argument("--lean-gate-required-status", default="ok",
-                    help="[lean gate] required lean-compare status")
-    m.add_argument("--lean-gate-min-final-equity", type=float, default=mine_lean_gate.DEFAULT_MIN_FINAL_EQUITY,
-                    help="[lean/FMZ gate] final equity / initial equity must be above this")
-    m.add_argument("--lean-gate-max-drawdown-pct", type=float, default=mine_lean_gate.DEFAULT_MAX_DRAWDOWN_PCT,
-                    help="[lean/FMZ gate] maximum drawdown percent")
-    m.add_argument("--lean-gate-min-trades", type=int, default=mine_lean_gate.DEFAULT_MIN_TRADES,
-                    help="[lean/FMZ gate] minimum trade count; the agentic FMZ gate counts entries from flat")
+    m.add_argument("--lean-gate-min-final-equity", type=float, default=1.0,
+                    help="[FMZ gate] final equity / initial equity must be above this")
+    m.add_argument("--lean-gate-max-drawdown-pct", type=float, default=25.0,
+                    help="[FMZ gate] maximum drawdown percent")
+    m.add_argument("--lean-gate-min-trades", type=int, default=80,
+                    help="[FMZ gate] minimum trade count; the agentic FMZ gate counts entries from flat")
     m.add_argument("--lean-gate-rank-top-k", type=int, default=2,
-                    help="[lean gate] rank portfolio active factor count")
+                    help="[FMZ gate] rank portfolio active factor count")
     m.add_argument("--lean-gate-gross-cap", type=float, default=2.0)
     m.add_argument("--lean-gate-net-cap", type=float, default=2.0)
     m.add_argument("--lean-gate-single-pair-cap", type=float, default=2.0)
     m.add_argument("--lean-gate-side-mode", default="short", choices=["both", "long", "short"])
     m.add_argument("--lean-gate-score-threshold", type=float, default=1.5)
     m.add_argument("--lean-gate-hold-score-threshold", type=float, default=None,
-                    help="[lean/FMZ gate] minimum same-side score z to retain an already-held pair")
+                    help="[FMZ gate] minimum same-side score z to retain an already-held pair")
     m.add_argument("--lean-gate-hold-buffer-k", type=int, default=0,
-                    help="[lean/FMZ gate] rank buffer beyond top-k within which held pairs are retained")
+                    help="[FMZ gate] rank buffer beyond top-k within which held pairs are retained")
     m.add_argument("--lean-gate-stop-mode", default="stateful", choices=["stateful", "none"],
-                    help="[lean/FMZ gate] stateful (flat until next rebalance after stop) or none (rebalance-only)")
+                    help="[FMZ gate] stateful (flat until next rebalance after stop) or none (rebalance-only)")
     m.add_argument("--lean-gate-rebalance-hours", type=int, default=8)
     m.add_argument("--lean-gate-rebalance-minutes", type=int, default=0,
-                    help="[lean gate] wall-clock rebalance minutes; 0 uses hours")
+                    help="[FMZ gate] wall-clock rebalance minutes; 0 uses hours")
     m.add_argument("--lean-gate-risk-per-trade", type=float, default=0.08)
     m.add_argument("--lean-gate-leverage-cap", type=float, default=5.0)
-    m.add_argument("--lean-gate-recompute-corr", action="store_true",
-                    help="[lean gate] recompute rank-series correlations inside rank portfolio")
     m.add_argument("--no-resume", dest="resume", action="store_false", default=True)
     # Agentic workflow (default). --legacy-loop restores the previous batch miner.
     m.add_argument("--legacy-loop", action="store_true",
@@ -382,98 +355,6 @@ def build_parser():
     me.add_argument("--no-cache", action="store_true",
                     help="disable persistent panel/exposure/eval cache")
     me.set_defaults(func=cmd_mine_export)
-
-    mlg = sub.add_parser("mine-lean-gate", help="post-mining LEAN gate for a mined factor candidate pool")
-    mlg.add_argument("--tag", required=True,
-                     help="mining tag/checkpoint to validate")
-    mlg.add_argument("--n", type=int, default=30,
-                     help="number of factors to select for the rank portfolio stage")
-    mlg.add_argument("--candidate-state", default=None,
-                     help="freeze factor candidates from a specific mining state/export JSON instead of latest checkpoint")
-    mlg.add_argument("--run-id", default=None,
-                     help="stable run id for artifact paths; default uses tag + UTC timestamp")
-    mlg.add_argument("--output", default=None,
-                     help="output directory for candidate_state, LEAN project, comparison, and summary")
-    mlg.add_argument("--rank-tag", default=None,
-                     help="rank_portfolio artifact tag; default derives from tag + run-id")
-    mlg.add_argument("--venue", default="okx", choices=FUTURES_VENUE_CHOICES)
-    mlg.add_argument("--timeframe", default="1h", choices=["1m", "5m", "15m", "1h", "4h"])
-    mlg.add_argument("--data-venue", default="auto", choices=DATA_VENUE_CHOICES,
-                     help="feature panel venue; auto inherits candidate/rank defaults")
-    mlg.add_argument("--pairs", default=None,
-                     help="pair universe: default, auto/all, or comma-separated pairs")
-    mlg.add_argument("--start", default="2025-12-01")
-    mlg.add_argument("--end", default="2026-04-12")
-    mlg.add_argument("--top-k", type=int, default=2)
-    mlg.add_argument("--gross-cap", type=float, default=2.0)
-    mlg.add_argument("--net-cap", type=float, default=2.0)
-    mlg.add_argument("--single-pair-cap", type=float, default=2.0)
-    mlg.add_argument("--risk-profile", default="aggressive", choices=["aggressive"])
-    mlg.add_argument("--side-mode", default="short", choices=["both", "long", "short"])
-    mlg.add_argument("--score-threshold", type=float, default=1.5,
-                     help="minimum abs(rp_score_z) required for new entries")
-    mlg.add_argument("--hold-score-threshold", type=float, default=None,
-                     help="minimum same-side score z required to retain an already-held pair")
-    mlg.add_argument("--hold-buffer-k", type=int, default=0,
-                     help="rank buffer beyond top-k within which held pairs are retained")
-    mlg.add_argument("--stop-mode", default="stateful", choices=["stateful", "none"],
-                     help="stateful (flat until next rebalance after stop) or none (rebalance-only)")
-    mlg.add_argument("--rebalance-hours", type=int, default=8)
-    mlg.add_argument("--rebalance-minutes", type=int, default=None,
-                     help="rebalance cadence in wall-clock minutes; overrides --rebalance-hours")
-    mlg.add_argument("--risk-per-trade", type=float, default=0.08)
-    mlg.add_argument("--leverage-cap", type=float, default=5.0)
-    mlg.add_argument("--edge-mode", default="rolling_ic", choices=["off", "rolling_ic"])
-    mlg.add_argument("--edge-lookback-hours", type=int, default=336)
-    mlg.add_argument("--edge-min-periods", type=int, default=168)
-    mlg.add_argument("--edge-deadband", type=float, default=0.005)
-    mlg.add_argument("--pair-edge-deadband", type=float, default=None)
-    mlg.add_argument("--pair-edge-strong-ic", type=float, default=None)
-    mlg.add_argument("--pair-edge-very-strong-ic", type=float, default=None)
-    mlg.add_argument("--pair-edge-weak-cap", type=float, default=None)
-    mlg.add_argument("--pair-edge-min-entry-ic", type=float, default=None,
-                     help="minimum aligned per-pair rolling IC required for new entries")
-    mlg.add_argument("--pair-edge-min-hold-ic", type=float, default=None,
-                     help="minimum aligned per-pair rolling IC required to keep held positions")
-    mlg.add_argument("--pair-edge-leverage", dest="pair_edge_leverage", action="store_true")
-    mlg.add_argument("--no-pair-edge-leverage", dest="pair_edge_leverage", action="store_false")
-    mlg.add_argument("--regime-mode", default=None, choices=["off", "hq"])
-    mlg.add_argument("--regime-min-edge-ic", type=float, default=None)
-    mlg.add_argument("--regime-min-pair-edge-ic", type=float, default=None)
-    mlg.add_argument("--regime-min-pair-count", type=int, default=None)
-    mlg.add_argument("--regime-short-max-market-mom-24h", type=float, default=None)
-    mlg.add_argument("--regime-short-max-market-mom-72h", type=float, default=None)
-    mlg.add_argument("--regime-max-market-atr-pct", type=float, default=None)
-    mlg.add_argument("--short-max-mom-24h", type=float, default=None)
-    mlg.add_argument("--short-max-mom-72h", type=float, default=None)
-    mlg.add_argument("--long-min-mom-24h", type=float, default=None)
-    mlg.add_argument("--max-entry-atr-pct", type=float, default=None)
-    mlg.add_argument("--short-max-market-mom-24h", type=float, default=None)
-    mlg.add_argument("--short-max-market-mom-72h", type=float, default=None)
-    mlg.add_argument("--short-max-market-ma-gap", type=float, default=None)
-    mlg.add_argument("--short-exit-mom-24h", type=float, default=None)
-    mlg.add_argument("--short-exit-mom-72h", type=float, default=None)
-    mlg.add_argument("--short-exit-market-mom-24h", type=float, default=None)
-    mlg.add_argument("--short-exit-market-ma-gap", type=float, default=None)
-    mlg.add_argument("--exclude-pairs", default=None,
-                     help="comma-separated normalized pairs to block, e.g. SOL/USDT,BTC/USDT")
-    mlg.add_argument("--no-corr-recompute", action="store_true",
-                     help="skip rank-series recomputation for fast diagnostics")
-    mlg.add_argument("--lean-bin", default=_default_lean_bin())
-    mlg.add_argument("--lean-timeout", type=int, default=None)
-    mlg.add_argument("--lean-data-root", default=None,
-                     help="override futures feather root for LEAN export")
-    mlg.add_argument("--lean-required-status", default="ok",
-                     help="required lean-compare status, or comma-separated statuses such as ok,partial")
-    mlg.add_argument("--min-final-equity", type=float, default=mine_lean_gate.DEFAULT_MIN_FINAL_EQUITY)
-    mlg.add_argument("--max-drawdown-pct", type=float, default=mine_lean_gate.DEFAULT_MAX_DRAWDOWN_PCT)
-    mlg.add_argument("--min-trades", type=int, default=mine_lean_gate.DEFAULT_MIN_TRADES)
-    mlg.add_argument("--force", action="store_true",
-                     help="rerun even if the output summary already exists")
-    mlg.add_argument("--no-fail-on-reject", action="store_true",
-                     help="return exit code 0 even when the LEAN gate fails")
-    mlg.set_defaults(pair_edge_leverage=None)
-    mlg.set_defaults(func=cmd_mine_lean_gate)
 
     # factor-report
     frep = sub.add_parser("factor-report", help="generate IC/turnover/decay diagnostics for mined factors")

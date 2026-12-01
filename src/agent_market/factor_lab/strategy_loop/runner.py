@@ -16,15 +16,14 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 from agent_market import paths as repo_paths
 from agent_market.backtest_results import build_backtest_summary
-from agent_market.factor_lab import lean_bridge, rank_portfolio
-from agent_market.factor_lab.lean_analysis import compute_lean_analysis
+from agent_market.factor_lab import rank_portfolio
 from . import config as config_mod
 from .config import (
     AGENT_HERMES, AGENT_OPENAI, AGENT_OPENCODE, CANDIDATE_RANK_PROFILE, EVAL_FREQTRADE,
     EVAL_RESEARCH, EVAL_TWO_STAGE, FAILED_ITERATION_SCORE, FIXED_FREQTRADE_CONFIG,
-    FIXED_FREQTRADE_STRATEGY, LEAN_GATE_ALL, LEAN_GATE_FINAL, LEAN_GATE_OFF, LEAN_GATE_PARETO,
+    FIXED_FREQTRADE_STRATEGY,
     LOOP_COMPLETED, LOOP_RUNNING, LOOP_STOPPED_STAGNATED, PHASE_ANALYSIS, PHASE_BACKTEST,
-    PHASE_CODE_GEN, PHASE_COMPLETE, PHASE_EVALUATION, PHASE_LEAN_ANALYSIS, PHASE_PREPARE,
+    PHASE_CODE_GEN, PHASE_COMPLETE, PHASE_EVALUATION, PHASE_PREPARE,
     PHASE_SIGNAL_EXPORT, PROMOTE_FINAL, PROMOTE_IMMEDIATE, RECURSIVE_ANALYSIS_STARTUP_CANDLES,
     SCORE_RESEARCH, STAGNATION_EXPLORE_AFTER, STAGNATION_STOP_AFTER, STRUCTURAL_RANK_KEYS,
     StrategyLoopConfig, StrategyLoopState, VALIDATION_SINGLE, VALIDATION_TRIPLE_HOLDOUT,
@@ -44,14 +43,13 @@ from .repair import (
 )
 from .artifacts import (
     _artifact_ref, _artifact_refs_for_iteration, _baseline_rank_profile, _copytree_replace,
-    _load_optimized_baseline, _rebase_repo_paths, _run_capture, build_iteration_manifest,
+    _load_optimized_baseline, _rebase_repo_paths, build_iteration_manifest,
     build_run_manifest, refresh_iteration_manifest_artifact_refs,
     write_strategy_loop_registry_entry,
 )
 from .scoring import (
-    _evaluate_lean_gate_report, _expected_ending_open_positions, _leaderboard_row_from_evaluation,
-    _lean_analysis_summary, _lean_gate_active, _lean_gate_passed, _lean_gate_status, _row_signature,
-    _stage_window_metrics, apply_lean_score_blend, build_pareto_pool, combine_verification_status,
+    _leaderboard_row_from_evaluation, _row_signature,
+    _stage_window_metrics, build_pareto_pool, combine_verification_status,
     parse_lookahead_csv, parse_recursive_output, score_backtest_result,
     score_strategy_loop_backtest, score_triple_holdout_backtest, validate_candidate,
 )
@@ -75,6 +73,12 @@ class StrategyLoopRunner:
         self.config = config
         self.state = StrategyLoopState(run_id=config.run_id)
         if config.resume:
+            saved_gate = str((load_json(checkpoint_path(config.run_id), {}).get("config") or {}).get("lean_gate_mode") or "off")
+            if saved_gate.lower() != "off":  # a checkpoint from a build that still had the LEAN gate
+                raise ValueError(
+                    f"run {config.run_id} was started with the LEAN gate on ({saved_gate}). This build has no LEAN gate, "
+                    "so a resume would promote without the gate the run was configured with. Start a new run."
+                )
             loaded_config, loaded_state = load_checkpoint(config.run_id)
             if config.benchmark_suite:
                 if loaded_config.benchmark_suite and config.benchmark_suite != loaded_config.benchmark_suite:
@@ -191,8 +195,6 @@ class StrategyLoopRunner:
                     self._signal_export(idir)
                 elif phase == PHASE_BACKTEST:
                     self._backtest(idir)
-                elif phase == PHASE_LEAN_ANALYSIS:
-                    self._lean_analysis_phase(idir)
                 elif phase == PHASE_EVALUATION:
                     self._evaluation(idir)
                 elif phase == PHASE_ANALYSIS:
@@ -1009,242 +1011,6 @@ class StrategyLoopRunner:
             **command_meta,
         }
 
-    def _should_run_lean_gate(self, stage: str, *, promotion_candidate: bool = False) -> bool:
-        mode = str(self.config.lean_gate_mode or LEAN_GATE_OFF).lower()
-        if mode == LEAN_GATE_OFF:
-            return False
-        if mode == LEAN_GATE_ALL:
-            return True
-        stage_s = str(stage or "").lower()
-        if stage_s in {"blind", "final"} and mode in {LEAN_GATE_FINAL, LEAN_GATE_PARETO}:
-            return True
-        if promotion_candidate and mode == LEAN_GATE_FINAL and self.config.validation_protocol == VALIDATION_SINGLE:
-            return True
-        if stage_s == "pareto" and mode == LEAN_GATE_PARETO:
-            return True
-        return False
-
-    def _lean_gate_values(self, timerange: Optional[str]) -> dict[str, Any]:
-        if timerange:
-            return scaled_gate_values(self.config, timerange)
-        return {
-            "min_trades": self.config.min_trades,
-            "max_drawdown_pct": self.config.max_drawdown_pct,
-            "min_profit_over_dd": self.config.min_profit_over_dd,
-            "target_profit_pct": self.config.target_profit_pct,
-        }
-
-    def _lean_rank_artifact_path(self, idir: Path, gate_dir: Path, *, stage: str) -> Path:
-        backtest_path = idir / "backtest.json"
-        payload = load_json(backtest_path, {})
-        if not isinstance(payload, Mapping):
-            return backtest_path
-        if payload.get("signals"):
-            return backtest_path
-        stages = payload.get("stages") if isinstance(payload.get("stages"), Mapping) else {}
-        preferred = str(stage or "").lower()
-        stage_payload = stages.get(preferred) if isinstance(stages.get(preferred), Mapping) else None
-        if stage_payload is None and preferred == "iteration":
-            stage_payload = stages.get("validation") if isinstance(stages.get("validation"), Mapping) else None
-        if stage_payload is None:
-            stage_payload = stages.get("blind") if isinstance(stages.get("blind"), Mapping) else None
-        if stage_payload is None:
-            stage_payload = stages.get("validation") if isinstance(stages.get("validation"), Mapping) else None
-        if stage_payload is None:
-            stage_payload = stages.get("search") if isinstance(stages.get("search"), Mapping) else None
-        if stage_payload is None or not stage_payload.get("signals"):
-            return backtest_path
-        artifact = dict(stage_payload)
-        artifact.setdefault("venue", self.config.venue)
-        artifact.setdefault("timeframe", self.config.timeframe)
-        artifact.setdefault("data_venue", self.config.data_venue)
-        artifact.setdefault("tag", artifact.get("tag") or self.config.tag)
-        artifact_path = gate_dir / "rank_artifact.json"
-        write_json(artifact_path, artifact)
-        return artifact_path
-
-    def _run_lean_gate(
-        self,
-        idir: Path,
-        *,
-        stage: str,
-        timerange: Optional[str],
-    ) -> dict[str, Any]:
-        gate_dir = idir / "lean_gate" / stage
-        project = gate_dir / "project"
-        summary_path = idir / "lean_gate.json"
-        if summary_path.exists():
-            cached = load_json(summary_path, {})
-            if isinstance(cached, Mapping) and cached.get("stage") == stage:
-                return dict(cached)
-
-        gate_dir.mkdir(parents=True, exist_ok=True)
-        rank_artifact = self._lean_rank_artifact_path(idir, gate_dir, stage=stage)
-        started = time.time()
-        lean_version = _run_capture([self.config.lean_bin, "--version"], timeout=10.0)
-        base_summary: dict[str, Any] = {
-            "version": "factor-strategy-loop-lean-gate-v1",
-            "created_at": started,
-            "run_id": self.config.run_id,
-            "iteration_dir": _as_repo_meta(idir),
-            "stage": stage,
-            "timerange": timerange,
-            "mode": self.config.lean_gate_mode,
-            "required_status": self.config.lean_required_status,
-            "lean_bin": self.config.lean_bin,
-            "lean_timeout": self.config.lean_timeout,
-            "lean_version": lean_version,
-            "artifacts": {
-                "dir": _as_repo_meta(gate_dir),
-                "rank_artifact": _as_repo_meta(rank_artifact),
-                "lean_project": _as_repo_meta(project),
-            },
-        }
-
-        def _fail(reason: str, *, extra: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
-            payload = {
-                **base_summary,
-                "status": VERIFICATION_FAILED,
-                "reason": reason,
-                "violations": [reason],
-                "duration_sec": float(time.time() - started),
-            }
-            if extra:
-                payload.update(dict(extra))
-            write_json(summary_path, payload)
-            return payload
-
-        if not rank_artifact.exists():
-            return _fail(f"rank artifact missing for LEAN gate: {_as_repo_meta(rank_artifact)}")
-
-        try:
-            export_manifest = lean_bridge.export_project(
-                rank_artifact=rank_artifact,
-                output=project,
-                timeframe=self.config.timeframe,
-                data_root=self.config.lean_data_root or None,
-            )
-        except Exception as exc:
-            return _fail(f"LEAN export failed: {exc}", extra={"traceback": traceback.format_exc()})
-
-        base_summary["export_manifest"] = export_manifest
-        base_summary["artifacts"]["lean_manifest"] = _as_repo_meta(project / "manifest.json")
-        try:
-            backtest_run = lean_bridge.run_lean_backtest(
-                lean_project=project,
-                lean_bin=self.config.lean_bin,
-                timeout=self.config.lean_timeout,
-            )
-        except Exception as exc:
-            return _fail(
-                f"LEAN backtest failed: {exc}",
-                extra={
-                    "export_manifest": export_manifest,
-                    "traceback": traceback.format_exc(),
-                    "artifacts": {
-                        **base_summary["artifacts"],
-                        "lean_backtest_run": _as_repo_meta(project / "lean_backtest_run.json"),
-                    },
-                },
-            )
-
-        result_raw = backtest_run.get("result_path") if isinstance(backtest_run, Mapping) else None
-        if result_raw:
-            result_path = Path(str(result_raw)).expanduser()
-            if not result_path.is_absolute():
-                result_path = (project / result_path).resolve()
-        else:
-            result_path = lean_bridge.find_latest_lean_result(project)
-        if result_path is None or not result_path.exists():
-            return _fail(
-                "LEAN backtest completed but no result JSON was found",
-                extra={
-                    "export_manifest": export_manifest,
-                    "backtest_run": backtest_run,
-                    "artifacts": {
-                        **base_summary["artifacts"],
-                        "lean_backtest_run": _as_repo_meta(project / "lean_backtest_run.json"),
-                    },
-                },
-            )
-
-        comparison_path = gate_dir / "comparison.json"
-        try:
-            comparison = lean_bridge.compare_results(
-                rank_artifact=rank_artifact,
-                lean_result=result_path,
-                output=comparison_path,
-                timeframe=self.config.timeframe,
-                skip_signal_load=False,
-            )
-        except Exception as exc:
-            return _fail(
-                f"LEAN comparison failed: {exc}",
-                extra={
-                    "export_manifest": export_manifest,
-                    "backtest_run": backtest_run,
-                    "lean_result": str(result_path),
-                    "traceback": traceback.format_exc(),
-                    "artifacts": {
-                        **base_summary["artifacts"],
-                        "lean_backtest_run": _as_repo_meta(project / "lean_backtest_run.json"),
-                        "lean_result": _as_repo_meta(result_path),
-                    },
-                },
-            )
-
-        expected_positions = _expected_ending_open_positions(project)
-        assessment = _evaluate_lean_gate_report(
-            comparison,
-            self.config,
-            gates=self._lean_gate_values(timerange),
-            expected_positions=expected_positions,
-        )
-        payload = {
-            **base_summary,
-            "status": assessment["status"],
-            "reason": "LEAN gate passed" if assessment["status"] == VERIFICATION_PASSED else "; ".join(assessment["violations"]),
-            "violations": assessment["violations"],
-            "checks": assessment["checks"],
-            "comparison_status": assessment["comparison_status"],
-            "required_statuses": assessment["required_statuses"],
-            "export_manifest": export_manifest,
-            "backtest_run": backtest_run,
-            "comparison": comparison,
-            "lean_metrics": comparison.get("lean") if isinstance(comparison.get("lean"), Mapping) else {},
-            "research_metrics": comparison.get("research") if isinstance(comparison.get("research"), Mapping) else {},
-            "duration_sec": float(time.time() - started),
-            "artifacts": {
-                **base_summary["artifacts"],
-                "lean_backtest_run": _as_repo_meta(project / "lean_backtest_run.json"),
-                "lean_result": _as_repo_meta(result_path),
-                "comparison_json": _as_repo_meta(comparison_path),
-            },
-        }
-        write_json(summary_path, payload)
-        return payload
-
-    def _apply_lean_gate(
-        self,
-        idir: Path,
-        evaluation: dict[str, Any],
-        *,
-        stage: str,
-        timerange: Optional[str],
-    ) -> dict[str, Any]:
-        gate = self._run_lean_gate(idir, stage=stage, timerange=timerange)
-        evaluation["lean_gate"] = gate
-        if isinstance(gate.get("comparison"), Mapping):
-            evaluation["lean_comparison"] = gate["comparison"]
-        elif gate.get("comparison_status"):
-            evaluation["lean_comparison"] = {"status": gate.get("comparison_status")}
-        if not _lean_gate_passed(evaluation):
-            evaluation["promotion_eligible"] = False
-            reason = str(gate.get("reason") or f"lean_gate_status={gate.get('status')}")
-            prior = str(evaluation.get("promotion_reason") or "").strip()
-            evaluation["promotion_reason"] = f"{prior}; LEAN gate failed: {reason}" if prior else f"LEAN gate failed: {reason}"
-        return gate
-
     def _evaluation(self, idir: Path) -> None:
         out = idir / "evaluation.json"
         if out.exists():
@@ -1271,34 +1037,8 @@ class StrategyLoopRunner:
             evaluation["validation_protocol"] = validation_protocol_summary(self.config)
             evaluation["verification_status"] = VERIFICATION_PASSED if self.config.validation_protocol == VALIDATION_SINGLE else VERIFICATION_PENDING
             evaluation["promotion_eligible"] = bool(evaluation.get("constraints_ok")) and self.config.validation_protocol == VALIDATION_SINGLE
-            # Merge lean_gate results already written by PHASE_LEAN_ANALYSIS
-            lean_gate_path = idir / "lean_gate.json"
-            if lean_gate_path.exists() and not isinstance(evaluation.get("lean_gate"), Mapping):
-                lg = load_json(lean_gate_path, {})
-                if isinstance(lg, Mapping):
-                    evaluation["lean_gate"] = lg
-                    if isinstance(lg.get("comparison"), Mapping):
-                        evaluation["lean_comparison"] = lg["comparison"]
-                    if not _lean_gate_passed(evaluation):
-                        evaluation["promotion_eligible"] = False
-                        reason = str(lg.get("reason") or "lean_gate failed")
-                        prior = str(evaluation.get("promotion_reason") or "").strip()
-                        evaluation["promotion_reason"] = f"{prior}; LEAN gate failed: {reason}" if prior else f"LEAN gate failed: {reason}"
-            # Merge lean_analysis results written by PHASE_LEAN_ANALYSIS
-            lean_analysis_path = idir / "lean_analysis.json"
-            if lean_analysis_path.exists():
-                la = load_json(lean_analysis_path, {})
-                if isinstance(la, Mapping):
-                    evaluation["lean_analysis"] = la
-            # Apply LEAN score blend (0.7 LEAN + 0.3 rank by default)
-            apply_lean_score_blend(evaluation, self.config)
             self._apply_behavior_novelty_gate(evaluation)
             score = float(evaluation.get("score") or float("-inf"))
-            promotion_candidate = (
-                score > self.state.best_score
-                and self.config.validation_protocol == VALIDATION_SINGLE
-                and self.config.promote_policy != PROMOTE_FINAL
-            )
             if score > self.state.best_score:
                 if self.config.validation_protocol == VALIDATION_SINGLE:
                     promotion = promote_candidate(candidate, evaluation, self.config, iter_dir=idir)
@@ -1339,157 +1079,6 @@ class StrategyLoopRunner:
         self._refresh_pareto_pool()
         self._maybe_verify_iteration_candidate(idir, row, evaluation)
 
-    def _lean_analysis_phase(self, idir: Path) -> None:
-        """PHASE_LEAN_ANALYSIS: run LEAN gate, compute time-period analysis, optionally run LLM analysis."""
-        lean_gate_path = idir / "lean_gate.json"
-        lean_analysis_out = idir / "lean_analysis.json"
-
-        # Step 1: Run LEAN gate (every iteration when lean_gate_mode != off)
-        if not lean_gate_path.exists() and _lean_gate_active(self.config):
-            lean_timerange = (
-                self.config.timerange
-                if self.config.validation_protocol == VALIDATION_SINGLE
-                else self.config.validation_timerange
-            )
-            gate_result = self._run_lean_gate(idir, stage="iteration", timerange=lean_timerange)
-            write_json(lean_gate_path, gate_result)
-
-        # Step 2: Program-compute time-period metrics
-        if not lean_analysis_out.exists() and lean_gate_path.exists():
-            lean_gate = load_json(lean_gate_path, {})
-            lean_result_path = None
-            if isinstance(lean_gate, Mapping):
-                artifacts = lean_gate.get("artifacts") if isinstance(lean_gate.get("artifacts"), Mapping) else {}
-                lean_res_raw = artifacts.get("lean_result")
-                if isinstance(lean_res_raw, Mapping):
-                    lean_result_path = lean_res_raw.get("path")
-                elif isinstance(lean_res_raw, str):
-                    lean_result_path = lean_res_raw
-                if not lean_result_path:
-                    lean_result_path = lean_gate.get("lean_result")
-
-            if lean_result_path:
-                rank_curve: list = []
-                backtest = load_json(idir / "backtest.json", {})
-                if isinstance(backtest, Mapping):
-                    # Try to get rank curve from current backtest or validation stage
-                    if self.config.validation_protocol == VALIDATION_SINGLE:
-                        curve_src = backtest
-                    else:
-                        stages = backtest.get("stages") if isinstance(backtest.get("stages"), Mapping) else {}
-                        curve_src = stages.get("validation") or backtest
-                    raw_curve = curve_src.get("curve") if isinstance(curve_src, Mapping) else None
-                    if isinstance(raw_curve, list):
-                        rank_curve = raw_curve
-
-                try:
-                    compute_lean_analysis(
-                        lean_result=lean_result_path,
-                        output=lean_analysis_out,
-                        timeframe=self.config.timeframe,
-                        rank_curve=rank_curve or None,
-                    )
-                except Exception as exc:
-                    print(f"[lean_analysis] program compute failed for {idir.name}: {exc}")
-
-        # Step 3: LLM analysis of lean metrics + equity curve
-        lean_llm_out = idir / "lean_analysis.md"
-        if not lean_llm_out.exists() and lean_analysis_out.exists():
-            try:
-                self._lean_llm_analysis(idir, lean_analysis_out, lean_llm_out)
-            except Exception as exc:
-                print(f"[lean_analysis] LLM analysis failed for {idir.name}: {exc}, skipping")
-
-    def _lean_llm_analysis(self, idir: Path, lean_analysis_path: Path, output_path: Path) -> None:
-        """Run a Hermes LLM call to produce lean_analysis.md, with fallback to program-generated summary."""
-        lean_analysis = load_json(lean_analysis_path, {})
-        if not isinstance(lean_analysis, Mapping):
-            return
-
-        regime = lean_analysis.get("regime_segments") if isinstance(lean_analysis.get("regime_segments"), Mapping) else {}
-        dd_episodes = lean_analysis.get("drawdown_episodes") if isinstance(lean_analysis.get("drawdown_episodes"), list) else []
-        monthly = lean_analysis.get("monthly_returns") if isinstance(lean_analysis.get("monthly_returns"), list) else []
-        pair_contrib = lean_analysis.get("pair_contribution") if isinstance(lean_analysis.get("pair_contribution"), Mapping) else {}
-        vs_rank = lean_analysis.get("vs_rank_comparison") if isinstance(lean_analysis.get("vs_rank_comparison"), Mapping) else {}
-
-        # Write a structured fallback first (always present even if LLM fails)
-        fallback_lines = [
-            f"# LEAN Analysis — Iteration {self.state.iteration}",
-            "",
-            "## Monthly Performance",
-        ]
-        for m in monthly[-6:]:  # last 6 months
-            fallback_lines.append(f"- {m.get('period')}: {m.get('return_pct', '?'):.2f}% (max_dd_in_period: {m.get('max_dd_in_period', '?'):.2f}%)")
-        fallback_lines.extend([
-            "",
-            "## Drawdown Episodes",
-        ])
-        for ep in dd_episodes:
-            rec = f"{ep.get('recovery_days')}d" if ep.get("recovered") else "not recovered"
-            fallback_lines.append(f"- {ep.get('start')} → trough {ep.get('trough')}: {ep.get('depth_pct', '?'):.2f}%, duration {ep.get('duration_days')}d, recovery {rec}")
-        fallback_lines.extend([
-            "",
-            "## Regime",
-            f"- Positive months: {regime.get('positive_month_pct', '?'):.1f}%",
-            f"- Consecutive loss streak: {regime.get('consecutive_loss_months', '?')}",
-            f"- Worst month: {(regime.get('worst_month') or {}).get('period')} ({(regime.get('worst_month') or {}).get('return_pct', '?'):.2f}%)",
-            f"- Best month: {(regime.get('best_month') or {}).get('period')} ({(regime.get('best_month') or {}).get('return_pct', '?'):.2f}%)",
-            "",
-            "## Pair Contribution",
-            f"- Herfindahl index: {pair_contrib.get('herfindahl_index')}",
-            f"- Top winners: {pair_contrib.get('top_winners')}",
-            f"- Top losers: {pair_contrib.get('top_losers')}",
-        ])
-        if vs_rank.get("available"):
-            fallback_lines.extend([
-                "",
-                "## LEAN vs Rank Divergence",
-                f"- Divergence score: {vs_rank.get('divergence_score')}",
-                f"- Mean abs monthly diff: {vs_rank.get('mean_abs_diff_pct'):.2f}%",
-                f"- Worst divergence month: {vs_rank.get('worst_divergence_month')} ({vs_rank.get('worst_divergence_pct'):.2f}%)",
-            ])
-        output_path.write_text("\n".join(fallback_lines) + "\n", encoding="utf-8")
-
-        # Try LLM analysis if Hermes is configured
-        if not self.config.agent == AGENT_HERMES:
-            return
-        try:
-            # Build a compact context payload for the LLM
-            context_summary = {
-                "iteration": self.state.iteration,
-                "regime": regime,
-                "drawdown_episodes": dd_episodes,
-                "monthly_returns": monthly,
-                "pair_contribution": {
-                    k: v for k, v in pair_contrib.items() if k != "pairs"
-                },
-                "pair_contribution_top": (pair_contrib.get("pairs") or [])[:10],
-                "vs_rank_comparison": vs_rank,
-                "equity_curve_sample": (lean_analysis.get("equity_curve") or [])[-20:],
-            }
-            prompt_path = idir / "context" / "lean_analysis_prompt.json"
-            prompt_path.parent.mkdir(parents=True, exist_ok=True)
-            write_json(prompt_path, {
-                "task": "lean_analysis",
-                "instruction": (
-                    "You are analyzing a LEAN backtest result for a crypto rank portfolio strategy.\n"
-                    "Write a concise analysis in Markdown covering:\n"
-                    "1. **Headline P&L**: single paragraph summary (total return, max drawdown, profitable months %)\n"
-                    "2. **Time-period strengths/weaknesses**: best/worst months, consecutive loss streaks\n"
-                    "3. **Drawdown diagnosis**: for each top drawdown episode — likely cause (leverage? sector? market?)\n"
-                    "4. **Pair contribution**: top winners, top losers, concentration risk (Herfindahl)\n"
-                    "5. **LEAN vs Rank divergence**: when and why did real execution differ from ideal?\n"
-                    "6. **Next iteration suggestions**: what to keep, what to fix, what to explore\n\n"
-                    "Be specific. Reference months and depths by name. Avoid generic advice.\n"
-                    "Output ONLY the markdown analysis, no preamble."
-                ),
-                "data": context_summary,
-            })
-            hermes_out = idir / "lean_analysis_hermes.txt"
-            self._run_hermes_cli(idir, f"Read {prompt_path} and follow the task/instruction. Write your analysis output to {output_path} (overwrite it).")
-        except Exception as exc:
-            print(f"[lean_analysis] LLM analysis failed for {idir.name}: {exc}, keeping fallback markdown")
-
     def _is_current_best_iteration_dir(self, idir: Path) -> bool:
         best = self.state.best_candidate if isinstance(self.state.best_candidate, Mapping) else {}
         raw_candidate = str(best.get("candidate_path") or "").strip()
@@ -1505,7 +1094,7 @@ class StrategyLoopRunner:
         if best_dir.resolve() == idir.resolve():
             return
         _copytree_replace(idir, best_dir)
-        for name in ("evaluation.json", "lean_gate.json", "verification.json"):
+        for name in ("evaluation.json", "verification.json"):
             path = best_dir / name
             payload = load_json(path, None)
             if isinstance(payload, (dict, list)):
@@ -1527,7 +1116,6 @@ class StrategyLoopRunner:
                 self._sync_best_snapshot_from_iteration(idir)
             return
         evaluation = load_json(idir / "evaluation.json", {})
-        lean_analysis = load_json(idir / "lean_analysis.json", {}) if (idir / "lean_analysis.json").exists() else {}
         lines = [
             f"# Iteration {self.state.iteration} Analysis",
             "",
@@ -1558,34 +1146,11 @@ class StrategyLoopRunner:
             ft_metrics = freqtrade.get("metrics") if isinstance(freqtrade.get("metrics"), Mapping) else {}
             for key in sorted(ft_metrics):
                 lines.append(f"- {key}: {ft_metrics[key]}")
-        # LEAN analysis summary
-        if isinstance(lean_analysis, Mapping) and lean_analysis:
-            la_summary = _lean_analysis_summary(lean_analysis)
-            lines.extend(["", "LEAN Performance Summary:"])
-            sc = evaluation.get("score_components") or {}
-            if sc.get("lean_score") is not None:
-                lines.append(f"- lean_score: {sc['lean_score']:.2f}  (blended weight: {sc.get('score_lean_weight', 0.7)})")
-            for key, val in la_summary.items():
-                lines.append(f"- {key}: {val}")
-            regime = lean_analysis.get("regime_segments") if isinstance(lean_analysis.get("regime_segments"), Mapping) else {}
-            monthly = lean_analysis.get("monthly_returns") if isinstance(lean_analysis.get("monthly_returns"), list) else []
-            if monthly:
-                lines.extend(["", "Recent Monthly Returns (LEAN):"])
-                for m in monthly[-6:]:
-                    lines.append(f"  {m.get('period')}: {m.get('return_pct', 0):.2f}% (max_dd: {m.get('max_dd_in_period', 0):.2f}%)")
-            dd_episodes = lean_analysis.get("drawdown_episodes") if isinstance(lean_analysis.get("drawdown_episodes"), list) else []
-            if dd_episodes:
-                lines.extend(["", "Top Drawdown Episodes (LEAN):"])
-                for ep in dd_episodes:
-                    rec = f"{ep.get('recovery_days')}d" if ep.get("recovered") else "not recovered"
-                    lines.append(f"  {ep.get('start')} → {ep.get('trough')}: depth {ep.get('depth_pct', 0):.2f}%, {ep.get('duration_days')}d, recovery {rec}")
         lines.extend(
             [
                 "",
                 "Next iteration guidance:",
-                "- Optimize for LEAN P&L stability (monthly consistency, low drawdown depth) — not just rank backtest profit.",
                 "- Preserve hard risk gates before increasing leverage or turnover.",
-                "- See lean_analysis.md for LLM-generated detailed analysis.",
             ]
         )
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -2115,8 +1680,6 @@ class StrategyLoopRunner:
             findings.append({"severity": "BLOCKER", "message": "selected candidate is not backed by blind evaluation"})
         if ((final_status.get("selected") or {}).get("benchmark") or {}).get("passed") is not True:
             findings.append({"severity": "BLOCKER", "message": "selected candidate lacks passed frozen benchmark evidence"})
-        if _lean_gate_active(self.config) and _lean_gate_status(final_status.get("selected") or {}) != VERIFICATION_PASSED:
-            findings.append({"severity": "BLOCKER", "message": "selected candidate did not pass LEAN promotion gate"})
         status = VERIFICATION_FAILED if any(f.get("severity") in {"BLOCKER", "HIGH"} for f in findings) else VERIFICATION_PASSED
         context = {
             "run_id": self.config.run_id,
@@ -2168,7 +1731,6 @@ class StrategyLoopRunner:
             "- Blind holdout is run only for Pareto finalists.",
             "- Promotion requires blind selected gates plus lookahead/recursive verification status `passed`.",
             "- Promotion also requires an executed frozen benchmark pack with status `passed`.",
-            "- When `lean_gate_mode` is enabled, promotion also requires LEAN gate status `passed`.",
         ])
         protocol_path = root / "validation_protocol.md"
         protocol_path.write_text("\n".join(protocol_doc) + "\n", encoding="utf-8")
@@ -2204,11 +1766,6 @@ class StrategyLoopRunner:
         if not isinstance(evaluation, Mapping):
             return {"promoted": False, "artifacts": {}, "reason": "best evaluation.json is invalid"}
         evaluation = dict(evaluation)
-        if self._should_run_lean_gate("final", promotion_candidate=True) and not isinstance(evaluation.get("lean_gate"), Mapping):
-            self._apply_lean_gate(best_dir, evaluation, stage="final", timerange=self.config.timerange)
-            evaluation["artifact_refs"] = _artifact_refs_for_iteration(best_dir, exclude={"evaluation.json", "manifest.json"})
-            write_json(evaluation_path, evaluation)
-            write_json(best_dir / "manifest.json", build_iteration_manifest(best_dir, self.config, candidate, evaluation))
         promotion = promote_candidate(candidate, evaluation, self.config, iter_dir=best_dir, final=True)
         final_path = loop_root(self.config.run_id) / "final_promotion.json"
         write_json(final_path, promotion)
@@ -2331,19 +1888,15 @@ class StrategyLoopRunner:
             blind_eval["verification_status"] = verification_status
             base_promotion_eligible = bool(blind_eval.get("constraints_ok")) and verification_status == VERIFICATION_PASSED
             blind_eval["promotion_eligible"] = base_promotion_eligible
-            if self._should_run_lean_gate("blind", promotion_candidate=base_promotion_eligible):
-                self._apply_lean_gate(blind_dir, blind_eval, stage="blind", timerange=self.config.blind_timerange)
-                blind_eval["promotion_eligible"] = base_promotion_eligible and _lean_gate_passed(blind_eval)
             benchmark = self._run_frozen_benchmark(blind_dir, benchmark_selection, blind_result)
             blind_eval["benchmark"] = benchmark
             blind_eval["promotion_eligible"] = blind_eval["promotion_eligible"] and benchmark.get("passed") is True
-            lean_status = _lean_gate_status(blind_eval) if _lean_gate_active(self.config) else ""
             blind_eval["promotion_reason"] = (
-                "blind window, verification, LEAN, and frozen benchmark gates passed"
+                "blind window, verification, and frozen benchmark gates passed"
                 if blind_eval["promotion_eligible"]
                 else (
-                    f"blind/verification/LEAN failed: {blind_eval.get('violations') or []}; "
-                    f"verification={verification_status}; lean={lean_status or 'off'}; benchmark={benchmark['status']}"
+                    f"blind/verification failed: {blind_eval.get('violations') or []}; "
+                    f"verification={verification_status}; benchmark={benchmark['status']}"
                 )
             )
             blind_eval["artifact_refs"] = _artifact_refs_for_iteration(blind_dir, exclude={"evaluation.json", "manifest.json"})
@@ -2356,8 +1909,6 @@ class StrategyLoopRunner:
                     "score": blind_eval.get("score"),
                     "constraints_ok": blind_eval.get("constraints_ok"),
                     "verification_status": verification_status,
-                    "lean_gate_status": (blind_eval.get("lean_gate") or {}).get("status") if isinstance(blind_eval.get("lean_gate"), Mapping) else None,
-                    "lean_comparison_status": (blind_eval.get("lean_gate") or {}).get("comparison_status") if isinstance(blind_eval.get("lean_gate"), Mapping) else None,
                     "promotion_eligible": blind_eval["promotion_eligible"],
                     "blind_final": True,
                     "evaluation": blind_eval,
@@ -2541,11 +2092,6 @@ def evaluate_candidate(
     verify_policy: Optional[str] = None,
     pareto_size_per_axis: int = 3,
     benchmark_suite: str = "",
-    lean_gate_mode: str = LEAN_GATE_OFF,
-    lean_bin: str = "lean",
-    lean_timeout: Optional[int] = None,
-    lean_required_status: str = "ok",
-    lean_data_root: Optional[str] = None,
 ) -> dict[str, Any]:
     config = StrategyLoopConfig.from_args(
         tag=tag,
@@ -2572,11 +2118,6 @@ def evaluate_candidate(
         verify_policy=verify_policy,
         pareto_size_per_axis=pareto_size_per_axis,
         benchmark_suite=benchmark_suite,
-        lean_gate_mode=lean_gate_mode,
-        lean_bin=lean_bin,
-        lean_timeout=lean_timeout,
-        lean_required_status=lean_required_status,
-        lean_data_root=lean_data_root,
     )
     candidate = validate_candidate(candidate_path, default_n=config.n)
     idir = Path(candidate_path).resolve().parent
@@ -2635,11 +2176,6 @@ def evaluate_candidate(
     evaluation["validation_protocol"] = validation_protocol_summary(config)
     evaluation["verification_status"] = VERIFICATION_PASSED if config.validation_protocol == VALIDATION_SINGLE else VERIFICATION_PENDING
     evaluation["promotion_eligible"] = bool(evaluation.get("constraints_ok")) and config.validation_protocol == VALIDATION_SINGLE
-    if runner._should_run_lean_gate(
-        "iteration",
-        promotion_candidate=bool(promote) and config.validation_protocol == VALIDATION_SINGLE and config.promote_policy != PROMOTE_FINAL,
-    ):
-        runner._apply_lean_gate(idir, evaluation, stage="iteration", timerange=config.timerange)
     evaluation["promotion"] = promote_candidate(candidate, evaluation, config, iter_dir=idir)
     evaluation["artifact_refs"] = _artifact_refs_for_iteration(idir, exclude={"evaluation.json", "manifest.json"})
     write_json(idir / "evaluation.json", evaluation)

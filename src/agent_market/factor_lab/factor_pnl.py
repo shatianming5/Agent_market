@@ -404,8 +404,7 @@ def write_factor_pnl(report: Mapping[str, Any], out_dir: Path, *, stem: str = "f
 def mining_risk_config(cfg: Any) -> RiskConfig:
     """mine's portfolio risk settings: ``_lean_gate_rank_kwargs`` on the aggressive profile, whose ``RP_*``
     environment overrides apply too."""
-    kwargs = {k: v for k, v in _lean_gate_rank_kwargs(cfg).items() if k != "recompute_corr"}
-    return RiskConfig.from_profile(RISK_PROFILE_AGGRESSIVE, timeframe=cfg.timeframe, **kwargs)
+    return RiskConfig.from_profile(RISK_PROFILE_AGGRESSIVE, timeframe=cfg.timeframe, **_lean_gate_rank_kwargs(cfg))
 
 
 def _mining_window_inputs(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any

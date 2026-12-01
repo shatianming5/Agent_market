@@ -1,6 +1,6 @@
 # Agent Market — factor-lab 维护分支
 
-本分支 `factor-lab` 只维护 **Factor Lab 研究 CLI**（`scripts/factor_lab.py` + `src/agent_market/factor_lab/`）：数据、特征、因子挖掘、验证、回测、rank portfolio、LEAN 桥接、RL、组合搜索、deploy 和 Factor Hub。
+本分支 `factor-lab` 只维护 **Factor Lab 研究 CLI**（`scripts/factor_lab.py` + `src/agent_market/factor_lab/`）：数据、特征、因子挖掘、验证、回测、rank portfolio、RL、组合搜索、deploy 和 Factor Hub。
 
 > AI 协作 agent 先读 [`AGENTS.md`](AGENTS.md)。功能细节见 [`docs/features/factor_lab/README.md`](docs/features/factor_lab/README.md)。
 
@@ -80,7 +80,7 @@ python scripts/factor_lab.py shadow-reconcile --shadow-id okx_4h_shadow --fail-o
 ## 测试
 
 ```bash
-make test        # tests/ 下 22 个测试文件（factor_lab + factor_hub，共 377 个用例）
+make test        # tests/ 下 19 个测试文件（factor_lab + factor_hub，共 346 个用例）
 make compile     # AST 编译检查
 make cli-help    # factor_lab CLI --help
 ```

@@ -188,7 +188,7 @@ def _prune_vampires(panel: Any, selected: List[CandidateRecord], cfg: MiningConf
 # The MiningConfig fields that decide the REAL_TEST3 verdict: the data, the audit's thresholds, the purification
 # behind its exposure_r2, the feature filter behind its random baseline, and the FMZ gate's venue, account and
 # thresholds. The fingerprint adds the frozen selection, the panel's pairs and the gate's own factor weights and
-# risk settings. Paths, binaries and timeouts change no verdict, so a run elsewhere is not a new look.
+# risk settings. Paths and timeouts change no verdict, so a run elsewhere is not a new look.
 LOOK_FIELDS = (
     "timeframe", "data_venue", "label_period", "label_mode", "pair_reference",
     "holdout_min_lift", "holdout_min_pass_rate", "pure_residual_exposure_r2_gate",

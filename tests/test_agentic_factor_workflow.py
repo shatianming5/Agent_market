@@ -679,7 +679,7 @@ def test_holdout_look_ledger_counts_distinct_fingerprints_per_window(
     assert look("b", loose, [down], pairs=("BTC/USDT",)) == (9, 11)  # other pairs read
     # The same verdict inputs from another machine or with the pairs listed in another order: not a new look.
     elsewhere = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"), lean_gate_min_trades=1,
-                                    lean_gate_bin="/opt/lean/bin/lean", lean_gate_timeout=600, lean_gate_data_root="/x")
+                                    cache_dir="/x/cache", llm_timeout=600, stale_timeout=600)
     assert look("b", elsewhere, [down], pairs=("ETH/USDT", "BTC/USDT")) == (9, 12)
 
     def two(agree: int) -> list:
