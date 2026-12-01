@@ -411,8 +411,7 @@ def _mining_window_inputs(panel: pd.DataFrame, candidates: Sequence[Any], cfg: A
     factors = factors_from_candidates(candidates)
     load_start, warmup = _warmup_start_for_rank_signals(str(start), risk_cfg, [f.expression for f in factors])
     dates = pd.to_datetime(panel["date"], utc=True)
-    warmup["panel_start"] = dates.min().isoformat()
-    warmup["panel_covers_warmup"] = bool(dates.min() <= _coerce_utc_timestamp(load_start))
+    warmup = panel_warmup_report(warmup, load_start, dates)
     sub = panel.loc[(dates >= _coerce_utc_timestamp(load_start)) & (dates < _coerce_utc_timestamp(end))]
     venue = sub[["date", "__pair__", "open", "high", "low", "close", "volume"]]
     return sub, venue, factors, risk_cfg, warmup

@@ -127,9 +127,18 @@ def test_warmup_reaches_back_over_the_longest_expression_window(panel, tmp_path)
     ("shift(pct_change(close, 6), 2) * diff(sig)", 8), ("ema(sig, 20)", 60), ("impact_proxy(30)", 30),
     ("roll_mean(sig, int_window)", 0), ("roll_mean(sig,", 0),
     ("roll_mean(sig, 24*7)", 168), ("roll_mean(ts_z(sig, 2 * (6 + 6)), 24*7)", 192),  # constant arithmetic
+    ("roll_mean(sig, '9'*3)", 0),  # numbers only
 ])
 def test_expression_lookback_bars(expression: str, bars: int) -> None:
     assert expression_lookback_bars(expression) == bars
+
+
+def test_an_absurd_window_is_reported_instead_of_overflowing_the_load_start() -> None:
+    from agent_market.factor_lab.rank_portfolio_signals import _warmup_start_for_rank_signals
+
+    cfg = RiskConfig.from_profile("aggressive", timeframe="4h")
+    load_start, report = _warmup_start_for_rank_signals("2024-03-01", cfg, ["roll_mean(sig, 10**9)"])
+    assert report["expression_lookback_bars"] == 10**9 and pd.Timestamp(load_start).year == 1924
 
 
 def test_pack_follows_a_stop_or_liquidation_distance_that_moves_while_the_weights_stay() -> None:

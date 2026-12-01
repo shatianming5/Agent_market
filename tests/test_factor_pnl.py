@@ -162,7 +162,7 @@ def test_tag_readers_of_an_agentic_checkpoint_take_the_gate_direction(tmp_path: 
     """The checkpoint keeps survivors from before the selection froze a direction; for an agentic survivor
     every --tag reader still takes the sign the gate freezes (the raw IC), and a legacy one keeps its rule."""
     from agent_market.factor_lab import mining
-    from agent_market.factor_lab.rank_portfolio import factor_direction, load_candidates, rank_export
+    from agent_market.factor_lab.rank_portfolio import factor_direction, load_candidates, rank_export, rank_sweep
 
     monkeypatch.setattr(mining, "LAB_STATE", tmp_path / "state")
     split = dict(raw_ic=0.3, neutralized_ic=-0.02, oos_ic=-0.02, sign_agree=10, residual_ic_ratio=1.0)
@@ -193,6 +193,11 @@ def test_tag_readers_of_an_agentic_checkpoint_take_the_gate_direction(tmp_path: 
     export = rank_export(tag="ftag", venue="okx", timeframe="1h", data_venue="okx", start="2024-01-03",
                          pairs=sorted(panel["__pair__"].unique()), recompute_corr=False)
     assert export["signal_warmup"] == report["signal_warmup"]
+    sweep = rank_sweep(tag="ftag", venue="okx", timeframe="1h", data_venue="okx", start="2024-01-03", end="2024-03-01",
+                       pairs=sorted(panel["__pair__"].unique()), gross_caps=(1.0,), top_ks=(1,), score_thresholds=(1.5,),
+                       rebalance_hours_values=(8,))
+    assert sweep["signal_warmup"]["panel_covers_warmup"] is False
+    assert sweep["results"][0]["signal_warmup"] == sweep["signal_warmup"]
 
 
 def test_funding_settles_once_per_8h_boundary_for_any_bar_size() -> None:
@@ -208,7 +213,7 @@ def test_funding_settles_once_per_8h_boundary_for_any_bar_size() -> None:
 
 @pytest.mark.parametrize("freq, timeframe, n, first, last", [
     ("15min", "15m", 200, "2024-01-01 08:00", "2024-01-03 00:00"),  # bars to 01-03 01:45
-    ("1D", "1d", 6, "2024-01-02", "2024-01-06 16:00"),  # the 01-06 position is taken to last one more day
+    ("1D", "1d", 6, "2024-01-02", "2024-01-05 16:00"),  # the position entered at the last open pays nothing
 ])
 def test_research_backtest_charges_each_settlement_once(monkeypatch: pytest.MonkeyPatch, freq, timeframe, n, first,
                                                         last) -> None:
@@ -233,17 +238,18 @@ def test_research_backtest_charges_each_settlement_once(monkeypatch: pytest.Monk
 
 
 @pytest.mark.parametrize("dates, timeframe, weights, paid", [
-    # 1d: the position set at a close is held over the next day and pays that day's three settlements
+    # 1d: the position set at a close is held over the next day and pays that day's three settlements; the one
+    # entered at the last open (01-06) is never closed in the data: no price P&L is booked for it and no funding
     (pd.date_range("2024-01-01", periods=6, freq="1D", tz="UTC"), "1d", [0.5, -0.25, 1.0, 0.0, 0.5, 0.75],
-     {0.5: ["2024-01-02", "2024-01-02 08:00", "2024-01-02 16:00", "2024-01-06", "2024-01-06 08:00",
-            "2024-01-06 16:00"],
+     {0.5: ["2024-01-02", "2024-01-02 08:00", "2024-01-02 16:00"],
       -0.25: ["2024-01-03", "2024-01-03 08:00", "2024-01-03 16:00"],
       1.0: ["2024-01-04", "2024-01-04 08:00", "2024-01-04 16:00"]}),
-    # 1h with no bars 11:00-19:00: the 09:00 position is held from 10:00 to 20:00 and pays 16:00
+    # 1h with no bars 11:00-19:00: the 09:00 position is held from 10:00 to 20:00 and pays 16:00; the -0.75 one is
+    # entered at the last open (01-02 00:00, a settlement instant) and pays nothing
     (pd.date_range("2024-01-01 05:00", "2024-01-01 10:00", freq="1h", tz="UTC").append(
         pd.date_range("2024-01-01 20:00", "2024-01-02 00:00", freq="1h", tz="UTC")), "1h",
      [0.5, -0.5, 0.25, -0.25, 1.0, -1.0, 0.5, 0.5, 0.5, -0.75, 0.3],
-     {0.25: ["2024-01-01 08:00"], 1.0: ["2024-01-01 16:00"], -0.75: ["2024-01-02"]}),
+     {0.25: ["2024-01-01 08:00"], 1.0: ["2024-01-01 16:00"]}),
 ])
 def test_funding_is_paid_by_the_position_held_at_each_settlement(monkeypatch: pytest.MonkeyPatch, dates, timeframe,
                                                                  weights, paid) -> None:

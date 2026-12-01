@@ -251,16 +251,15 @@ DEFAULT_FUNDING_8H: float = DEFAULT_FUNDING_DAILY / 3  # per-8h fallback when fe
 
 def _hold_spans(df: pd.DataFrame) -> Tuple[pd.Series, pd.Series]:
     """When the position each row sets is held: from its pair's next open to the open after, the span the row's
-    price P&L (open[T+1] -> open[T+2]) covers. A span that ends past the data is taken to be as long as the bar before it."""
+    price P&L (open[T+1] -> open[T+2]) covers. The last two rows of a pair have no such span: no price P&L, no funding."""
     dates = df.groupby("pair", sort=False)["date"]
-    start = dates.shift(-1)
-    return start, dates.shift(-2).fillna(start + (start - df["date"]))
+    return dates.shift(-1), dates.shift(-2)
 
 
 def _settlements(start: Any, end: Any) -> List[pd.Timestamp]:
     """Funding instants (00:00 / 08:00 / 16:00 UTC) in [start, end): the ones a position held over that span pays,
     so a settlement on a bar boundary falls to the position opened at it."""
-    if pd.isna(start):
+    if pd.isna(start) or pd.isna(end):
         return []
     return [t for t in pd.date_range(start.ceil("8h"), end, freq="8h") if t < end]
 
@@ -765,6 +764,7 @@ def rank_sweep(
     )
     load_start, warmup_report = _warmup_start_for_rank_signals(start, warmup_cfg, [f.expression for f in selected])
     feature_panel = load_feature_panel(pairs=pairs, timeframe=tf, data_venue=feature_venue, start=load_start, end=end)
+    warmup_report = panel_warmup_report(warmup_report, load_start, feature_panel["date"])
     venue_panel = load_venue_ohlcv(venue=venue, timeframe=tf, pairs=pairs, start=load_start, end=end)
     scores, score_report = compute_ensemble_scores(feature_panel, selected)
     if int(score_report.get("used_factor_count", 0) or 0) <= 0:

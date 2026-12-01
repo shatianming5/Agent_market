@@ -598,8 +598,8 @@ def expression_lookback_bars(expression: str) -> int:
         if idx >= len(node.args):
             return inner + (name == "diff")  # diff(x) is one bar; zscore(x) has no window
         arg = node.args[idx]
-        if not all(isinstance(n, (ast.Constant, ast.BinOp, ast.UnaryOp, ast.operator, ast.unaryop))
-                   for n in ast.walk(arg)):
+        if not all(isinstance(n.value, (int, float)) if isinstance(n, ast.Constant)
+                   else isinstance(n, (ast.BinOp, ast.UnaryOp, ast.operator, ast.unaryop)) for n in ast.walk(arg)):
             return inner  # shortcut: a window that reads a column counts as 0, upgrade if the DSL ever allows one
         try:  # a number or constant arithmetic such as 24*7, as the engine evaluates it
             window = abs(int(eval(compile(ast.Expression(arg), "<window>", "eval"), {"__builtins__": {}})))
@@ -640,7 +640,8 @@ def _warmup_start_for_rank_signals(start: Optional[str], cfg: RiskConfig, expres
     if warmup_bars <= 0:
         return start, {"enabled": False, "requested_start": start_ts.isoformat()}
 
-    warmup_minutes = int(warmup_bars * timeframe_minutes(tf))
+    # Capped at 100 years so an absurd window is reported as not covered instead of overflowing the timestamp.
+    warmup_minutes = min(int(warmup_bars * timeframe_minutes(tf)), 100 * 365 * 24 * 60)
     load_start_ts = start_ts - pd.Timedelta(minutes=warmup_minutes)
     load_start = load_start_ts.strftime("%Y-%m-%d %H:%M:%S")
     return load_start, {
