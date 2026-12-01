@@ -16,8 +16,9 @@ import pytest
 from fmz_fake import FakeFmz, bars_from_panel
 
 from agent_market.factor_hub import db as hub_db
-from agent_market.factor_lab import agent_miner, agent_probe, holdout_audit, mining, workflow
+from agent_market.factor_lab import agent_miner, agent_probe, factor_pnl, holdout_audit, mining, workflow
 from agent_market.factor_lab.fmz_basket import backtest as fmz_backtest
+from agent_market.factor_lab.rank_portfolio import _candidate_from_row, select_factor_records
 
 # 24 pairs: the per-date exposure regression has 11 regressors, so 12 pairs would leave ~1 dof and
 # strip most of any factor's IC (residual_ic_ratio < the rank portfolio's 0.8 selection gate).
@@ -209,6 +210,27 @@ def test_agent_probe_cli_scores_on_pre_holdout_panel_only(env: dict, market: dic
     assert missing["rejection_reasons"] == ["invalid_expr"]
 
 
+@pytest.mark.parametrize("expr", ["z(x)", "close - zscore(x)", "roll_mean(winsorize(x, 0.05), 5)",
+                                  "pct_change(close, -3)", "pct_change(close, 0 - 3)", "zscore_xs(x, 1)",
+                                  "rank_xs(x, 1)", "x * corr_xs(x, shift(close, 0), 1)", "zscore_xs(x, close > 0)",
+                                  "neutralize(x, close)"])
+def test_probe_rejects_lookahead_functions_without_scoring_them(expr: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mining, "eval_ic", lambda *a, **k: pytest.fail("a look-ahead candidate must not be scored"))
+
+    res = agent_probe.probe_expression(pd.DataFrame(), expr, mining.MiningConfig(), allowed_columns={"x", "close"},
+                                       feature_stats={}, pool_ranks={})
+
+    assert not res["passes"] and res["rejection_reasons"] == ["lookahead"]
+    assert res["detail"] in res["repair_hints"]["mutation_hints"]  # the failure card carries the fix
+    assert "pct_change" in expr or "ts_z(x, window)" in res["detail"]
+
+
+def test_causal_forms_pass_the_lookahead_check() -> None:
+    assert agent_probe.lookahead_detail("zscore(x, 20) + ts_z(x, 20) - pct_change(close, 3) + clip(x, -3, 3)") == ""
+    assert agent_probe.lookahead_detail("pct_change(close, 3.0)") == ""  # the engine reads a whole float as int
+    assert agent_probe.lookahead_detail("pct_change(close, 2.5)")
+
+
 # B3 --------------------------------------------------------------------------------------------
 
 def _assert_published(env: dict) -> None:
@@ -249,6 +271,8 @@ def _assert_published(env: dict) -> None:
     assert {"hypothesis", "orthogonality_claim", "train_ic", "oos_ic", "val_ic", "holdout_ic", "neutralized_ic",
             "exposure_r2", "turnover", "primary_family", "sign_agree", "origin"} <= set(exported[0])
     assert exported[0]["origin"].startswith("agent:") and exported[0]["holdout_ic"] > 0.1
+    frozen = json.loads((wdir / "holdout_candidates.json").read_text())["survivors"][0]["frozen_direction"]
+    assert exported[0]["frozen_direction"] == row["direction"] == frozen == 1.0
 
     memory = _memory(env)
     assert [c["expression"] for c in memory["factor_cards"] if c["gate_pass"]] == [GOOD]
@@ -318,6 +342,10 @@ def test_workflow_publishes_and_failure_memory_reaches_next_round_and_resume_ski
     assert BAD in [a["expression"] for a in ctx2["avoid_examples"]]
     assert GOOD in [p["expression"] for p in ctx2["pool"]]
     assert BAD in (env["state"] / "iterations" / "loop_0002" / "prompt.md").read_text()
+    # loop 2's `zscore(noise_a)` is the full-sample form: the workflow's own re-evaluation rejects it too
+    loop2 = json.loads((it / "loop_0002" / "evaluation.json").read_text())["candidates"]
+    assert [(r["expression"], r["status"], r["probe"]["rejection_reasons"]) for r in loop2] == [
+        ("zscore(noise_a)", "rejected", ["lookahead"])]
 
     env["expressions"].unlink()
     passed = workflow.run_agentic_factor_workflow(_cfg(market, rounds=2), tag="unit", resume=True)
@@ -335,6 +363,25 @@ def test_legacy_checkpoint_without_new_fields_still_loads(env: dict) -> None:
     loop, survivors, evaluated = mining.load_state("unit")
     assert loop == 3 and survivors[0].holdout_ic == 0.0 and survivors[0].hypothesis == "" and evaluated == {"close"}
 
+
+
+def test_resume_drops_checkpoint_survivors_the_probe_now_rejects(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    monkeypatch.setenv("FAKE_AGENT_PLAN", json.dumps({"1": [GOOD], "repair": REPAIR}))
+    workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
+    loop, survivors, evaluated = mining.load_state("unit")
+    leaky = f"z({GOOD})"  # a survivor of an older run, saved before the probe rejected z() as look-ahead
+    mining.save_state("unit", loop, [survivors[0], replace(survivors[0], expression=leaky)], evaluated)
+
+    selected = workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=True)
+
+    assert [c.expression for c in selected] == [GOOD]
+    summary = json.loads((env["state"] / "workflow_summary.json").read_text())
+    assert summary["n_survivors"] == 1 and summary["resume_dropped_lookahead"] == [leaky]
+    assert f"`{leaky}`" in (env["state"] / "workflow_summary.md").read_text()
 
 # Review fixes: frozen selection (B1), search-period-only memory (B2), N1-N3 ---------------------
 
@@ -488,9 +535,10 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
     assert eval_demo["candidates"] == []
     ctx_demo = json.loads((tmp_path / "run_max" / "iterations" / "loop_0001" / "context" / "prepare.json").read_text(encoding="utf-8"))
     assert "roll_mean" in ctx_demo["allowed_functions"]
-    assert not ({"rank_xs", "zscore_xs", "corr_xs", "neutralize", "z"} & set(ctx_demo["allowed_functions"]))
+    assert not ({"rank_xs", "zscore_xs", "corr_xs", "neutralize", "z", "winsorize"} & set(ctx_demo["allowed_functions"]))
     rendered = (tmp_path / "run_max" / "iterations" / "loop_0001" / "prompt.md").read_text(encoding="utf-8")
     assert "`roll_mean(x, w)`" in rendered and '--expr="<EXPR>"' in rendered
+    assert "`winsorize(x, p)`" not in rendered and "`z(x)`" not in rendered  # full-sample forms are not offered
 
 
 def test_panel_builders_merge_side_features_causally_like_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -639,6 +687,9 @@ def test_val3_dollar_ledger_prunes_fee_vampire_before_freeze_and_holdout_bill_is
     assert holdout["start"] == WINDOWS["real_test3"][0] and holdout["exprs"] == [GOOD]
     assert holdout["feature_max"] < pd.Timestamp(WINDOWS["real_test3"][1], tz="UTC")
     assert (wdir / "holdout_factor_pnl.json").exists() and (wdir / "holdout_factor_pnl.md").exists()
+    for stem in ("val_factor_pnl", "holdout_factor_pnl"):  # each ledger says whether the panel covers its warm-up
+        warmup = json.loads((wdir / f"{stem}.json").read_text())["signal_warmup"]
+        assert warmup["panel_covers_warmup"] is True and warmup["warmup_bars"] > 0
     exported = json.loads(env["expressions"].read_text())["expressions"]
     assert [r["expression"] for r in exported] == [GOOD]
     assert {"holdout_standalone_net_usd", "holdout_marginal_net_usd", "holdout_gross_usd", "holdout_friction_usd",
@@ -702,6 +753,35 @@ def test_mine_export_refuses_the_gated_path_for_an_agentic_tag(
     (mining.state_dir("unit_diverse") / "workflow").mkdir()
     with pytest.raises(RuntimeError, match="tag `unit_diverse` was mined by the agentic workflow.*tag `unit` collides"):
         mining.export_top("unit", diverse=True)
+
+
+def test_audit_ledger_gate_and_export_read_the_one_frozen_direction(env: dict, market: dict) -> None:
+    cfg = _cfg(market)
+    workflow._prepare_config(cfg)  # noqa: SLF001
+    big, _ = mining.build_big(timeframe="4h", label_bars=3, data_dir=cfg.data_dir, data_venue="okx",
+                              pairs=cfg.pairs, cache_dir=cfg.cache_dir)
+
+    def split() -> mining.CandidateRecord:  # the raw and the neutralized validation IC disagree on the sign
+        return mining.CandidateRecord(expression=GOOD, origin="unit", raw_ic=0.3, neutralized_ic=-0.02, oos_ic=-0.02,
+                                      residual_ic_ratio=1.0, sign_agree=10)
+
+    def directions(cand: mining.CandidateRecord) -> list:
+        audit = holdout_audit.audit_factors(big, [cand], cfg, out_dir=env["tmp"], base_feats=["noise_a"])
+        return [audit["factors"][0]["direction"],
+                factor_pnl.factors_from_candidates([cand])[0].direction,  # the dollar ledger and the FMZ gate
+                select_factor_records([cand])[0][0].direction]  # rank-export
+
+    cand = split()
+    holdout_audit.freeze_directions([cand])
+    assert cand.frozen_direction == 1.0  # the series every consumer trades is the raw expression
+    assert directions(cand) == [1.0, 1.0, 1.0]
+    row = {**mining._candidate_export_row(cand, 0), "frozen_direction": cand.frozen_direction}  # noqa: SLF001
+    assert directions(_candidate_from_row(row)) == [1.0, 1.0, 1.0]  # and survives the export file
+    # a survivor saved before the selection froze a direction, as the checkpoint holds it: every reader still
+    # takes the gate's sign
+    unfrozen = split()
+    unfrozen.origin = "agent:hermes:loop1"
+    assert directions(unfrozen) == [1.0, 1.0, 1.0]
 
 
 def test_holdout_lift_check_fails_when_no_random_expression_evaluates(env: dict, market: dict) -> None:

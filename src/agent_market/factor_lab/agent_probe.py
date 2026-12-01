@@ -3,7 +3,7 @@
 Usage (from inside an agent loop directory)::
 
     python -m agent_market.factor_lab.agent_probe --context context/prepare.json \
-        --expr "z(feature_a) - z(feature_b)" [--expr ...] [--candidates-file candidates.json]
+        --expr "ts_z(feature_a, 48) - ts_z(feature_b, 48)" [--expr ...] [--candidates-file candidates.json]
 
 The probe only reads the pre-truncated panel named in ``prepare.json``. That
 panel ends before ``real_test3[0]`` minus the embargo and its forward labels are
@@ -97,6 +97,36 @@ def repair_hints(reasons: Sequence[str], metrics: Mapping[str, Any]) -> Dict[str
     return recipe
 
 
+def lookahead_detail(expr: str) -> str:
+    """Why a candidate reads bars after the one it scores, or "" when it does not.
+
+    ``z(x)``, one-argument ``zscore(x)`` and ``winsorize(x, p)`` take their mean / std / quantiles over the whole
+    series, and so do ``rank_xs`` / ``zscore_xs`` / ``corr_xs`` / ``neutralize`` on the one-pair series a candidate
+    is scored on, whatever their arguments. ``pct_change(x, n)`` reads forward unless ``n`` is a positive whole
+    constant. The expression engine still evaluates all of them for saved libraries; a new candidate of the
+    agentic ``mine`` may not.
+    """
+    for node in ast.walk(ast.parse(expr, mode="eval")):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+            continue
+        name = node.func.id
+        if name in ("z", "winsorize") or (name == "zscore" and len(node.args) == 1):
+            return (f"{name}() takes its statistics over the whole sample, later bars included (look-ahead); use "
+                    "ts_z(x, window) with a rolling window instead (clip(ts_z(x, window), -3, 3) to cap outliers)")
+        if name in ("rank_xs", "zscore_xs", "corr_xs", "neutralize"):
+            return (f"{name}() is a cross-sectional op: on one pair's series it works over the whole sample, later "
+                    "bars included (look-ahead); ranking and neutralization across pairs run downstream, so use "
+                    "ts_z(x, window) for a per-pair scale")
+        if name == "pct_change" and len(node.args) == 2:
+            try:
+                n = ast.literal_eval(node.args[1])
+            except ValueError:
+                n = None
+            if not (isinstance(n, (int, float)) and n > 0 and float(n).is_integer()):  # the engine takes int(n)
+                return "pct_change(x, n) needs a whole constant n > 0: n <= 0 reads later bars (look-ahead)"
+    return ""
+
+
 def _unique(items: Iterable[str]) -> List[str]:
     out: List[str] = []
     for item in items:
@@ -130,6 +160,12 @@ def probe_expression(
     except SyntaxError as exc:
         out.update(rejection_reasons=["invalid_expr"], detail=f"syntax error: {exc.msg}")
         out["repair_hints"] = repair_hints(out["rejection_reasons"], {})
+        return out
+    detail = lookahead_detail(expr)
+    if detail:
+        hints = repair_hints(["lookahead"], {})
+        hints["mutation_hints"].append(detail)
+        out.update(rejection_reasons=["lookahead"], detail=detail, repair_hints=hints)
         return out
     reason, detail = mining._feature_rejection_detail(  # noqa: SLF001
         expr, allowed_columns=allowed_columns, feature_stats=dict(feature_stats), cfg=cfg,

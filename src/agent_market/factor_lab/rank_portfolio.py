@@ -19,7 +19,7 @@ from .rank_portfolio_models import (  # noqa: F401
     _normalize_pair, _parse_pair_list, snap_funding_timestamp,
 )
 from .rank_portfolio_selection import (  # noqa: F401
-    _candidate_from_row, load_candidates, _ic_for_direction, _residual_ratio, _factor_score,
+    _candidate_from_row, load_candidates, _ic_for_direction, factor_direction, _residual_ratio, _factor_score,
     _passes_factor_gates, _rank_corr_from_cache, _greedy_select, select_factor_records,
     _mining_config_from_tag, _mining_config_from_candidate_state, _candidate_state_manifest,
     _resolve_rank_pair_universe, build_rank_cache_for_selection,
@@ -32,7 +32,7 @@ from .rank_portfolio_signals import (  # noqa: F401
     add_causal_edge_columns, _enforce_exposure_caps, _optional_float, _regime_allows_entries,
     _passes_entry_filters, _should_exit_held, _passes_score_threshold, _coerce_utc_timestamp,
     _warmup_start_for_rank_signals, build_rank_signals, _artifact_dir, write_signal_files,
-    write_selected_factors,
+    write_selected_factors, expression_lookback_bars, panel_warmup_report,
 )
 
 
@@ -181,7 +181,7 @@ def rank_export(
         short_exit_market_ma_gap=short_exit_market_ma_gap,
         exclude_pairs=exclude_pairs,
     )
-    load_start, warmup_report = _warmup_start_for_rank_signals(start, risk_cfg)
+    load_start, warmup_report = _warmup_start_for_rank_signals(start, risk_cfg, [f.expression for f in selected])
     feature_panel = load_feature_panel(pairs=pairs, timeframe=tf, data_venue=feature_venue, start=load_start, end=end)
     venue_panel = load_venue_ohlcv(venue=venue, timeframe=tf, pairs=pairs, start=load_start, end=end)
     scores, score_report = compute_ensemble_scores(feature_panel, selected)
@@ -209,7 +209,7 @@ def rank_export(
         "selection": selection_report,
         "scores": score_report,
         "signal_report": signal_report,
-        "signal_warmup": warmup_report,
+        "signal_warmup": panel_warmup_report(warmup_report, load_start, feature_panel["date"]),
     }
     (out_dir / "rank_export.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
     return summary
@@ -249,6 +249,21 @@ def _load_funding_panel(pairs: Iterable[str]) -> Dict[Tuple[str, pd.Timestamp], 
 DEFAULT_FUNDING_8H: float = DEFAULT_FUNDING_DAILY / 3  # per-8h fallback when feather absent
 
 
+def _hold_spans(df: pd.DataFrame) -> Tuple[pd.Series, pd.Series]:
+    """When the position each row sets is held: from its pair's next open to the open after, the span the row's
+    price P&L (open[T+1] -> open[T+2]) covers. The last two rows of a pair have no such span: no price P&L, no funding."""
+    dates = df.groupby("pair", sort=False)["date"]
+    return dates.shift(-1), dates.shift(-2)
+
+
+def _settlements(start: Any, end: Any) -> List[pd.Timestamp]:
+    """Funding instants (00:00 / 08:00 / 16:00 UTC) in [start, end): the ones a position held over that span pays,
+    so a settlement on a bar boundary falls to the position opened at it."""
+    if pd.isna(start) or pd.isna(end):
+        return []
+    return [t for t in pd.date_range(start.ceil("8h"), end, freq="8h") if t < end]
+
+
 def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, Any]:
     df = signals.copy().sort_values(["pair", "date"]).reset_index(drop=True)
     df["date"] = pd.to_datetime(df["date"], utc=True)
@@ -265,6 +280,7 @@ def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, A
         sub["ret_next"] = (sub["next_next_open"] / sub["next_open"].clip(lower=1e-12)) - 1.0
         pieces.append(sub)
     df = pd.concat(pieces, ignore_index=True)
+    df["hold_start"], df["hold_end"] = _hold_spans(df)
 
     # Load funding rates (8h cadence). Missing pairs fall back to DEFAULT_FUNDING_8H.
     unique_pairs = list(df["pair"].unique())
@@ -273,6 +289,7 @@ def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, A
 
     controller = AccountRiskController(cfg)
     prev_weights: Dict[str, float] = {}
+    prev_spans: Dict[str, Tuple[Any, Any]] = {}
     stopped_sides: Dict[str, int] = {}
     has_rebal = "rp_rebalance" in df.columns
     use_stop = str(getattr(cfg, "stop_mode", "stateful") or "stateful").strip().lower() != "none"
@@ -312,11 +329,13 @@ def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, A
         stop_exit_turnover = 0.0
         weights_now: Dict[str, float] = {}
         end_weights: Dict[str, float] = {}
+        spans: Dict[str, Tuple[Any, Any]] = {}
         for _, row in g.iterrows():
             pair = str(row["pair"])
             weight = float(row.get("rp_target_weight", 0.0) or 0.0)
             weights_now[pair] = weight
             end_weights[pair] = weight
+            spans[pair] = (row["hold_start"], row["hold_end"])
             if abs(weight) <= 0 or not np.isfinite(row.get("ret_next", np.nan)):
                 continue
             side = 1.0 if weight > 0 else -1.0
@@ -343,12 +362,12 @@ def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, A
                     stopped_sides[pair] = int(np.sign(weight))
             pnl += abs(weight) * side_ret
 
-        if hasattr(date, "hour") and date.hour in (0, 8, 16):
-            for pair, w in prev_weights.items():
-                if abs(w) < 1e-9:
-                    continue
-                norm = pair.upper().replace(" ", "")
-                fr = funding_panel.get((norm, date), DEFAULT_FUNDING_8H)
+        for pair, w in prev_weights.items():  # the positions the previous bar set, each over its own span
+            if abs(w) < 1e-9:
+                continue
+            norm = pair.upper().replace(" ", "")
+            for instant in _settlements(*prev_spans[pair]):  # a sub-8h bar has at most one, a 1d bar three
+                fr = funding_panel.get((norm, instant), DEFAULT_FUNDING_8H)
                 funding_adj = -w * fr
                 pnl += funding_adj
                 total_funding_paid -= funding_adj
@@ -361,7 +380,7 @@ def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, A
         net_ret = pnl - cost
         equity *= max(0.0, 1.0 + net_ret)
         controller.update(date, equity)
-        prev_weights = end_weights
+        prev_weights, prev_spans = end_weights, spans
         rows.append({
             "date": date,
             "equity": equity,
@@ -743,8 +762,9 @@ def rank_sweep(
         edge_lookback_hours=edge_lookback_hours,
         edge_min_periods=edge_min_periods,
     )
-    load_start, warmup_report = _warmup_start_for_rank_signals(start, warmup_cfg)
+    load_start, warmup_report = _warmup_start_for_rank_signals(start, warmup_cfg, [f.expression for f in selected])
     feature_panel = load_feature_panel(pairs=pairs, timeframe=tf, data_venue=feature_venue, start=load_start, end=end)
+    warmup_report = panel_warmup_report(warmup_report, load_start, feature_panel["date"])
     venue_panel = load_venue_ohlcv(venue=venue, timeframe=tf, pairs=pairs, start=load_start, end=end)
     scores, score_report = compute_ensemble_scores(feature_panel, selected)
     if int(score_report.get("used_factor_count", 0) or 0) <= 0:
