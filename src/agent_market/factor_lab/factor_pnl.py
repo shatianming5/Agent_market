@@ -402,34 +402,38 @@ def write_factor_pnl(report: Mapping[str, Any], out_dir: Path, *, stem: str = "f
 
 
 def _mining_window_inputs(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
-                          ) -> Tuple[pd.DataFrame, pd.DataFrame, List[SelectedFactor], RiskConfig]:
-    """Rows of ``panel`` strictly before ``end`` with the rank-export warm-up before ``start``, and mine's
-    portfolio risk settings (``_lean_gate_rank_kwargs``)."""
+                          ) -> Tuple[pd.DataFrame, pd.DataFrame, List[SelectedFactor], RiskConfig, Dict[str, Any]]:
+    """Rows of ``panel`` strictly before ``end`` with the rank-export warm-up before ``start``, mine's
+    portfolio risk settings (``_lean_gate_rank_kwargs``) and the warm-up report, which says whether the
+    panel reaches back that far."""
     kwargs = {k: v for k, v in _lean_gate_rank_kwargs(cfg).items() if k != "recompute_corr"}
     risk_cfg = RiskConfig.from_profile(RISK_PROFILE_AGGRESSIVE, timeframe=cfg.timeframe, **kwargs)
-    load_start, _ = _warmup_start_for_rank_signals(str(start), risk_cfg)
+    factors = factors_from_candidates(candidates)
+    load_start, warmup = _warmup_start_for_rank_signals(str(start), risk_cfg, [f.expression for f in factors])
     dates = pd.to_datetime(panel["date"], utc=True)
+    warmup["panel_start"] = dates.min().isoformat()
+    warmup["panel_covers_warmup"] = bool(dates.min() <= _coerce_utc_timestamp(load_start))
     sub = panel.loc[(dates >= _coerce_utc_timestamp(load_start)) & (dates < _coerce_utc_timestamp(end))]
     venue = sub[["date", "__pair__", "open", "high", "low", "close", "volume"]]
-    return sub, venue, factors_from_candidates(candidates), risk_cfg
+    return sub, venue, factors, risk_cfg, warmup
 
 
 def mining_window_dollars(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
                           ) -> Dict[str, Any]:
     """Ledger for mine's frozen selection on rows of ``panel`` strictly before ``end``, trading from ``start``."""
-    sub, venue, factors, risk_cfg = _mining_window_inputs(panel, candidates, cfg, start=start, end=end)
+    sub, venue, factors, risk_cfg, _ = _mining_window_inputs(panel, candidates, cfg, start=start, end=end)
     return evaluate_factor_dollars(sub, venue, factors, risk_cfg,
                                    capital_usd=float(cfg.capital_usd), min_notional_usd=float(cfg.min_notional_usd),
                                    trading_start=start)
 
 
 def mining_window_signals(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
-                          ) -> Tuple[pd.DataFrame, List[Dict[str, str]], RiskConfig]:
+                          ) -> Tuple[pd.DataFrame, List[Dict[str, str]], RiskConfig, Dict[str, Any]]:
     """The target weights behind ``mining_window_dollars``' portfolio row (the FMZ gate replays them), the
-    factors that failed to evaluate and the risk settings."""
-    sub, venue, factors, risk_cfg = _mining_window_inputs(panel, candidates, cfg, start=start, end=end)
+    factors that failed to evaluate, the risk settings and the warm-up report."""
+    sub, venue, factors, risk_cfg, warmup = _mining_window_inputs(panel, candidates, cfg, start=start, end=end)
     signals, errors = portfolio_signals(sub, venue, factors, risk_cfg, trading_start=start)
-    return signals, errors, risk_cfg
+    return signals, errors, risk_cfg, warmup
 
 
 def run_factor_pnl(
@@ -474,7 +478,7 @@ def run_factor_pnl(
         cfg.fee_rate = float(fee_rate)
     if slippage is not None:
         cfg.slippage = float(slippage)
-    load_start, _ = _warmup_start_for_rank_signals(start, cfg)
+    load_start, _ = _warmup_start_for_rank_signals(start, cfg, [f.expression for f in factors])
     feature_panel = load_feature_panel(pairs=pair_list, timeframe=tf, data_venue=feature_venue, start=load_start,
                                        end=end)
     venue_panel = load_venue_ohlcv(venue=venue, timeframe=tf, pairs=pair_list, start=load_start, end=end)

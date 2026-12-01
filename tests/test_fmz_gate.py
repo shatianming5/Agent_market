@@ -18,6 +18,7 @@ from agent_market.factor_lab import factor_pnl, fmz_gate, mining
 from agent_market.factor_lab import fmz_gate_strategy as strat
 from agent_market.factor_lab.fmz_basket import backtest
 from agent_market.factor_lab.rank_portfolio import AccountRiskController, RiskConfig
+from agent_market.factor_lab.rank_portfolio_signals import expression_lookback_bars
 
 START, END = "2024-02-10", "2024-03-10"
 H4 = 4 * 3600 * 1000
@@ -66,7 +67,7 @@ def test_pack_holds_every_change_of_the_signals_the_local_ledger_prices(panel, m
     monkeypatch.setattr(factor_pnl, "simulate_dollar_ledger",
                         lambda signals, *a, **k: (priced.append(signals), ledger(signals, *a, **k))[1])
     factor_pnl.mining_window_dollars(panel, SELECTED, cfg, start=START, end=END)
-    signals, errors, risk_cfg = factor_pnl.mining_window_signals(panel, SELECTED, cfg, start=START, end=END)
+    signals, errors, risk_cfg, _ = factor_pnl.mining_window_signals(panel, SELECTED, cfg, start=START, end=END)
     pd.testing.assert_frame_equal(signals, priced[0])  # the gate replays what holdout_factor_pnl's portfolio row prices
     assert errors == [] and risk_cfg.stop_mode == "stateful"
 
@@ -94,6 +95,40 @@ def test_pack_holds_every_change_of_the_signals_the_local_ledger_prices(panel, m
     assert pack["bar_sec"] == 4 * 3600 and pack["coins"] == sorted({c for t in pack["targets"].values() for c in t})
     assert pack["risk"] == {"daily_loss_limit": 0.06, "weekly_loss_limit": 0.08, "drawdown_safe_mode": 0.2,
                             "leverage": 5, "min_notional_usd": 10.0, "stop_mode": "stateful"}
+
+
+def test_warmup_reaches_back_over_the_longest_expression_window(panel, tmp_path) -> None:
+    # 200 bars of 4h is more than the 30-day floor (180 bars)
+    long = [SimpleNamespace(expression="roll_mean(sig, 200)", neutralized_ic=0.05, oos_ic=0.05, sign_agree=10)]
+    late = "2024-02-20"  # 300 bars into the panel
+
+    def first_live(selected, start):
+        signals, errors, _, warmup = factor_pnl.mining_window_signals(panel, selected, _cfg(), start=start, end=END)
+        assert errors == []
+        return signals.loc[signals["rp_target_weight"] != 0.0, "date"].min(), warmup
+
+    live, base = first_live(SELECTED, late)
+    assert live == pd.Timestamp(late, tz="UTC") and base["warmup_bars"] == 180 and base["expression_lookback_bars"] == 0
+    live, warmup = first_live(long, late)  # the window's first bar already has its score and its edge
+    # the rolling edge (336h = 84 bars) reads the scores, so the expression's look-back comes on top of it
+    assert live == pd.Timestamp(late, tz="UTC") and warmup["warmup_bars"] == 84 + 200 and warmup["panel_covers_warmup"]
+    gate, _ = _run(panel, tmp_path, selected=long, real_test3=(late, END))
+    assert gate["result"]["signal_warmup"] == warmup
+    # from START the panel holds 240 earlier bars, fewer than the 284 needed: the gate result says so
+    gate, _ = _run(panel, tmp_path, selected=long)
+    short = gate["result"]["signal_warmup"]
+    assert short["warmup_bars"] == 284 and short["panel_covers_warmup"] is False
+    assert pd.Timestamp(short["panel_start"]) == panel["date"].min() > pd.Timestamp(short["load_start"])
+
+
+@pytest.mark.parametrize("expression, bars", [
+    ("sig", 0), ("z(sig) + zscore(sig)", 0), ("roll_mean(sig, 220)", 220), ("zscore(sig, 48) - ts_z(close, 96)", 96),
+    ("roll_mean(ts_z(sig, 100), 50)", 150),  # nested windows add up
+    ("shift(pct_change(close, 6), 2) * diff(sig)", 8), ("ema(sig, 20)", 60), ("impact_proxy(30)", 30),
+    ("roll_mean(sig, int_window)", 0), ("roll_mean(sig,", 0),
+])
+def test_expression_lookback_bars(expression: str, bars: int) -> None:
+    assert expression_lookback_bars(expression) == bars
 
 
 def test_pack_follows_a_stop_or_liquidation_distance_that_moves_while_the_weights_stay() -> None:

@@ -181,7 +181,7 @@ def rank_export(
         short_exit_market_ma_gap=short_exit_market_ma_gap,
         exclude_pairs=exclude_pairs,
     )
-    load_start, warmup_report = _warmup_start_for_rank_signals(start, risk_cfg)
+    load_start, warmup_report = _warmup_start_for_rank_signals(start, risk_cfg, [f.expression for f in selected])
     feature_panel = load_feature_panel(pairs=pairs, timeframe=tf, data_venue=feature_venue, start=load_start, end=end)
     venue_panel = load_venue_ohlcv(venue=venue, timeframe=tf, pairs=pairs, start=load_start, end=end)
     scores, score_report = compute_ensemble_scores(feature_panel, selected)
@@ -753,7 +753,7 @@ def rank_sweep(
         edge_lookback_hours=edge_lookback_hours,
         edge_min_periods=edge_min_periods,
     )
-    load_start, warmup_report = _warmup_start_for_rank_signals(start, warmup_cfg)
+    load_start, warmup_report = _warmup_start_for_rank_signals(start, warmup_cfg, [f.expression for f in selected])
     feature_panel = load_feature_panel(pairs=pairs, timeframe=tf, data_venue=feature_venue, start=load_start, end=end)
     venue_panel = load_venue_ohlcv(venue=venue, timeframe=tf, pairs=pairs, start=load_start, end=end)
     scores, score_report = compute_ensemble_scores(feature_panel, selected)

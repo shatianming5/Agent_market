@@ -4,6 +4,7 @@ Split out of rank_portfolio.py; rank_portfolio re-exports every name here.
 """
 from __future__ import annotations
 
+import ast
 import json
 import time
 from dataclasses import asdict
@@ -580,7 +581,39 @@ def _coerce_utc_timestamp(value: Any) -> Optional[pd.Timestamp]:
     return ts.tz_convert("UTC")
 
 
-def _warmup_start_for_rank_signals(start: Optional[str], cfg: RiskConfig) -> Tuple[Optional[str], Dict[str, Any]]:
+# position of the look-back window among each DSL function's arguments (freqai.expression_engine)
+_WINDOW_ARG = {**dict.fromkeys(("shift", "diff", "pct_change", "roll_mean", "roll_std", "rolling_mean", "rolling_std",
+                                "rolling_sum", "rolling_max", "rolling_min", "decay_linear", "robust_z", "ts_z",
+                                "zscore", "ema"), 1), "impact_proxy": 0}
+EMA_SPANS = 3  # an ema has no hard window: the weight left beyond 3 spans is about e^-6
+
+
+def expression_lookback_bars(expression: str) -> int:
+    """Bars of history ``expression`` reads before the bar it scores; nested windows add up."""
+    def walk(node: ast.AST) -> int:
+        inner = max((walk(child) for child in ast.iter_child_nodes(node)), default=0)
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _WINDOW_ARG):
+            return inner
+        name, idx = node.func.id, _WINDOW_ARG[node.func.id]
+        if idx >= len(node.args):
+            return inner + (name == "diff")  # diff(x) is one bar; zscore(x) has no window
+        try:
+            window = abs(int(ast.literal_eval(node.args[idx])))
+        except (ValueError, TypeError):
+            # shortcut: a window that is not a literal counts as 0, upgrade when the DSL gains computed windows
+            return inner
+        return inner + window * (EMA_SPANS if name == "ema" else 1)
+
+    try:
+        return walk(ast.parse(expression, mode="eval"))
+    except SyntaxError:  # the evaluation reports it
+        return 0
+
+
+def _warmup_start_for_rank_signals(start: Optional[str], cfg: RiskConfig, expressions: Sequence[str] = ()
+                                   ) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Where to start loading so that the bar at ``start`` already has its risk columns, its rolling edge and
+    the longest look-back of ``expressions``."""
     start_ts = _coerce_utc_timestamp(start)
     if start_ts is None:
         return start, {"enabled": False, "requested_start": str(start) if start else None}
@@ -594,11 +627,12 @@ def _warmup_start_for_rank_signals(start: Optional[str], cfg: RiskConfig) -> Tup
             int(getattr(cfg, "edge_lookback_hours", 0) or 0),
             int(getattr(cfg, "edge_min_periods", 0) or 0),
         ))
+    expression_bars = max((expression_lookback_bars(e) for e in expressions), default=0)
     # Round trip through bars so non-1h timeframes request enough whole candles.
     warmup_bars = int(max(
         0,
         bars_for_hours(risk_warmup_hours, tf),
-        bars_for_hours(edge_warmup_hours, tf),
+        bars_for_hours(edge_warmup_hours, tf) + expression_bars,  # the rolling edge reads warmed scores
     ))
     if warmup_bars <= 0:
         return start, {"enabled": False, "requested_start": start_ts.isoformat()}
@@ -614,6 +648,7 @@ def _warmup_start_for_rank_signals(start: Optional[str], cfg: RiskConfig) -> Tup
         "warmup_bars": warmup_bars,
         "edge_warmup_hours": edge_warmup_hours,
         "risk_warmup_hours": risk_warmup_hours,
+        "expression_lookback_bars": expression_bars,
     }
 
 
