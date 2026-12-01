@@ -39,8 +39,9 @@ def _ms(value: Any) -> int:
 
 
 def build_pack(signals: pd.DataFrame, risk_cfg: RiskConfig, *, end: Any, min_notional_usd: float) -> Dict[str, Any]:
-    """``{signal bar open ms: {coin: [target weight, stop_pct]}}`` for the bars whose weight vector differs from
-    the previous bar's, plus what the strategy needs to trade them.
+    """``{signal bar open ms: {coin: [target weight, stop_pct, liq_distance]}}`` for the bars where any of the
+    three differs from the previous bar's, the rebalance bars (where the local ledger lets a stopped side back
+    in), plus what the strategy needs to trade them.
 
     FMZ acts on a signal bar when the next bar opens, so bars whose next bar opens at or after ``end`` are left
     out (the local ledger books no P&L on them either).
@@ -48,22 +49,26 @@ def build_pack(signals: pd.DataFrame, risk_cfg: RiskConfig, *, end: Any, min_not
     bar_ms = timeframe_minutes(risk_cfg.timeframe) * 60_000
     end_ms = _ms(end)
     targets: Dict[str, Dict[str, List[float]]] = {}
-    prev: Dict[str, float] = {}
+    rebalances: List[str] = []
+    prev: Dict[str, List[float]] = {}
     for date, g in signals.groupby("date", sort=True):
         ms = _ms(date)
         if ms + bar_ms >= end_ms:
             break
+        if "rp_rebalance" not in g or g["rp_rebalance"].any():  # without the column the ledger latches no stop
+            rebalances.append(str(ms))
         g = g[g["rp_target_weight"].abs() > 1e-12]
-        cur = {str(p).split(":")[0].replace("/", "_"): [float(w), float(s) if float(s) > 0 else 0.02]
-               for p, w, s in zip(g["pair"], g["rp_target_weight"], g["rp_stop_pct"])}  # 0.02: as _side_returns
-        weights = {c: v[0] for c, v in cur.items()}
-        if weights != prev:
+        cur = {str(p).split(":")[0].replace("/", "_"):  # 0 -> 0.02 / 999.0: as _side_returns
+               [float(w), float(s) if float(s) > 0 else 0.02, float(q) if float(q) > 0 else 999.0]
+               for p, w, s, q in zip(g["pair"], g["rp_target_weight"], g["rp_stop_pct"], g["rp_liq_distance"])}
+        if cur != prev:  # the ledger reads stop and liquidation distance from every row, not only on weight changes
             targets[str(ms)] = cur
-        prev = weights
+        prev = cur
     return {
         "bar_sec": bar_ms // 1000,
         "coins": sorted({c for t in targets.values() for c in t}),
         "targets": targets,
+        "rebalances": rebalances,
         "risk": {
             "daily_loss_limit": float(risk_cfg.daily_loss_limit), "weekly_loss_limit": float(risk_cfg.weekly_loss_limit),
             "drawdown_safe_mode": float(risk_cfg.drawdown_safe_mode),
@@ -111,6 +116,9 @@ def judge(run: Mapping[str, Any], pack: Mapping[str, Any], thresholds: Mapping[s
     stats = json.loads(raw[len(FINAL_STATS):])
     if not stats.get("init_equity"):
         return violations + ["the strategy processed no signal bar"], {}, stats
+    if stats.get("liquidations"):  # the local ledger ends the book there, and so did the strategy
+        return violations + [f"{stats['liquidations']} position(s) moved past the local ledger's liquidation "
+                             "distance; the replay ended there"], {}, stats
     init_eq, final_eq = float(stats["init_equity"]), float(stats["final_equity"])
 
     bar_sec, ts = int(pack["bar_sec"]), [p[0] // 1000 for p in pts]

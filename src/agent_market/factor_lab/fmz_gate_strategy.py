@@ -4,8 +4,9 @@
 request; it is never saved as an FMZ strategy. Everything above ``main()`` is plain Python and is tested locally;
 ``main()`` needs the FMZ runtime.
 
-After each signal bar closes, in this order: stop check on that bar, new targets when the pack has the bar,
-account risk, market rebalance to target weight x equity (reductions first). ``LogProfit`` runs on every bar.
+After each signal bar closes, in this order: ``LogProfit``; liquidation and stop check on that bar; new targets
+when the pack has the bar; a stopped side is let back in when the bar is a rebalance bar; account risk; market
+rebalance to target weight x equity, smallest target first (exits before entries).
 """
 import base64
 import datetime
@@ -56,17 +57,18 @@ def apply_status(w, status, cap):
     return {c: v * cap / gross for c, v in w.items()} if cap is not None and gross > cap else dict(w)
 
 
-def stop_hit(side, bar, stop_pct):
-    """True when the closed bar moved against the position by ``stop_pct`` or more from its own open."""
+def stop_hit(side, bar, pct):
+    """True when the closed bar moved against the position by ``pct`` (stop or liquidation distance) or more from
+    its own open."""
     o = float(bar["Open"])
-    if o <= 0 or not stop_pct > 0:
+    if o <= 0 or not pct > 0:
         return False
-    return ((o - float(bar["Low"])) / o if side > 0 else (float(bar["High"]) - o) / o) >= stop_pct
+    return ((o - float(bar["Low"])) / o if side > 0 else (float(bar["High"]) - o) / o) >= pct
 
 
 def main():  # FMZ runtime only: exchange, Log, LogProfit, Sleep, EnableLog, PERIOD_*
     pack = load_pack(PACK_B64)
-    bar_ms, risk, plan = int(pack["bar_sec"]) * 1000, pack["risk"], pack["targets"]
+    bar_ms, risk, plan, rebalances = int(pack["bar_sec"]) * 1000, pack["risk"], pack["targets"], set(pack["rebalances"])
     period = eval(PERIODS[int(pack["bar_sec"])])
     use_stops, min_notional = risk["stop_mode"] != "none", float(risk["min_notional_usd"])
     EnableLog(False)  # keep engine order logs out of the runtime log
@@ -77,10 +79,11 @@ def main():  # FMZ runtime only: exchange, Log, LogProfit, Sleep, EnableLog, PER
         exchange.SetMarginLevel(c + ".swap", int(risk["leverage"]))
     ctrl = Controller(float(risk["daily_loss_limit"]), float(risk["weekly_loss_limit"]),
                       float(risk["drawdown_safe_mode"]))
-    targets, latched, applied = {}, {}, {}  # coin -> [weight, stop_pct]; coin -> stopped side; coin -> traded weight
+    # coin -> [weight, stop_pct, liq_distance]; coin -> stopped side; coin -> traded weight
+    targets, latched, applied = {}, {}, {}
     pos = {c: 0.0 for c in mk}  # signed contracts
     missing = set()  # coins of the current targets that could not be traded
-    st = {"bars": 0, "target_bars": 0, "trades": 0, "stop_exits": 0, "missed_targets": 0}
+    st = {"bars": 0, "target_bars": 0, "trades": 0, "stop_exits": 0, "liquidations": 0, "missed_targets": 0}
     init_eq = eq = t0 = last_sig = None
 
     def fill(c, side, qty):
@@ -126,20 +129,26 @@ def main():  # FMZ runtime only: exchange, Log, LogProfit, Sleep, EnableLog, PER
                 st["bars"] += 1
                 new = plan.get(str(sig))
                 bars = {c: r for c in mk for r in recs[c] if r["Time"] == sig}  # the bar that just closed
-                if use_stops:
-                    for c in [c for c, q in pos.items() if q and c in bars]:
-                        if stop_hit(pos[c], bars[c], targets.get(c, [0.0, 0.0])[1]):
-                            latched[c] = 1 if pos[c] > 0 else -1
-                            fill(c, "closebuy" if pos[c] > 0 else "closesell", abs(pos[c]))
-                            applied.pop(c, None)
-                            st["stop_exits"] += 1
+                for c in [c for c, q in pos.items() if q and c in bars]:
+                    _, stop_pct, liq = targets.get(c, [0.0, 0.0, 0.0])
+                    if stop_hit(pos[c], bars[c], liq):  # the local ledger books a liquidation and ends the book
+                        st["liquidations"] += 1
+                    elif use_stops and stop_hit(pos[c], bars[c], stop_pct):
+                        latched[c] = 1 if pos[c] > 0 else -1
+                        fill(c, "closebuy" if pos[c] > 0 else "closesell", abs(pos[c]))
+                        applied.pop(c, None)
+                        st["stop_exits"] += 1
+                if st["liquidations"]:
+                    break
                 if new is not None:
-                    targets, latched, missing = new, {}, set()
+                    targets, missing = new, set()
                     st["target_bars"] += 1
+                if str(sig) in rebalances:  # as the ledger: a stopped side stays out until the next rebalance bar
+                    latched = {}
                 status, cap = ctrl.update(sig, eq)
                 want = apply_status({c: v[0] for c, v in targets.items()
                                      if latched.get(c) != (1 if v[0] > 0 else -1)}, status, cap)
-                for c in sorted(set(want) | set(applied), key=lambda c: abs(want.get(c, 0.0))):  # reduce first
+                for c in sorted(set(want) | set(applied), key=lambda c: abs(want.get(c, 0.0))):  # exits first
                     w = want.get(c, 0.0)
                     if abs(w - applied.get(c, 0.0)) <= 1e-12:
                         continue

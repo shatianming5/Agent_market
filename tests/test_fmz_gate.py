@@ -1,6 +1,7 @@
 """Offline checks of the mine FMZ portfolio gate: data pack, strategy file and verdict (no network)."""
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import urllib.error
@@ -59,7 +60,7 @@ def _run(panel: pd.DataFrame, out_dir: Path, fmz=None, selected=SELECTED, **cfg)
     return fmz_gate.run_gate(_cfg(**cfg), panel, selected, out_dir=out_dir, call=fmz, sleep=lambda s: None), fmz
 
 
-def test_pack_holds_the_weight_changes_of_the_signals_the_local_ledger_prices(panel, monkeypatch) -> None:
+def test_pack_holds_every_change_of_the_signals_the_local_ledger_prices(panel, monkeypatch) -> None:
     cfg, priced = _cfg(), []
     ledger = factor_pnl.simulate_dollar_ledger
     monkeypatch.setattr(factor_pnl, "simulate_dollar_ledger",
@@ -71,32 +72,49 @@ def test_pack_holds_the_weight_changes_of_the_signals_the_local_ledger_prices(pa
 
     pack = fmz_gate.build_pack(signals, risk_cfg, end=END, min_notional_usd=10.0)
     end_ms = int(pd.Timestamp(END, tz="UTC").timestamp() * 1000)
-    held, last, changes, off_rebalance = {}, None, 0, 0
+    held, changes, off_rebalance, rebalances = {}, 0, 0, []
     for date, g in signals.groupby("date", sort=True):
         ms = int(date.timestamp() * 1000)
         if ms + H4 >= end_ms:  # FMZ would act on this bar at or after the window end
-            assert str(ms) not in pack["targets"]
+            assert str(ms) not in pack["targets"] and str(ms) not in pack["rebalances"]
             continue
+        rebalances += [str(ms)] * bool(g["rp_rebalance"].iloc[0])
         entry = pack["targets"].get(str(ms))
         if entry is not None:
-            assert {c: v[0] for c, v in entry.items()} != last  # only bars whose weights changed
-            held, last, changes = entry, {c: v[0] for c, v in entry.items()}, changes + 1
+            assert entry != held  # only bars where something changed
+            held, changes = entry, changes + 1
             off_rebalance += not bool(g["rp_rebalance"].iloc[0])
-            stops = {p.replace("/", "_"): s for p, s in zip(g["pair"], g["rp_stop_pct"])}
-            assert all(v[1] == stops[c] for c, v in entry.items())
         live = g[g["rp_target_weight"] != 0.0]
-        assert {c: v[0] for c, v in held.items()} == {p.replace("/", "_"): w for p, w in
-                                                      zip(live["pair"], live["rp_target_weight"])}
+        # on every bar the strategy holds this row's own weight, stop and liquidation distance, as the ledger reads them
+        assert held == {p.replace("/", "_"): [w, s, q] for p, w, s, q in
+                        zip(live["pair"], live["rp_target_weight"], live["rp_stop_pct"], live["rp_liq_distance"])}
     assert changes == len(pack["targets"]) and 10 < changes < signals["date"].nunique() // 2
-    assert off_rebalance >= 1  # a stop exit between two rebalances is a weight change too
+    assert off_rebalance >= 1  # a stop exit between two rebalances is a change too
+    assert pack["rebalances"] == rebalances and len(rebalances) > changes  # most rebalance bars change nothing
     assert pack["bar_sec"] == 4 * 3600 and pack["coins"] == sorted({c for t in pack["targets"].values() for c in t})
     assert pack["risk"] == {"daily_loss_limit": 0.06, "weekly_loss_limit": 0.08, "drawdown_safe_mode": 0.2,
                             "leverage": 5, "min_notional_usd": 10.0, "stop_mode": "stateful"}
 
 
+def test_pack_follows_a_stop_or_liquidation_distance_that_moves_while_the_weights_stay() -> None:
+    dates = pd.date_range("2024-02-10", periods=6, freq="4h", tz="UTC")
+    signals = pd.DataFrame({"date": dates, "pair": "AAA/USDT:USDT", "rp_target_weight": 0.5,
+                            "rp_stop_pct": [0.03, 0.03, 0.05, 0.05, 0.0, 0.05],
+                            "rp_liq_distance": [0.19, 0.19, 0.19, 0.0, 0.19, 0.19],
+                            "rp_rebalance": [True, False, False, True, False, False]})
+    risk_cfg = RiskConfig.from_profile("aggressive", timeframe="4h")
+    pack = fmz_gate.build_pack(signals, risk_cfg, end="2024-02-11", min_notional_usd=10.0)
+    ms = [str(int(d.timestamp() * 1000)) for d in dates]
+    assert pack["targets"] == {ms[0]: {"AAA_USDT": [0.5, 0.03, 0.19]}, ms[2]: {"AAA_USDT": [0.5, 0.05, 0.19]},
+                               ms[3]: {"AAA_USDT": [0.5, 0.05, 999.0]}, ms[4]: {"AAA_USDT": [0.5, 0.02, 0.19]}}
+    assert pack["rebalances"] == [ms[0], ms[3]]  # bar 5 is the last one: FMZ would act on it at the window end
+    every_bar = fmz_gate.build_pack(signals.drop(columns="rp_rebalance"), risk_cfg, end="2024-02-11", min_notional_usd=10.0)
+    assert every_bar["rebalances"] == ms[:5]  # no rp_rebalance column: the ledger keeps no stopped side out
+
+
 def test_source_embeds_the_pack_and_compiles() -> None:
-    pack = {"bar_sec": 14400, "coins": ["BTC_USDT"], "targets": {"1700000000000": {"BTC_USDT": [0.5, 0.02]}},
-            "risk": {"stop_mode": "none"}}
+    pack = {"bar_sec": 14400, "coins": ["BTC_USDT"], "targets": {"1700000000000": {"BTC_USDT": [0.5, 0.02, 0.19]}},
+            "rebalances": ["1700000000000"], "risk": {"stop_mode": "none"}}
     source = fmz_gate.build_source(pack)
     ns: dict = {}
     exec(compile(source, "fmz_gate_strategy", "exec"), ns)  # noqa: S102
@@ -141,7 +159,7 @@ def test_stop_hit_measures_the_bar_extreme_against_the_position() -> None:
     assert not strat.stop_hit(1, bar, 0.0) and not strat.stop_hit(1, bar, float("nan"))
 
 
-def _replay(stop_mode: str) -> tuple:
+def _replay(stop_mode: str, liq: float = 999.0) -> tuple:
     """18 flat 4h bars at 100 for BTC / AAA / BBB / CCC; AAA's bar 11 dips 5% and recovers."""
     t = [1_700_006_400_000 + i * H4 for i in range(18)]
     flat = [{"Time": ms, "Open": 100.0, "High": 100.0, "Low": 100.0, "Close": 100.0} for ms in t]
@@ -150,11 +168,14 @@ def _replay(stop_mode: str) -> tuple:
     pack = {
         "bar_sec": 14400, "coins": ["AAA_USDT", "BBB_USDT", "CCC_USDT", "ZZZ_USDT"],
         "targets": {
-            str(t[1]): {"AAA_USDT": [0.5, 0.03], "BBB_USDT": [-0.25, 0.03], "ZZZ_USDT": [0.1, 0.03]},  # no ZZZ on FMZ
-            str(t[5]): {"AAA_USDT": [0.2, 0.03], "BBB_USDT": [-0.25, 0.03]},
-            str(t[9]): {"AAA_USDT": [0.2, 0.03], "CCC_USDT": [0.3, 0.03]},
-            str(t[14]): {"AAA_USDT": [0.3, 0.03], "CCC_USDT": [0.3, 0.03]},
+            # no ZZZ on FMZ
+            str(t[1]): {"AAA_USDT": [0.5, 0.03, liq], "BBB_USDT": [-0.25, 0.03, liq], "ZZZ_USDT": [0.1, 0.03, liq]},
+            str(t[5]): {"AAA_USDT": [0.2, 0.03, liq], "BBB_USDT": [-0.25, 0.03, liq]},
+            str(t[9]): {"AAA_USDT": [0.2, 0.06, liq], "CCC_USDT": [0.3, 0.03, liq]},
+            str(t[10]): {"AAA_USDT": [0.2, 0.03, liq], "CCC_USDT": [0.3, 0.03, liq]},  # only AAA's stop moves
+            str(t[14]): {"AAA_USDT": [0.3, 0.03, liq], "CCC_USDT": [0.3, 0.03, liq]},
         },
+        "rebalances": [str(t[i]) for i in (1, 5, 9, 15)],
         "risk": {"daily_loss_limit": 0.06, "weekly_loss_limit": 0.08, "drawdown_safe_mode": 0.2, "leverage": 5,
                  "min_notional_usd": 10.0, "stop_mode": stop_mode},
     }
@@ -171,12 +192,14 @@ def test_strategy_follows_the_targets_on_a_fake_runtime() -> None:
         (2, "BBB", "sell", 2500.0), (2, "AAA", "buy", 5000.0),
         (6, "AAA", "closebuy", 3000.0),
         (10, "BBB", "closesell", 2500.0), (10, "CCC", "buy", 3000.0),  # the reduction goes first
-        (12, "AAA", "closebuy", 2000.0),  # bar 11 fell 5% from its open: stop at its close, flat until new targets
-        (15, "AAA", "buy", 3000.0),
+        # bar 11 fell 5% from its open: past the 3% stop that bar 10 brought (bar 9's 6% would have held), so
+        # AAA is closed at bar 11's close and stays out through bar 14's new weight, which is no rebalance bar
+        (12, "AAA", "closebuy", 2000.0),
+        (16, "AAA", "buy", 3000.0),  # bar 15 is a rebalance bar: the stopped side is let back in
     ]
     assert all((o["t"] - t[0]) % H4 == 30000 for o in rt.orders)
     assert rt.pos == {"AAA_USDT.swap": 3000.0, "BBB_USDT.swap": 0.0, "CCC_USDT.swap": 3000.0}
-    assert stats == {"bars": 16, "target_bars": 4, "trades": 4, "stop_exits": 1, "missed_targets": 1,
+    assert stats == {"bars": 16, "target_bars": 5, "trades": 4, "stop_exits": 1, "liquidations": 0, "missed_targets": 1,
                      "init_equity": 10000.0, "final_equity": 10000.0,
                      "open_positions": {"AAA_USDT": 3000.0, "CCC_USDT": 3000.0}}
     assert [p[0] for p in rt.profits] == [t[i] + 30000 for i in range(1, 17)]  # LogProfit on every bar
@@ -187,6 +210,15 @@ def test_strategy_without_stops_keeps_the_position() -> None:
     _, _, orders, stats = _replay("none")
     assert (12, "AAA", "closebuy", 2000.0) not in orders and orders[-1] == (15, "AAA", "buy", 1000.0)
     assert (stats["trades"], stats["stop_exits"]) == (3, 0)
+
+
+def test_strategy_ends_at_a_move_past_the_liquidation_distance_and_the_gate_fails_on_it() -> None:
+    rt, _, orders, stats = _replay("none", liq=0.04)  # bar 11's 5% dip: the local ledger books a liquidation there
+    assert (stats["liquidations"], stats["bars"], max(o[0] for o in orders)) == (1, 12, 10)
+    run = {"summary": {"status": "done"}, "curve_pts": rt.profits, "logs": [rt.logs[-1][7]]}
+    violations, numbers, _ = fmz_gate.judge(run, {}, {}, end=END)
+    assert numbers == {} and violations == [
+        "1 position(s) moved past the local ledger's liquidation distance; the replay ended there"]
 
 
 def test_gate_passes_and_records_the_run(panel, tmp_path: Path) -> None:
@@ -315,3 +347,14 @@ def test_gate_reads_the_key_file_itself_and_keeps_credentials_out_of_the_result(
     gate = fmz_gate.run_gate(_cfg(), panel, SELECTED, out_dir=tmp_path)
     assert gate["status"] == "failed" and gate["violations"] == ["RuntimeError: HTTP 401 on list_backtests"]
     assert not any(s in json.dumps(gate) for s in ("FAKE-SECRET", "FAKE-ACCESS", "fmz.invalid", "Bearer", "Authorization"))
+
+    def bad_path(req, timeout):  # what http.client raises for a URL with a space in it: the message quotes the URL
+        raise http.client.InvalidURL(f"URL can't contain control characters. {req.selector!r} (found at least ' ')")
+
+    monkeypatch.setattr(backtest.urllib.request, "urlopen", bad_path)
+    for url, error in (("https://fmz.invalid/mcp?access=FAKE-ACCESS x", "InvalidURL"),
+                       ("fmz.invalid/mcp?access=FAKE-ACCESS", "ValueError")):  # no scheme: Request() quotes the URL
+        key_file.write_text(json.dumps({"mcp_url": url, "secret_key": "FAKE-SECRET"}))
+        gate = fmz_gate.run_gate(_cfg(), panel, SELECTED, out_dir=tmp_path)
+        assert gate["status"] == "failed" and gate["violations"] == [f"RuntimeError: {error} on list_backtests"]
+        assert not any(s in json.dumps(gate) for s in ("FAKE-SECRET", "FAKE-ACCESS", "fmz.invalid"))

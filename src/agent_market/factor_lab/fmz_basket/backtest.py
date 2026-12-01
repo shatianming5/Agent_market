@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import calendar
 import datetime as dt
+import http.client
 import json
 import math
 import statistics as st
@@ -77,8 +78,8 @@ def call_tool(name: str, arguments: Mapping[str, Any]) -> Any:
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                "Authorization": f"Bearer {tok['secret_key']}"}
     for attempt in range(3):
-        req = urllib.request.Request(tok["mcp_url"], data=body, headers=headers, method="POST")
         try:
+            req = urllib.request.Request(tok["mcp_url"], data=body, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=90) as r:
                 return parse_reply(r.read().decode())
         except urllib.error.HTTPError as e:  # never echo the request: its URL and headers carry the credentials
@@ -86,6 +87,8 @@ def call_tool(name: str, arguments: Mapping[str, Any]) -> Any:
                 time.sleep(int(e.headers.get("Retry-After") or 30))
                 continue
             raise RuntimeError(f"HTTP {e.code} on {name}") from None
+        except (ValueError, http.client.HTTPException) as e:  # a malformed URL is quoted in these messages
+            raise RuntimeError(f"{type(e).__name__} on {name}") from None
     raise RuntimeError(f"HTTP 429 persisted on {name}")
 
 
