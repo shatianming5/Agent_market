@@ -449,6 +449,22 @@ def test_holdout_look_ledger_counts_distinct_fingerprints_per_window(
     assert rows[0]["real_test3"] == rows[4]["real_test3"] == ["2024-03-25T00:00:00+00:00", "2024-05-20T00:00:00+00:00"]
 
 
+def test_avoid_examples_are_the_most_recent_failures(tmp_path: Path) -> None:
+    from agent_market.factor_memory import FactorMemoryStore
+
+    def card(i: int, at: str) -> dict:
+        return {"failure_id": f"mining:{i}", "timeframe": "4h", "generated_at": at,
+                "detail": {"expression": f"e{i}", "stage": "mining", "timeframe": "4h", "reasons": ["low_neutralized_ic"]}}
+
+    store = FactorMemoryStore(tmp_path / "memory.json")
+    store.merge_payload({"failure_cards": [card(i, f"2026-01-{i + 1:02d}T00:00:00Z") for i in range(12)]})
+    store.merge_payload({"failure_cards": [card(0, "2026-02-01T00:00:00Z")]})  # rejected again: same slot, new date
+
+    avoid = agent_miner.memory_examples(store, mining.MiningConfig(timeframe="4h"))["avoid_examples"]
+
+    assert [a["expression"] for a in avoid] == ["e0", *(f"e{i}" for i in range(11, 2, -1))]  # e1 and e2 are the oldest
+
+
 def test_openai_reply_json_skips_prose_braces(tmp_path: Path) -> None:
     payload = {"candidates": [{"expression": GOOD}]}
     fenced = f'Use {{x}} braces.\n```json\n{json.dumps(payload)}\n```\nthen {{"a": 1}}'
