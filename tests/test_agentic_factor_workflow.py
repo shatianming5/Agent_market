@@ -211,7 +211,9 @@ def test_agent_probe_cli_scores_on_pre_holdout_panel_only(env: dict, market: dic
 
 
 @pytest.mark.parametrize("expr", ["z(x)", "close - zscore(x)", "roll_mean(winsorize(x, 0.05), 5)",
-                                  "pct_change(close, -3)", "pct_change(close, 0 - 3)"])
+                                  "pct_change(close, -3)", "pct_change(close, 0 - 3)", "zscore_xs(x, 1)",
+                                  "rank_xs(x, 1)", "x * corr_xs(x, shift(close, 0), 1)", "zscore_xs(x, close > 0)",
+                                  "neutralize(x, close)"])
 def test_probe_rejects_lookahead_functions_without_scoring_them(expr: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mining, "eval_ic", lambda *a, **k: pytest.fail("a look-ahead candidate must not be scored"))
 

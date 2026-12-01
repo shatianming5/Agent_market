@@ -33,8 +33,8 @@ from .strategy_loop.config import (
 AGENT_CHOICES = ("auto", "opencode", "hermes", "claude", "openai")
 PROBE_PREFIX = f"{sys.executable} -m agent_market.factor_lab.agent_probe"
 # Factor Lab evaluates expressions per-pair and performs cross-sectional ranking/neutralization downstream;
-# exclude panel-grouped ops (constant/NaN on single-pair slices) and the full-sample `z` / `winsorize`, which the
-# probe rejects as look-ahead (`agent_probe.lookahead_detail`).
+# exclude panel-grouped ops (full-sample on single-pair slices) and the full-sample `z` / `winsorize`; the probe
+# rejects all of them as look-ahead (`agent_probe.lookahead_detail`).
 _PER_PAIR_EXCLUDED_FUNCS = frozenset({"rank_xs", "zscore_xs", "corr_xs", "neutralize", "z", "winsorize"})
 CANDIDATES_SCHEMA = {
     "candidates": [
@@ -175,7 +175,7 @@ open, high, low, close, volume, {feats}
 - Rolling / time-series: `roll_mean(x, w)` (alias `rolling_mean`), `roll_std(x, w)` (alias `rolling_std`), `rolling_sum(x, w)`, `rolling_max(x, w)`, `rolling_min(x, w)`, `ema(x, span)`, `decay_linear(x, w)`, `ts_z(x, w)`, `zscore(x, w)` (always pass 2 args `w`), `robust_z(x, w)`, `shift(x, n)` (`n >= 0` int), `diff(x, n)` (`n > 0` int), `pct_change(x, n)` (`n > 0` int)
 - Elementwise / conditional: `clip(x, lo, hi)`, `ifelse(cond, a, b)`, `abs(x)`, `sign(x)`, `sqrt(x)`, `log(x)`, `log1p(x)`, `exp(x)`, `tanh(x)`
 - Microstructure proxies: `fill_prob(offset, horizon)`, `impact_proxy(w)`, `queue_pos_proxy()`
-- Operators: `+ - * / % ** // > >= < <= == !=` (numeric constants only; no keyword arguments; `rank_xs`/`zscore_xs`/`corr_xs`/`neutralize` are disabled on per-pair slices; `z`, one-argument `zscore` and `winsorize` use the whole sample and are rejected as look-ahead: use `ts_z(x, w)`)
+- Operators: `+ - * / % ** // > >= < <= == !=` (numeric constants only; no keyword arguments; `rank_xs`/`zscore_xs`/`corr_xs`/`neutralize` (whatever their arguments), `z`, one-argument `zscore` and `winsorize` use the whole sample on per-pair slices and are rejected as look-ahead: use `ts_z(x, w)`)
 
 ## Family quota gaps (target count still missing)
 {json.dumps(ctx['family_quota_gaps'])}
