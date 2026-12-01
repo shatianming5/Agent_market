@@ -186,6 +186,12 @@ def test_strategy_loop_checkpoint_from_older_build_resumes_at_evaluation() -> No
     assert not hasattr(loaded_cfg, "lean_gate_mode")
     assert loaded_state.iteration == 2
     assert loaded_state.phase == strategy_loop_mod.PHASE_EVALUATION
+    # the saved run had the removed gate on: reading it works, resuming it is refused
+    with pytest.raises(ValueError, match="started with the LEAN gate on"):
+        StrategyLoopRunner(StrategyLoopConfig.from_args(tag="unit", run_id=cfg.run_id, max_iterations=3, resume=True))
+    payload["config"]["lean_gate_mode"] = "off"
+    _write_json(path, payload)
+    assert StrategyLoopRunner(StrategyLoopConfig.from_args(tag="unit", run_id=cfg.run_id, max_iterations=3, resume=True))
 
 
 def test_resume_extended_stagnated_run_advances_with_grace() -> None:

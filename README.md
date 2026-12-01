@@ -80,7 +80,7 @@ python scripts/factor_lab.py shadow-reconcile --shadow-id okx_4h_shadow --fail-o
 ## 测试
 
 ```bash
-make test        # tests/ 下 19 个测试文件（factor_lab + factor_hub，共 296 个用例）
+make test        # tests/ 下 19 个测试文件（factor_lab + factor_hub，共 297 个用例）
 make compile     # AST 编译检查
 make cli-help    # factor_lab CLI --help
 ```

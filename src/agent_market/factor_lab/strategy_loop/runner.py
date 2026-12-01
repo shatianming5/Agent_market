@@ -73,6 +73,12 @@ class StrategyLoopRunner:
         self.config = config
         self.state = StrategyLoopState(run_id=config.run_id)
         if config.resume:
+            saved_gate = str((load_json(checkpoint_path(config.run_id), {}).get("config") or {}).get("lean_gate_mode") or "off")
+            if saved_gate.lower() != "off":  # a checkpoint from a build that still had the LEAN gate
+                raise ValueError(
+                    f"run {config.run_id} was started with the LEAN gate on ({saved_gate}). This build has no LEAN gate, "
+                    "so a resume would promote without the gate the run was configured with. Start a new run."
+                )
             loaded_config, loaded_state = load_checkpoint(config.run_id)
             if config.benchmark_suite:
                 if loaded_config.benchmark_suite and config.benchmark_suite != loaded_config.benchmark_suite:

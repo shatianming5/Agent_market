@@ -94,3 +94,60 @@ def test_mine_cli_rejects_reversed_split_window() -> None:
     args = parser.parse_args(["mine", "--train", "2025-12-01:2025-10-01"])
     with pytest.raises(SystemExit, match="--train start must be before end"):
         args.func(args)
+
+
+def test_llm_required_stops_when_no_usable_llm_candidate(tmp_path, monkeypatch) -> None:
+    import json
+    from pathlib import Path
+
+    import numpy as np
+    import pandas as pd
+
+    from agent_market.factor_lab import mining
+
+    monkeypatch.setattr(mining, "LAB_STATE", tmp_path / "factor_lab")
+    feat_file = tmp_path / "freqai_features_real.json"
+    feat_file.write_text(json.dumps({"features": []}), encoding="utf-8")
+    monkeypatch.setattr(mining, "FEATURE_FILE", feat_file)
+    monkeypatch.setattr(mining, "_open_hub_client", lambda tag: None)
+    dates = pd.date_range("2025-01-01", periods=400, freq="1h", tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "date": dates,
+            "__pair__": ["BTC/USDT"] * len(dates),
+            "__fwd_ret__": np.linspace(-0.01, 0.01, len(dates)),
+            "close": np.linspace(100.0, 120.0, len(dates)),
+        }
+    )
+    monkeypatch.setattr(mining, "build_big", lambda **kwargs: (frame, ["close"]))
+    monkeypatch.setattr(mining, "load_seeds", lambda: ["close"])
+    monkeypatch.setattr(
+        mining,
+        "eval_ic",
+        lambda *args, **kwargs: {
+            "status": "ok",
+            "passes": True,
+            "train_ic": 0.05,
+            "oos_ic": 0.05,
+            "sign_agree": 1,
+            "combined": 0.05,
+            "fitness": 0.05,
+        },
+    )
+    monkeypatch.setattr(mining, "_llm_generate", lambda *args, **kwargs: [])
+
+    cfg = mining.MiningConfig(
+        rounds=1,
+        top_k=1,
+        use_llm=True,
+        llm_required=True,
+        py_per_loop=0,
+        ic_gate=0.0,
+        sign_gate=0,
+        novelty_gate=1.0,
+        hard_corr_gate=1.0,
+        no_cache=True,
+    )
+
+    with pytest.raises(RuntimeError, match="LLM required"):
+        mining.mine(cfg, tag="unit_llm_required", resume=False)
