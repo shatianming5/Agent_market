@@ -41,7 +41,7 @@ from .rank_portfolio_models import (
     _normalize_pair,
     _parse_pair_list,
 )
-from .rank_portfolio_selection import _candidate_from_row, load_candidates, select_factor_records
+from .rank_portfolio_selection import _candidate_from_row, factor_direction, load_candidates, select_factor_records
 from .rank_portfolio_signals import build_rank_signals, compute_ensemble_scores
 from .timeframes import normalize_timeframe, timeframe_minutes
 
@@ -110,7 +110,9 @@ def _selected_from_explicit_rows(rows: Sequence[Mapping[str, Any]], max_factors:
             continue
         ic = _extract_causal_ic(row) or 0.0
         raw_dir = _finite_float(row.get("direction"))
-        direction = float(np.sign(raw_dir)) if (raw_dir is not None and raw_dir != 0.0) else float(np.sign(ic) or 1.0)
+        # no explicit direction: the rule rank-export and the mine gate use, with the causal IC for other rows
+        direction = (float(np.sign(raw_dir)) if (raw_dir is not None and raw_dir != 0.0)
+                     else factor_direction(_candidate_from_row({**row, "neutralized_ic": ic})))
         weight = abs(_finite_float(row.get("weight")) or abs(ic) or 1.0)
         kept.append(
             SelectedFactor(

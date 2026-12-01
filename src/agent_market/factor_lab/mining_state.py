@@ -197,6 +197,7 @@ class CandidateRecord:
     hypothesis: str = ""
     orthogonality_claim: str = ""
     holdout_ic: float = 0.0
+    frozen_direction: float = 0.0  # +1 / -1 once the selection is frozen (holdout_audit.freeze_directions); 0 = not set
 
 
 FUTURES_LEAN_VENUES = {"okx", "bybit", "binance"}

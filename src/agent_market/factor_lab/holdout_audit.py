@@ -78,6 +78,13 @@ def _cut_panel(big: pd.DataFrame, cut: pd.Timestamp, label_period: int) -> pd.Da
     return out.reset_index(drop=True)
 
 
+def freeze_directions(candidates: Sequence[CandidateRecord]) -> None:
+    """Fix each selected factor's direction before anything prices it: the sign of the raw expression's
+    validation IC, since the raw expression is the series the audit, the ledger, the gate and live all use."""
+    for cand in candidates:
+        cand.frozen_direction = float(np.sign(cand.raw_ic or cand.oos_ic) or 1.0)
+
+
 def _long_short(hold: pd.DataFrame, factor: pd.Series, direction: float) -> Dict[str, float]:
     df = pd.DataFrame({"date": hold["date"], "f": factor * direction, "y": hold["__fwd_ret__"]}).dropna()
     if df.empty:

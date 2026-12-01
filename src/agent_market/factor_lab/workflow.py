@@ -306,6 +306,9 @@ def _summary_md(summary: Mapping[str, Any]) -> str:
         lines.append(f"- failed gates: {', '.join(summary['failed_gates'])}")
     if summary.get("expressions_file"):
         lines.append(f"- expressions: `{summary['expressions_file']}`")
+    if summary.get("resume_dropped_lookahead"):
+        lines.append(f"- dropped from the checkpoint as look-ahead: "
+                     f"{', '.join(f'`{e}`' for e in summary['resume_dropped_lookahead'])}")
     if summary.get("val_pruned"):
         lines.append(f"- VAL3 pruned (fee_vampire / loser): {', '.join(f'`{e}`' for e in summary['val_pruned'])}")
     for key, label in (("val_factor_pnl", "VAL3"), ("holdout_factor_pnl", "REAL_TEST3")):
@@ -361,10 +364,15 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     survivors: List[CandidateRecord] = []
     evaluated: set = set()
     start = 1
+    resume_dropped: List[str] = []
     state = mining.load_state(tag) if resume else None
     if state:
-        start, survivors, evaluated = state[0] + 1, state[1], state[2]
-        print(f"[workflow] resumed after loop {start - 1}: {len(survivors)} survivors", flush=True)
+        start, evaluated = state[0] + 1, state[2]
+        # A checkpoint from an older run can hold survivors the probe now rejects as look-ahead.
+        survivors = [c for c in state[1] if not agent_probe.lookahead_detail(c.expression)]
+        resume_dropped = [c.expression for c in state[1] if c not in survivors]
+        print(f"[workflow] resumed after loop {start - 1}: {len(survivors)} survivors, "
+              f"{len(resume_dropped)} dropped as look-ahead", flush=True)
     stats: Mapping[str, int] = {}
     for loop in range(start, int(cfg.rounds) + 1):
         stats = _run_loop(loop, root=root, agent=agent, tag=tag, cfg=cfg, panel=panel,
@@ -380,6 +388,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
             survivors, rank_cache, n=int(cfg.export_n), corr_gate=float(cfg.export_corr_gate), score_mode="portfolio",
             family_max=mining._family_limit_for_top_n(int(cfg.max_same_family_in_top40), int(cfg.export_n)),  # noqa: SLF001
         )
+        holdout_audit.freeze_directions(selected)  # the VAL3 pruning ledger below already trades it
     val_pnl: Dict[str, Any] = {}
     if cfg.prune_vampire_factors and len(selected) > 1:
         selected, val_pnl = _prune_vampires(panel, selected, cfg, wdir, tag)
@@ -423,7 +432,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         "tag": tag, "agent": agent, "agent_sandboxed": sandboxed,
         "status": "passed" if not failed_gates else "gate_failed",
         "real_test3": list(cfg.real_test3), "pre_holdout_cut": cut, "loops": int(cfg.rounds),
-        "n_survivors": len(survivors), "n_selected": len(selected), "n_audit_passed": audit["n_passed"],
+        "n_survivors": len(survivors), "resume_dropped_lookahead": resume_dropped, "n_selected": len(selected), "n_audit_passed": audit["n_passed"],
         "portfolio_gate_mode": gate["mode"], "portfolio_gate_status": gate["status"],
         "failed_gates": failed_gates, "workflow_dir": str(wdir), "expressions_file": "",
         "val_pruned": val_pnl.get("pruned", []), "val_factor_pnl": _bill(val_pnl),
@@ -445,6 +454,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
             **mining._candidate_export_row(cand, i),  # noqa: SLF001
             "hypothesis": cand.hypothesis, "orthogonality_claim": cand.orthogonality_claim,
             "val_ic": cand.oos_ic, "holdout_ic": cand.holdout_ic, "turnover": cand.turnover,
+            "frozen_direction": cand.frozen_direction,
             "holdout_turnover": audit_row["turnover"], "holdout_exposure_r2": audit_row["exposure_r2"],
             **_holdout_dollars(pnl_by_expr[cand.expression]),
         })
