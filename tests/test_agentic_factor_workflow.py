@@ -16,7 +16,7 @@ import pytest
 from fmz_fake import FakeFmz, bars_from_panel
 
 from agent_market.factor_hub import db as hub_db
-from agent_market.factor_lab import agent_miner, agent_probe, holdout_audit, mining, workflow
+from agent_market.factor_lab import agent_miner, agent_probe, holdout_audit, live_evaluator, mining, workflow
 from agent_market.factor_lab.fmz_basket import backtest as fmz_backtest
 
 # 24 pairs: the per-date exposure regression has 11 regressors, so 12 pairs would leave ~1 dof and
@@ -116,6 +116,8 @@ def env(market: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
     monkeypatch.setattr(hub_db, "DEFAULT_DB_PATH", tmp_path / "hub.db")
     monkeypatch.setattr(mining, "LAB_STATE", tmp_path / "lab_state")
     monkeypatch.setattr(mining, "FEATURE_FILE", market["features"])
+    for module in (workflow, live_evaluator):  # the repository's own user_data/, never the real one in tests
+        monkeypatch.setattr(module, "USER_DATA", tmp_path / "repo_user_data")
     monkeypatch.setattr(holdout_audit, "RANDOM_BASELINE_N", 4)  # production uses 20; keeps the suite fast
     fmz = FakeFmz(market["fmz_bars"])  # the portfolio gate's FMZ account: no network, no key file
     monkeypatch.setattr(fmz_backtest, "call_tool", fmz)
@@ -407,6 +409,29 @@ def test_rerun_retires_the_earlier_export_and_hub_deployment_before_any_work(
     assert len(rows) == 1 and rows[0][0].startswith("mine_unit.superseded_") and rows[0][1] == 0
     with pytest.raises(FileNotFoundError, match="no gated export"):  # not the checkpoint survivors,
         load_live_selected_factors(tag="unit")  # nor the rank-export selection drawn from them
+
+
+def test_rerun_retires_the_export_in_the_repository_user_data_too(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_market.factor_lab.live_evaluator import load_live_selected_factors
+
+    # An export a run with another AGENT_MARKET_USER_DATA_ROOT left in the repository's user_data/.
+    old = env["tmp"] / "repo_user_data" / "freqai_expressions_unit.json"
+    old.parent.mkdir()
+    old.write_text(json.dumps({"expressions": [{"name": "f1", "expression": GOOD, "direction": 1.0}]}), encoding="utf-8")
+    assert load_live_selected_factors(tag="unit")[1]["source"] == str(old)
+
+    def interrupted(**_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mining, "build_big", interrupted)  # the re-run dies before it reaches any gate
+    with pytest.raises(KeyboardInterrupt):
+        workflow.run_agentic_factor_workflow(_cfg(market), tag="unit")
+
+    assert not old.exists() and len(list((env["state"] / "superseded").glob("*/freqai_expressions_unit.json"))) == 1
+    with pytest.raises(FileNotFoundError, match="no gated export"):
+        load_live_selected_factors(tag="unit")
 
 
 def test_legacy_checkpoint_without_new_fields_still_loads(env: dict) -> None:

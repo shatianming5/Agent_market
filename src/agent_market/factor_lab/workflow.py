@@ -31,6 +31,7 @@ from agent_market.factor_memory import FactorMemoryStore, _factor_signature
 from . import agent_miner, agent_probe, factor_pnl, holdout_audit, mining
 from .cache import stable_hash
 from .mining_state import CandidateRecord, MiningConfig
+from .paths import USER_DATA
 
 TARGET_COL = "__fwd_ret__"
 
@@ -263,8 +264,9 @@ def _retire_previous_result(tag: str, root: Path, *, resume: bool) -> None:
     tag's ``agent_sandboxed`` mark.
     """
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    # Both places the live loader looks for a tag's export: the user_data root can differ between two runs.
     paths = [repo_paths.user_data_root() / f"freqai_expressions_{tag}.json",
-             root / "workflow_summary.json", root / "workflow_summary.md"]
+             USER_DATA / f"freqai_expressions_{tag}.json", root / "workflow_summary.json", root / "workflow_summary.md"]
     if not resume:
         paths += [root / "latest.json", *sorted(root.glob("state_*.json")), root / "iterations"]
     for path in paths:
