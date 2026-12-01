@@ -104,10 +104,11 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
         ldir, tag=tag, loop=loop, cfg=cfg, survivors=survivors,
         memory=agent_miner.memory_examples(store, cfg), rejection_stats=rejection_stats, knowledge=seed, **prepared,
     )
-    if not cpath.exists():  # a resumed loop skips the agent: keep the page it left
+    resumed = cpath.exists()  # the agent's turn is not run again: keep the page it left
+    if not resumed:
         kpath.write_text(seed, encoding="utf-8")
     run_id = f"{tag}_loop{loop:04d}"
-    text = "" if cpath.exists() else agent_miner.run_agent(agent, ldir, (ldir / "prompt.md").read_text(encoding="utf-8"),
+    text = "" if resumed else agent_miner.run_agent(agent, ldir, (ldir / "prompt.md").read_text(encoding="utf-8"),
                                                            cfg, run_id=run_id)
     try:
         rows = agent_miner.read_candidates(cpath, response_text=text)
@@ -129,10 +130,12 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
             evaluated.add(repaired["expression"])
             pending.append((repaired, prober.probe(repaired["expression"])))
     # The only write into the knowledge store, and it copies what the agent wrote: this run has read no REAL_TEST3
-    # row yet, and nothing from the holdout stage is ever added to a page.
+    # row yet, and nothing from the holdout stage is ever added to a page. It relies on every agent `mine` can
+    # start being confined to its loop directory or having no tools (agent_miner.run_agent): the page of an agent
+    # that can read the disk must not be filed.
     # shortcut: the `openai` agent has no tools, so it reads the page in prompt.md but cannot update it, upgrade
     # (take the page from its reply) if that channel becomes the main one
-    knowledge.file_page(kpath, seed, cfg, tag=tag, loop=loop)
+    knowledge.file_page(kpath, seed, cfg, tag=tag, loop=loop, resumed=resumed)
 
     origin = f"agent:{agent}:loop{loop}"
     stats: Counter = Counter()

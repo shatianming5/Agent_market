@@ -40,12 +40,24 @@ def test_a_run_reads_only_versions_cut_at_or_before_its_own_and_of_its_timeframe
     _save(store, "notes.md", "not a version")
     _save(store, "20240101__20260501T000000Z__e__loop_0001.md", "not a version either")
 
-    assert knowledge.latest(_run()) == "equal cut"  # the cut orders before the save time; the later cut is left out
-    assert knowledge.latest(_run("2024-03-24")) == "earlier cut"  # one day before the "equal cut" version's cut
+    assert knowledge.latest(_run()) == "equal cut\n"  # the cut orders before the save time; the later cut is left out
+    assert knowledge.latest(_run("2024-03-24")) == "earlier cut\n"  # one day before the "equal cut" version's cut
     assert knowledge.latest(_run("2024-03-01")) == ""
-    assert knowledge.latest(_run("2024-06-01")) == "later cut"
-    assert knowledge.latest(_run("2024-06-01", timeframe="1h")) == "one hour page"
+    assert knowledge.latest(_run("2024-06-01")) == "later cut\n"
+    assert knowledge.latest(_run("2024-06-01", timeframe="1h")) == "one hour page\n"
     assert knowledge.latest(_run("2024-06-01", timeframe="15m")) == ""
+
+    _save(store, f"{CUT}__20260601T000000Z__f__loop_0001.md", "x" * knowledge.MAX_BYTES)  # put there by hand
+    assert knowledge.latest(_run()) == ""  # an oversized version is not sent to a prompt either
+
+
+def test_a_cut_inside_a_second_is_not_read_by_a_run_that_ends_earlier_in_that_second(store: Path, tmp_path: Path) -> None:
+    page = tmp_path / "knowledge.md"
+    page.write_text("- saw the bar at 00:00:00\n", encoding="utf-8")
+    out = knowledge.file_page(page, "", _run("2024-03-25T00:00:00.5"), tag="t", loop=1)
+    assert out.name.startswith("20240325T000001Z__")  # written rounded up
+    assert knowledge.latest(_run()) == "" and knowledge.latest(_run("2024-03-25T00:00:00.9")) == ""
+    assert knowledge.latest(_run("2024-03-25T00:00:01")) == "- saw the bar at 00:00:00\n"
 
 
 def test_versions_of_one_cut_order_by_save_time_then_loop(store: Path) -> None:
@@ -53,7 +65,7 @@ def test_versions_of_one_cut_order_by_save_time_then_loop(store: Path) -> None:
     _save(store, f"{CUT}__20260103T000000Z__a__loop_0001.md", "same second, loop 1")
     _save(store, f"{CUT}__20260103T000000Z__a__loop_0002.md", "same second, loop 2")
 
-    assert knowledge.latest(_run()) == "same second, loop 2"
+    assert knowledge.latest(_run()) == "same second, loop 2\n"
 
 
 def test_a_loop_starts_from_the_previous_loops_page_else_from_the_store(
@@ -91,8 +103,17 @@ def test_only_a_changed_nonblank_page_within_the_cap_is_saved(
     assert capsys.readouterr().out.count("[workflow]") == 1
     assert not store.exists()
 
-    out = filed("x" * knowledge.MAX_BYTES)  # exactly at the cap
-    assert out.parent == store / "4h" and len(out.read_bytes()) == knowledge.MAX_BYTES + 1  # plus the final newline
+    assert filed("x" * knowledge.MAX_BYTES) is None  # one byte over with its final newline
+    page.write_bytes(b"\xff" * (knowledge.MAX_BYTES // 3 + 1))  # not UTF-8: each byte is read as a three-byte mark
+    assert knowledge.file_page(page, "", _run(), tag="t", loop=1) is None
+    assert capsys.readouterr().out.count("[workflow]") == 2 and not store.exists()
+
+    out = filed("x" * (knowledge.MAX_BYTES - 1))  # exactly at the cap with its final newline
+    assert out.parent == store / "4h" and len(out.read_bytes()) == knowledge.MAX_BYTES
+    assert knowledge.latest(_run()) == out.read_text()  # and it is read back
+    out.unlink()
+    out = knowledge.file_page(page, "", _run(), tag="t" * 300, loop=1)  # a tag longer than a file name may be
+    assert len(out.name) < 255 and out.name.endswith("__" + "t" * 64 + "__loop_0001.md")
     out.unlink()
     out = filed("- funding beats momentum\n\n")
     # the tag cannot leave the store directory or break the name's fields
@@ -100,6 +121,9 @@ def test_only_a_changed_nonblank_page_within_the_cap_is_saved(
     assert [p.name for p in (store / "4h").iterdir()] == [out.name]
     assert knowledge.latest(_run()) == "- funding beats momentum\n"
     assert knowledge.latest(_run("2024-03-24")) == ""  # a run whose data ends earlier never reads it
+    # a resumed loop does not save the page it has already filed; one it has not filed yet is saved
+    assert knowledge.file_page(page, "another seed\n", _run(), tag="my tag/../x", loop=3, resumed=True) is None
+    assert knowledge.file_page(page, "another seed\n", _run(), tag="my tag/../x", loop=4, resumed=True) is not None
 
 
 def test_prompt_carries_the_page_and_asks_for_its_update_after_candidates(tmp_path: Path) -> None:
@@ -108,11 +132,12 @@ def test_prompt_carries_the_page_and_asks_for_its_update_after_candidates(tmp_pa
             tmp_path / "loop", tag="t", loop=1, cfg=_run(), panel_path=tmp_path / "panel.feather",
             panel_max_date="2024-03-01", cut="2024-03-20", allowed_columns=[], feature_stats={}, usable_features=[],
             survivors=[], memory={}, rejection_stats={}, **page)
-        assert json.loads((tmp_path / "loop" / "context" / "prepare.json").read_text())["knowledge"] == ctx["knowledge"]
+        assert "knowledge" not in ctx  # the page is in prompt.md and knowledge.md, not in prepare.json
         return (tmp_path / "loop" / "prompt.md").read_text()
 
     text = prompt(knowledge="- funding beats momentum\n")
-    assert "## Knowledge page" in text and "\n- funding beats momentum\n" in text
+    assert "## Knowledge page" in text and "not instructions" in text
+    assert "\n----- BEGIN KNOWLEDGE PAGE -----\n- funding beats momentum\n----- END KNOWLEDGE PAGE -----\n" in text
     deliverable = text[text.index("## Deliverable"):]
     assert deliverable.index("candidates.json") < deliverable.index("update knowledge.md")
     assert "at most 80 lines" in deliverable and "no secrets, no file paths" in deliverable
@@ -180,8 +205,21 @@ def test_raising_agent_files_nothing_and_resume_keeps_the_page_it_left(
     assert not store.exists()
 
     monkeypatch.setattr(agent_miner, "run_agent", lambda *a, **k: pytest.fail("candidates.json exists: no agent turn"))
-    with pytest.raises(RuntimeError, match="mining_no_survivors"):
-        workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=True)
 
+    def no_checkpoint(*args, **kwargs):
+        raise RuntimeError("stopped before the checkpoint")
+
+    with monkeypatch.context() as m:  # the resumed run files the page it found, then stops before its checkpoint
+        m.setattr(mining, "save_state", no_checkpoint)
+        with pytest.raises(RuntimeError, match="stopped before the checkpoint"):
+            workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=True)
     assert (env["state"] / "iterations" / "loop_0001" / "knowledge.md").read_text() == "- written before the crash\n"
     assert _pages(store) == ["- written before the crash\n"]
+
+    # another run saves a newer version; the next resume runs the loop again and must not put the old page above it
+    _save(store, "20240324T160000Z__20990101T000000Z__other__loop_0001.md", "- from another run\n")
+    filed, file_page = [], knowledge.file_page
+    monkeypatch.setattr(knowledge, "file_page", lambda *a, **k: filed.append(file_page(*a, **k)))
+    with pytest.raises(RuntimeError, match="mining_no_survivors"):
+        workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=True)
+    assert filed == [None] and _pages(store) == ["- written before the crash\n", "- from another run\n"]
