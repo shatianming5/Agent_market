@@ -132,12 +132,6 @@ class MiningConfig:
     workflow_mode: bool = False
     agent: str = "auto"
     agent_model: str = ""
-    opencode_mode: str = "cli"
-    hermes_provider: str = ""
-    hermes_reasoning_effort: str = ""
-    hermes_toolsets: str = "terminal,file"
-    hermes_yolo: bool = False
-    allow_unsandboxed_agent: bool = False  # opencode / hermes run with terminal + file tools and no sandbox
     max_turns: int = 16
     stale_timeout: float = 300.0
     export_n: int = 30
