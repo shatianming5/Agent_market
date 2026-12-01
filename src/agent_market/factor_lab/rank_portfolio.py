@@ -32,7 +32,7 @@ from .rank_portfolio_signals import (  # noqa: F401
     add_causal_edge_columns, _enforce_exposure_caps, _optional_float, _regime_allows_entries,
     _passes_entry_filters, _should_exit_held, _passes_score_threshold, _coerce_utc_timestamp,
     _warmup_start_for_rank_signals, build_rank_signals, _artifact_dir, write_signal_files,
-    write_selected_factors,
+    write_selected_factors, expression_lookback_bars,
 )
 
 
