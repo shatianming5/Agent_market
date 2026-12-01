@@ -24,7 +24,7 @@ from agent_market import paths as repo_paths
 from .rank_portfolio import (
     DEFAULT_FUNDING_8H, DEFAULT_TAG, RISK_PROFILE_AGGRESSIVE, AccountRiskController, RiskConfig, SelectedFactor,
     _candidate_state_manifest, _coerce_utc_timestamp, _eval_expression_by_pair, _factor_score, factor_direction,
-    _load_funding_panel, _resolve_rank_pair_universe, _settlements, _warmup_start_for_rank_signals, _xs_z,
+    _hold_spans, _load_funding_panel, _resolve_rank_pair_universe, _settlements, _warmup_start_for_rank_signals, _xs_z,
     add_risk_columns,
     build_rank_signals, load_candidates, load_feature_panel, load_venue_ohlcv,
 )
@@ -103,6 +103,7 @@ def simulate_dollar_ledger(
     long_ret, short_ret = grid(side["long_ret"].to_numpy(), np.nan), grid(side["short_ret"].to_numpy(), np.nan)
     long_liq, short_liq = grid(side["long_liq"].to_numpy(), False), grid(side["short_liq"].to_numpy(), False)
     long_stop, short_stop = grid(side["long_stop"].to_numpy(), False), grid(side["short_stop"].to_numpy(), False)
+    span_start, span_end = (grid(s.to_numpy(), pd.NaT) for s in _hold_spans(df))
     funding = funding_panel if funding_panel is not None else _load_funding_panel(pairs)
     norm_pairs = [p.upper().replace(" ", "") for p in pairs]
     fee_rate, slip_rate = float(cfg.fee_rate), float(cfg.slippage)
@@ -111,7 +112,6 @@ def simulate_dollar_ledger(
     equity = capital
     prev = np.zeros(len(pairs))
     stopped_side = np.zeros(len(pairs), dtype=np.int8)
-    prev_date: Optional[pd.Timestamp] = None
     totals = dict(gross=0.0, fee=0.0, slip=0.0, funding=0.0)
     pair_net = np.zeros(len(pairs))
     curve: List[float] = []
@@ -150,8 +150,8 @@ def simulate_dollar_ledger(
         stop_exits += int(hit_stop.sum())
         fund = np.zeros(len(pairs))
         held = np.flatnonzero(np.abs(prev) >= 1e-9)
-        for instant in _settlements(prev_date, date) if held.size else []:
-            for j in held:  # positive rate: longs pay, shorts receive
+        for j in held:  # positive rate: longs pay, shorts receive
+            for instant in _settlements(span_start[t - 1, j], span_end[t - 1, j]):
                 fund[j] += prev[j] * equity * funding.get((norm_pairs[j], instant), DEFAULT_FUNDING_8H)
         turnover = (np.abs(w - prev) + np.where(hit_stop, np.abs(w), 0.0)) * equity
         fee, slip = turnover * fee_rate, turnover * slip_rate
@@ -170,7 +170,7 @@ def simulate_dollar_ledger(
         controller.update(date, equity / capital)
         if rebal_grid is not None:
             stopped_side = np.where(hit_stop, np.sign(w).astype(np.int8), stopped_side)
-        prev, prev_date = np.where(hit_stop, 0.0, w), date
+        prev = np.where(hit_stop, 0.0, w)
         if terminated_at is not None:
             break
 
