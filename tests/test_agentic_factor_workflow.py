@@ -686,3 +686,56 @@ def test_val3_dollar_ledger_prunes_fee_vampire_before_freeze_and_holdout_bill_is
     assert [r["expression"] for r in exported] == order
     assert [r["pnl_verdict"] for r in exported] == [bill[e] for e in order]
     assert "_usd" not in json.dumps(_memory(env))
+
+
+# Gate fixes: mine-export on an agentic tag, empty random baseline ------------------------------------
+
+def test_mine_export_refuses_the_gated_path_for_an_agentic_tag(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_market.factor_lab import paths as factor_paths
+
+    class Stop(Exception):
+        pass
+
+    def stop(**_):
+        raise Stop
+
+    monkeypatch.setattr(factor_paths, "USER_DATA", env["tmp"])
+    survivors = [mining.CandidateRecord(expression="close", origin="seed", oos_ic=0.1)]
+    mining.save_state("legacy", 1, survivors, set())
+    assert mining.export_top("legacy") == env["tmp"] / "freqai_expressions_legacy.json"  # legacy-loop tag: as before
+
+    # A real stage-1 start that stops before any gate: from here on the tag is an agentic one.
+    monkeypatch.setattr(mining, "build_big", stop)
+    with pytest.raises(Stop):
+        workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
+    mining.save_state("unit", 1, survivors, set())
+    for status in ("unfinished", "gate_failed", "passed"):
+        if status != "unfinished":
+            (env["state"] / "workflow_summary.json").write_text(json.dumps({"status": status}), encoding="utf-8")
+        with pytest.raises(RuntimeError, match=f"status: {status}.*written only by `mine`"):
+            mining.export_top("unit")
+    assert not (env["tmp"] / "freqai_expressions_unit.json").exists()
+    with pytest.raises(Stop):  # --diverse writes another file: not refused, it goes on to load data
+        mining.export_top("unit", diverse=True)
+    # ... unless that other file is the gated export of an agentic tag named `unit_diverse`.
+    (mining.state_dir("unit_diverse") / "workflow").mkdir()
+    with pytest.raises(RuntimeError, match="tag `unit_diverse` was mined by the agentic workflow.*tag `unit` collides"):
+        mining.export_top("unit", diverse=True)
+
+
+def test_holdout_lift_check_fails_when_no_random_expression_evaluates(env: dict, market: dict) -> None:
+    cfg = _cfg(market)
+    workflow._prepare_config(cfg)  # noqa: SLF001
+    big, _ = mining.build_big(timeframe="4h", label_bars=3, data_dir=cfg.data_dir, data_venue="okx",
+                              pairs=cfg.pairs, cache_dir=cfg.cache_dir)
+    good = mining.CandidateRecord(expression=GOOD, origin="unit", raw_ic=0.3, oos_ic=0.3)
+
+    # Every random expression uses an unknown column, so none evaluates and there is no baseline to beat.
+    report = holdout_audit.audit_factors(big, [good], cfg, out_dir=env["tmp"], base_feats=["missing_col"])
+
+    row = report["factors"][0]
+    assert row["holdout_ic"] > 0.1 and row["ic_lift_vs_random"] == 0.0
+    assert row["failed_checks"] == ["random_lift"] and report["status"] == "failed"
+    assert json.loads((env["tmp"] / "holdout_validation.json").read_text())["n_random_valid"] == 0

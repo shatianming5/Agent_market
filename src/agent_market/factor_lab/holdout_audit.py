@@ -130,6 +130,8 @@ def audit_factors(
     )
     _write_json(out_dir / "holdout_validation.json", val)
     random_ic = float(val.get("random_mean_ic") or 0.0)
+    # No random expression gave a usable IC: there is nothing to beat, so the lift is 0 and the check fails.
+    has_baseline = int(val.get("n_random_valid") or 0) > 0 and random_ic > 0.0
     mask = (big["date"] >= rt0) & (big["date"] < rt1)
     hold = big.loc[mask]
     factor_rows: List[Dict[str, Any]] = []
@@ -150,7 +152,7 @@ def audit_factors(
             "holdout_ic": holdout_ic,
             "slice_ic": {k: v for k, v in per.items() if k not in {"full", "stable"}},
             "random_mean_ic": random_ic,
-            "ic_lift_vs_random": abs(holdout_ic) / (random_ic + 1e-9),
+            "ic_lift_vs_random": abs(holdout_ic) / (random_ic + 1e-9) if has_baseline else 0.0,
             **_long_short(hold, raw, direction),
             "turnover": _per_pair_mean(hold, raw, lambda s: F.turnover(s.to_numpy(dtype=float), skip_first=0)),
             **{f"autocorr_lag_{lag}": _per_pair_mean(hold, raw, lambda s, lag=lag: s.autocorr(lag)) for lag in AUTOCORR_LAGS},
@@ -159,7 +161,7 @@ def audit_factors(
         checks = {
             "sign_stable_3_slices": bool(per.get("stable")),
             "sign_matches_validation": np.sign(holdout_ic) == direction,
-            "random_lift": report["ic_lift_vs_random"] >= float(cfg.holdout_min_lift),
+            "random_lift": has_baseline and report["ic_lift_vs_random"] >= float(cfg.holdout_min_lift),
             "long_short_positive": report["long_short_mean"] > 0.0,
             "exposure_r2": exposure_r2 <= float(cfg.pure_residual_exposure_r2_gate),
         }

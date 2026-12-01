@@ -1560,7 +1560,27 @@ def export_top(
     cache_dir: Optional[str | Path] = DEFAULT_CACHE_DIR,
     no_cache: bool = False,
 ) -> Path:
-    """Export survivors from checkpoint to user_data/freqai_expressions_<tag>.json."""
+    """Export survivors from checkpoint to user_data/freqai_expressions_<tag>.json.
+
+    Refused when that file is the gated export of an agentic tag: only ``mine`` writes it, after its gates pass.
+    """
+    out_name = out_name or f"freqai_expressions_{tag}{'_diverse' if diverse else ''}.json"
+    sd = state_dir(tag)
+    # The tag whose gated export this file name is: `tag` itself, or another tag the name collides with
+    # (`--diverse` on tag `a` writes the file of a tag named `a_diverse`).
+    owner = LAB_STATE / "mining" / out_name.removeprefix("freqai_expressions_").removesuffix(".json")
+    if (owner / "workflow").is_dir():
+        # Checkpoint survivors never went through the gates.
+        summary = owner / "workflow_summary.json"
+        status = (json.loads(summary.read_text(encoding="utf-8")).get("status") if summary.exists()
+                  else "unfinished (no workflow_summary.json)")
+        raise RuntimeError(
+            f"tag `{owner.name}` was mined by the agentic workflow (status: {status}); user_data/{out_name} is "
+            "written only by `mine` itself, after every gate passes, so mine-export does not write it ("
+            + ("re-run `mine` for a gated export; `--diverse` writes ungated survivors to a file of its own"
+               if owner.name == tag else f"the export name of tag `{tag}` collides with that tag's gated file")
+            + ")"
+        )
     default_cache_dir = str(DEFAULT_CACHE_DIR)
     cache_dir_str = str(cache_dir) if cache_dir is not None else ""
     state = load_state(tag)
@@ -1673,12 +1693,10 @@ def export_top(
             "eval_errors": eval_errors[:100],
             "timestamp": time.time(),
         })
-        out_name = out_name or f"freqai_expressions_{tag}_diverse.json"
         report_path = USER_DATA / f"factor_diversity_report_{tag}.json"
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     else:
         top = sorted(survivors, key=lambda c: _portfolio_key(c, score_mode), reverse=True)[:n]
-        out_name = out_name or f"freqai_expressions_{tag}.json"
 
     out = USER_DATA / out_name
     manifest = mining_lane_manifest(export_cfg)
