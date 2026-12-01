@@ -308,10 +308,10 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         "feature_stats": feature_stats, "usable_features": usable,
     }
     # Loops an earlier agent wrote stay in the run directory and a later resume reuses them, also after a
-    # --no-resume run that stopped early, so one unsandboxed agent marks every later result of this tag.
+    # --no-resume run that stopped early, so one unsandboxed agent marks every later result of this tag. A prepare.json
+    # written before the mark existed names only the last agent, not every one that wrote loops: unsandboxed.
     earlier = json.loads((wdir / "prepare.json").read_text(encoding="utf-8")) if (wdir / "prepare.json").exists() else {}
-    sandboxed = (agent not in agent_miner.UNSANDBOXED_AGENTS and earlier.get("agent") not in agent_miner.UNSANDBOXED_AGENTS
-                 and earlier.get("agent_sandboxed", True))
+    sandboxed = agent not in agent_miner.UNSANDBOXED_AGENTS and earlier.get("agent_sandboxed", not earlier)
     _write_json(wdir / "prepare.json", {"tag": tag, "agent": agent, "agent_sandboxed": sandboxed, "pairs": pairs,
                                         "rows": int(len(panel)), "config": asdict(cfg), **prepared})
     store = FactorMemoryStore(repo_paths.global_factor_memory_path())

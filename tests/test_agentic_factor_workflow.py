@@ -498,6 +498,24 @@ def test_unsandboxed_mark_outlives_no_resume(env: dict, market: dict) -> None:
     assert json.loads(env["expressions"].read_text())["agent_sandboxed"] is False
 
 
+def test_prepare_json_from_before_the_mark_counts_as_unsandboxed(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wdir = env["state"] / "workflow"
+    wdir.mkdir(parents=True)
+    # Written before `agent_sandboxed` existed: it names the last agent only, not the ones that wrote earlier loops.
+    (wdir / "prepare.json").write_text(json.dumps({"tag": "unit", "agent": "claude"}), encoding="utf-8")
+
+    def interrupted(*_, **__):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(agent_miner, "run_agent", interrupted)  # stop once prepare.json is written
+    with pytest.raises(KeyboardInterrupt):
+        workflow.run_agentic_factor_workflow(_cfg(market, agent="openai", allow_unsandboxed_agent=False), tag="unit")
+
+    assert json.loads((wdir / "prepare.json").read_text())["agent_sandboxed"] is False
+
+
 def test_holdout_look_ledger_counts_distinct_fingerprints_per_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
