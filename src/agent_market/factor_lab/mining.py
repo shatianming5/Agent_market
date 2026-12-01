@@ -1560,17 +1560,24 @@ def export_top(
     cache_dir: Optional[str | Path] = DEFAULT_CACHE_DIR,
     no_cache: bool = False,
 ) -> Path:
-    """Export survivors from checkpoint to user_data/freqai_expressions_<tag>.json."""
+    """Export survivors from checkpoint to user_data/freqai_expressions_<tag>.json.
+
+    Refused when that file is the gated export of an agentic tag: only ``mine`` writes it, after its gates pass.
+    """
     out_name = out_name or f"freqai_expressions_{tag}{'_diverse' if diverse else ''}.json"
     sd = state_dir(tag)
-    if out_name == f"freqai_expressions_{tag}.json" and (sd / "workflow").is_dir():
-        # Agentic tag: this path is the gated export. Checkpoint survivors never went through the gates.
-        summary = sd / "workflow_summary.json"
+    # The tag whose gated export this file name is: `tag` itself, or another tag the name collides with
+    # (`--diverse` on tag `a` writes the file of a tag named `a_diverse`).
+    owner = LAB_STATE / "mining" / out_name.removeprefix("freqai_expressions_").removesuffix(".json")
+    if (owner / "workflow").is_dir():
+        # Checkpoint survivors never went through the gates.
+        summary = owner / "workflow_summary.json"
         status = (json.loads(summary.read_text(encoding="utf-8")).get("status") if summary.exists()
                   else "unfinished (no workflow_summary.json)")
         raise RuntimeError(
-            f"tag `{tag}` was mined by the agentic workflow (status: {status}); user_data/{out_name} is "
-            "written only by `mine` itself, after every gate passes, so mine-export does not write it"
+            f"tag `{owner.name}` was mined by the agentic workflow (status: {status}); user_data/{out_name} is "
+            "written only by `mine` itself, after every gate passes, so mine-export does not write it "
+            "(re-run `mine` for a gated export; `--diverse` writes ungated survivors to a file of its own)"
         )
     default_cache_dir = str(DEFAULT_CACHE_DIR)
     cache_dir_str = str(cache_dir) if cache_dir is not None else ""

@@ -19,12 +19,12 @@ Examples:
   python scripts/factor_lab.py features all
 
   # Run 50-round mining (no LLM, Python-only — fast)
-  python scripts/factor_lab.py mine --tag exp1 --rounds 50
+  python scripts/factor_lab.py mine --tag exp1 --rounds 50 --legacy-loop
 
   # Run 200-round mining with GPT-5.4 (via cli-proxy)
-  python scripts/factor_lab.py mine --tag exp2 --rounds 200 --llm
+  python scripts/factor_lab.py mine --tag exp2 --rounds 200 --llm --legacy-loop
 
-  # Export top-30 from a mining run
+  # Export top-30 from a legacy-loop mining run (an agentic run writes its own gated export)
   python scripts/factor_lab.py mine-export --tag exp1 --n 30
 
   # Validate a factor library
@@ -334,7 +334,8 @@ def build_parser():
                     help="[agentic] keep VAL3 fee_vampire / loser factors in the frozen selection")
     m.set_defaults(func=cmd_mine)
 
-    me = sub.add_parser("mine-export", help="export top-N from a mining checkpoint")
+    me = sub.add_parser("mine-export", help="export top-N from a mining checkpoint; never writes the gated "
+                                                   "freqai_expressions_<tag>.json of an agentic tag")
     me.add_argument("--tag", required=True)
     me.add_argument("--n", type=int, default=30)
     me.add_argument("--diverse", action="store_true",

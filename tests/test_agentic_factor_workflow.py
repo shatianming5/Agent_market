@@ -719,6 +719,10 @@ def test_mine_export_refuses_the_gated_path_for_an_agentic_tag(
     assert not (env["tmp"] / "freqai_expressions_unit.json").exists()
     with pytest.raises(Stop):  # --diverse writes another file: not refused, it goes on to load data
         mining.export_top("unit", diverse=True)
+    # ... unless that other file is the gated export of an agentic tag named `unit_diverse`.
+    (mining.state_dir("unit_diverse") / "workflow").mkdir()
+    with pytest.raises(RuntimeError, match="tag `unit_diverse` was mined by the agentic workflow"):
+        mining.export_top("unit", diverse=True)
 
 
 def test_holdout_lift_check_fails_when_no_random_expression_evaluates(env: dict, market: dict) -> None:

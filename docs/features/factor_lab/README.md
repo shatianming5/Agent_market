@@ -54,8 +54,8 @@ python scripts/factor_lab.py data okx-futures
 python scripts/factor_lab.py features all
 python scripts/factor_lab.py mine --tag exp1 --rounds 5 --agent opencode --model <provider/model>
 python scripts/factor_lab.py mine --tag exp1 --rounds 5 --agent claude   # 无头 claude -p，须显式指定
-python scripts/factor_lab.py mine --tag exp1 --rounds 50 --legacy-loop
-python scripts/factor_lab.py mine-export --tag exp1 --n 30
+python scripts/factor_lab.py mine --tag exp_legacy --rounds 50 --legacy-loop
+python scripts/factor_lab.py mine-export --tag exp_legacy --n 30   # 只用于 legacy loop 的 tag；Agentic tag 的导出由 mine 自己写
 python scripts/factor_lab.py validate user_data/freqai_expressions_exp1.json
 python scripts/factor_lab.py backtest --tag exp1 --train-months 6
 ```
