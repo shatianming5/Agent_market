@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -434,6 +435,27 @@ def test_rerun_retires_the_export_in_the_repository_user_data_too(
         load_live_selected_factors(tag="unit")
 
 
+def test_rerun_keeps_both_exports_when_each_user_data_root_holds_one(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = env["tmp"] / "repo_user_data" / "freqai_expressions_unit.json"
+    repo.parent.mkdir()
+    for path, name in ((env["expressions"], "from_root"), (repo, "from_repo")):
+        path.write_text(json.dumps({"expressions": [{"name": name, "expression": GOOD, "direction": 1.0}]}),
+                        encoding="utf-8")
+
+    def interrupted(**_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mining, "build_big", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        workflow.run_agentic_factor_workflow(_cfg(market), tag="unit")
+
+    kept = (env["state"] / "superseded").rglob("freqai_expressions_unit.json")
+    assert sorted(json.loads(p.read_text())["expressions"][0]["name"] for p in kept) == ["from_repo", "from_root"]
+    assert not repo.exists() and not env["expressions"].exists()
+
+
 def test_legacy_checkpoint_without_new_fields_still_loads(env: dict) -> None:
     env["state"].mkdir(parents=True)
     (env["state"] / "latest.json").write_text(json.dumps({
@@ -537,6 +559,20 @@ def test_no_resume_moves_older_loops_aside_and_the_unsandboxed_mark_outlives_it(
     assert json.loads(env["expressions"].read_text())["agent_sandboxed"] is False
 
 
+def test_resume_refuses_a_checkpoint_the_legacy_loop_wrote(env: dict, market: dict) -> None:
+    # A --legacy-loop run of the same tag, windows and data: by default it scores survivors on an OOS window that
+    # covers REAL_TEST3.
+    legacy = _cfg(market)
+    workflow._prepare_config(legacy)  # noqa: SLF001
+    legacy.workflow_mode, legacy.eval_mode = False, "legacy"
+    mining.save_state("unit", 1, [mining.CandidateRecord(expression=GOOD, origin="legacy", oos_ic=0.5)], {GOOD}, legacy)
+
+    with pytest.raises(ValueError, match=r"other or unrecorded workflow_mode than this run.*--no-resume"):
+        workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=True)
+
+    assert not _calls(env["log"]) and (env["state"] / "latest.json").exists()  # refused before any work
+
+
 def test_resume_refuses_a_checkpoint_written_under_other_windows(env: dict, market: dict) -> None:
     workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
     calls = len(_calls(env["log"]))
@@ -596,10 +632,18 @@ def test_holdout_look_ledger_counts_distinct_fingerprints_per_window(
     elsewhere = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"), lean_gate_min_trades=1,
                                     lean_gate_bin="/opt/lean/bin/lean", lean_gate_timeout=600, lean_gate_data_root="/x")
     assert look("b", elsewhere, [down], pairs=("ETH/USDT", "BTC/USDT")) == (9, 12)
+
+    def two(agree: int) -> list:
+        return [replace(down, sign_agree=agree), replace(down, expression="open", sign_agree=5)]
+
+    assert look("b", loose, two(5)) == (10, 13)
+    assert look("b", loose, two(9)) == (11, 14)  # same expressions and IC signs, other weights in the gate
+    monkeypatch.setenv("RP_DAILY_LOSS_LIMIT", "0.01")
+    assert look("b", loose, two(9)) == (12, 15)  # an RP_* variable changes the gate's risk settings
     assert look("c", mining.MiningConfig(real_test3=("2024-06-01", "2024-07-01")), [up]) == (1, 1)  # another window
 
     rows = [json.loads(line) for line in (tmp_path / "factor_lab" / "holdout_looks.jsonl").read_text().splitlines()]
-    assert [r["tag"] for r in rows] == ["a", "a"] + ["b"] * 10 + ["c"]  # append-only, in order
+    assert [r["tag"] for r in rows] == ["a", "a"] + ["b"] * 13 + ["c"]  # append-only, in order
     assert all(set(r) == {"at", "tag", "real_test3", "fingerprint"} and r["at"].endswith("Z") for r in rows)
     assert rows[0]["real_test3"] == rows[4]["real_test3"] == ["2024-03-25T00:00:00+00:00", "2024-05-20T00:00:00+00:00"]
 

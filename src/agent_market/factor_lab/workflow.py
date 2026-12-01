@@ -50,6 +50,7 @@ def _prepare_config(cfg: MiningConfig) -> None:
     cfg.label_period = mining.primary_label_horizon(cfg.label_horizons, default=lane.label_horizons)
     # The workflow is locked to TRAIN3 + VAL3 composite evaluation with exposure diagnostics.
     cfg.eval_mode = "composite"
+    cfg.workflow_mode = True  # recorded in its checkpoints: tells them apart from the legacy loop's on a resume
     if str(cfg.purify_mode or "off") == "off":
         cfg.purify_mode = "neutralized"
 
@@ -184,19 +185,16 @@ def _prune_vampires(panel: Any, selected: List[CandidateRecord], cfg: MiningConf
     return kept, report
 
 
-# With the frozen selection and the panel's pairs, every setting that decides the REAL_TEST3 verdict, and no other:
-# the data, the audit's thresholds, the purification behind its exposure_r2, the feature filter behind its random
-# baseline, and the FMZ gate's venue, portfolio (`_lean_gate_rank_kwargs` minus `recompute_corr`), account and
-# thresholds. Paths, binaries and timeouts change no verdict, so a run elsewhere is not a new look.
+# The MiningConfig fields that decide the REAL_TEST3 verdict: the data, the audit's thresholds, the purification
+# behind its exposure_r2, the feature filter behind its random baseline, and the FMZ gate's venue, account and
+# thresholds. The fingerprint adds the frozen selection, the panel's pairs and the gate's own factor weights and
+# risk settings. Paths, binaries and timeouts change no verdict, so a run elsewhere is not a new look.
 LOOK_FIELDS = (
     "timeframe", "data_venue", "label_period", "label_mode", "pair_reference",
     "holdout_min_lift", "holdout_min_pass_rate", "pure_residual_exposure_r2_gate",
     "purify_winsor", "purify_standardize", "purify_neutralize", "purify_exposures", "purify_ridge_alpha",
     "llm_filter_low_coverage", "llm_min_feature_coverage", "llm_min_feature_rows",
-    "lean_gate_venue", "lean_gate_rank_top_k", "lean_gate_gross_cap", "lean_gate_net_cap", "lean_gate_single_pair_cap",
-    "lean_gate_side_mode", "lean_gate_score_threshold", "lean_gate_hold_score_threshold", "lean_gate_hold_buffer_k",
-    "lean_gate_stop_mode", "lean_gate_rebalance_hours", "lean_gate_rebalance_minutes", "lean_gate_risk_per_trade",
-    "lean_gate_leverage_cap", "lean_gate_min_final_equity", "lean_gate_max_drawdown_pct", "lean_gate_min_trades",
+    "lean_gate_venue", "lean_gate_min_final_equity", "lean_gate_max_drawdown_pct", "lean_gate_min_trades",
     "capital_usd", "min_notional_usd",
 )
 
@@ -216,9 +214,14 @@ def _record_holdout_look(tag: str, cfg: MiningConfig, selected: Sequence[Candida
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "tag": tag,
         "real_test3": [holdout_audit._ts(x).isoformat() for x in cfg.real_test3],  # noqa: SLF001
         "fingerprint": stable_hash({
-            # The three search-period IC signs fix every direction rule the audit and the gate apply.
+            # The three search-period IC signs fix every direction rule the audit applies.
             "selection": [[c.expression, sign(c.raw_ic), sign(c.neutralized_ic), sign(c.oos_ic)] for c in selected],
-            "config": {**{k: getattr(cfg, k) for k in LOOK_FIELDS}, "pairs": sorted(pairs)},
+            # What the gate replays: its factors' directions and weights (from |IC|, sign_agree, residual ratio and
+            # fitness) under its risk settings, which are the lean_gate_* portfolio fields plus any RP_* variable.
+            "gate_factors": [[f.expression, f.direction, round(f.weight, 12)]
+                             for f in factor_pnl.factors_from_candidates(selected)],
+            "config": {**{k: getattr(cfg, k) for k in LOOK_FIELDS}, "pairs": sorted(pairs),
+                       "gate_risk": asdict(factor_pnl.mining_risk_config(cfg))},
         }),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -231,13 +234,15 @@ def _record_holdout_look(tag: str, cfg: MiningConfig, selected: Sequence[Candida
 
 
 # What decides which rows the search sees and how they are scored: a resume reuses loops and survivors only
-# when they were produced under the same values.
+# when they were produced under the same values. `workflow_mode`: a --legacy-loop checkpoint was scored by another
+# miner, by default on an OOS window that covers REAL_TEST3.
 RESUME_FIELDS = ("train3", "val3", "val_windows", "real_test3", "embargo_bars", "label_period", "timeframe", "pairs",
-                 "data_venue")
+                 "data_venue", "workflow_mode")
 
 
 def _check_resume(tag: str, root: Path, cfg: MiningConfig) -> None:
-    """Refuse to resume a checkpoint or loops written under other windows or data than this run's (or unrecorded).
+    """Refuse to resume a checkpoint or loops written under other windows or data than this run's, by the legacy
+    loop, or unrecorded.
 
     Their survivors were scored on another panel, which may reach into this run's REAL_TEST3.
     """
@@ -272,6 +277,8 @@ def _retire_previous_result(tag: str, root: Path, *, resume: bool) -> None:
     for path in paths:
         if path.exists():
             dest = root / "superseded" / stamp
+            if (dest / path.name).exists():  # both user_data roots held an export of the tag: keep both
+                dest = dest / "repo_user_data"
             dest.mkdir(parents=True, exist_ok=True)
             shutil.move(str(path), str(dest / path.name))
             print(f"[workflow] re-run of `{tag}`: moved {path} to {dest}", flush=True)
