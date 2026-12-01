@@ -755,8 +755,11 @@ def test_audit_ledger_gate_and_export_read_the_one_frozen_direction(env: dict, m
     assert directions(cand) == [1.0, 1.0, 1.0]
     row = {**mining._candidate_export_row(cand, 0), "frozen_direction": cand.frozen_direction}  # noqa: SLF001
     assert directions(_candidate_from_row(row)) == [1.0, 1.0, 1.0]  # and survives the export file
-    # a row saved before the selection carried a direction: every reader falls back to the same rule
-    assert directions(split()) == [-1.0, -1.0, -1.0]
+    # a survivor saved before the selection froze a direction, as the checkpoint holds it: every reader still
+    # takes the gate's sign
+    unfrozen = split()
+    unfrozen.origin = "agent:hermes:loop1"
+    assert directions(unfrozen) == [1.0, 1.0, 1.0]
 
 
 def test_holdout_lift_check_fails_when_no_random_expression_evaluates(env: dict, market: dict) -> None:

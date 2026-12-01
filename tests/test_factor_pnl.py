@@ -157,6 +157,38 @@ def test_factor_pnl_cli_on_4h_expressions_file(tmp_path: Path, monkeypatch: pyte
     assert all(r["pnl_verdict"] for r in report["factors"]) and "pnl_verdict" in capsys.readouterr().out
 
 
+def test_tag_readers_of_an_agentic_checkpoint_take_the_gate_direction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                       capsys) -> None:
+    """The checkpoint keeps survivors from before the selection froze a direction; for an agentic survivor
+    every --tag reader still takes the sign the gate freezes (the raw IC), and a legacy one keeps its rule."""
+    from agent_market.factor_lab import mining
+    from agent_market.factor_lab.rank_portfolio import factor_direction, load_candidates
+
+    monkeypatch.setattr(mining, "LAB_STATE", tmp_path / "state")
+    split = dict(raw_ic=0.3, neutralized_ic=-0.02, oos_ic=-0.02, sign_agree=10, residual_ic_ratio=1.0)
+    mining.save_state("ftag", 1, [mining.CandidateRecord(expression="good_sig", origin="agent:hermes:loop1", **split),
+                                  mining.CandidateRecord(expression="churn_sig", origin="seed", **split)], set())
+
+    candidates, source = load_candidates("ftag")
+    assert source == "checkpoint" and [factor_direction(c) for c in candidates] == [1.0, -1.0]
+
+    panel, _ = _good_churn_market()
+    data = tmp_path / "user_data" / "data" / "okx" / "futures"
+    data.mkdir(parents=True)
+    for pair, sub in panel.groupby("__pair__"):
+        sub.drop(columns="__pair__").reset_index(drop=True).to_feather(
+            data / f"{pair.split('/')[0]}_USDT_USDT-1h-futures.feather")
+    monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(tmp_path / "user_data"))
+    out = tmp_path / "out"
+    args = build_parser().parse_args([
+        "factor-pnl", "--tag", "ftag", "--timeframe", "1h", "--venue", "okx", "--data-venue", "okx",
+        "--pairs", ",".join(sorted(panel["__pair__"].unique())), "--start", "2024-01-03", "--out-dir", str(out)])
+    args.func(args)
+
+    report = json.loads((out / "factor_pnl.json").read_text())
+    assert {r["expression"]: r["direction"] for r in report["factors"]} == {"good_sig": 1.0, "churn_sig": -1.0}
+
+
 def test_funding_settles_once_per_8h_boundary_for_any_bar_size() -> None:
     ts = lambda s: pd.Timestamp(s, tz="UTC")  # noqa: E731
     assert factor_pnl._settlements(ts("2024-01-02 00:00"), ts("2024-01-02 00:15")) == [ts("2024-01-02")]  # 15m

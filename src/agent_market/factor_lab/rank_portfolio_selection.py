@@ -63,10 +63,15 @@ def _ic_for_direction(cand: mining.CandidateRecord) -> float:
 
 def factor_direction(cand: Any) -> float:
     """+1 / -1 applied to the raw expression: the direction frozen with the selection when the candidate
-    carries one, else the sign of ``_ic_for_direction``. Every consumer (audit, ledger, gate, rank signals)
-    reads it here."""
+    carries one; else, for a survivor of the agentic ``mine`` (origin ``agent:...``, as its checkpoint holds
+    them), the sign the workflow freezes (``holdout_audit.freeze_directions``: raw IC, else ``oos_ic``); else
+    the sign of ``_ic_for_direction``. The ledger, the gate, rank signals and live read it here."""
     frozen = np.sign(_safe_float(getattr(cand, "frozen_direction", 0.0)))
-    return float(frozen or np.sign(_ic_for_direction(cand)) or 1.0)
+    if str(getattr(cand, "origin", "") or "").startswith("agent:"):
+        ic = _safe_float(getattr(cand, "raw_ic", 0.0)) or _safe_float(getattr(cand, "oos_ic", 0.0))
+    else:
+        ic = _ic_for_direction(cand)
+    return float(frozen or np.sign(ic) or 1.0)
 
 
 def _residual_ratio(cand: mining.CandidateRecord) -> float:

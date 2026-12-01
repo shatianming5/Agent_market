@@ -21,7 +21,6 @@ from . import fitness as F
 from . import fmz_gate, mining, validation
 from .mining_state import CandidateRecord, MiningConfig
 from .purification import residual_exposure_r2
-from .rank_portfolio_selection import factor_direction
 from .timeframes import timeframe_minutes
 
 LABEL_COLUMNS = ("__fwd_ret__", "__fwd_raw__", "__fwd_ref__")
@@ -146,7 +145,7 @@ def audit_factors(
     for cand, row in zip(candidates, exprs):
         versions = mining.factor_versions(big, cand.expression, cfg)
         raw = versions["raw"].loc[mask]
-        direction = factor_direction(cand)
+        direction = float(np.sign(cand.raw_ic or cand.oos_ic) or 1.0)
         per = val["per_factor"].get(row["name"], {})
         holdout_ic = float(per.get("full", float("nan")))
         holdout_ic = holdout_ic if np.isfinite(holdout_ic) else 0.0
