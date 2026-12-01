@@ -157,14 +157,149 @@ def test_factor_pnl_cli_on_4h_expressions_file(tmp_path: Path, monkeypatch: pyte
     assert all(r["pnl_verdict"] for r in report["factors"]) and "pnl_verdict" in capsys.readouterr().out
 
 
+def test_tag_readers_of_an_agentic_checkpoint_take_the_gate_direction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                       capsys) -> None:
+    """The checkpoint keeps survivors from before the selection froze a direction; for an agentic survivor
+    every --tag reader still takes the sign the gate freezes (the raw IC), and a legacy one keeps its rule."""
+    from agent_market.factor_lab import mining
+    from agent_market.factor_lab.rank_portfolio import factor_direction, load_candidates, rank_export, rank_sweep
+
+    monkeypatch.setattr(mining, "LAB_STATE", tmp_path / "state")
+    split = dict(raw_ic=0.3, neutralized_ic=-0.02, oos_ic=-0.02, sign_agree=10, residual_ic_ratio=1.0)
+    mining.save_state("ftag", 1, [mining.CandidateRecord(expression="good_sig", origin="agent:hermes:loop1", **split),
+                                  mining.CandidateRecord(expression="churn_sig", origin="seed", **split)], set())
+
+    candidates, source = load_candidates("ftag")
+    assert source == "checkpoint" and [factor_direction(c) for c in candidates] == [1.0, -1.0]
+
+    panel, _ = _good_churn_market()
+    data = tmp_path / "user_data" / "data" / "okx" / "futures"
+    data.mkdir(parents=True)
+    for pair, sub in panel.groupby("__pair__"):
+        sub.drop(columns="__pair__").reset_index(drop=True).to_feather(
+            data / f"{pair.split('/')[0]}_USDT_USDT-1h-futures.feather")
+    monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(tmp_path / "user_data"))
+    out = tmp_path / "out"
+    args = build_parser().parse_args([
+        "factor-pnl", "--tag", "ftag", "--timeframe", "1h", "--venue", "okx", "--data-venue", "okx",
+        "--pairs", ",".join(sorted(panel["__pair__"].unique())), "--start", "2024-01-03", "--out-dir", str(out)])
+    args.func(args)
+
+    report = json.loads((out / "factor_pnl.json").read_text())
+    assert {r["expression"]: r["direction"] for r in report["factors"]} == {"good_sig": 1.0, "churn_sig": -1.0}
+    # The warm-up report, with whether the panel reaches back over it, travels with factor-pnl and rank-export.
+    assert report["signal_warmup"]["panel_covers_warmup"] is False  # panel starts 01-01, warm-up asks for more
+    monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
+    export = rank_export(tag="ftag", venue="okx", timeframe="1h", data_venue="okx", start="2024-01-03",
+                         pairs=sorted(panel["__pair__"].unique()), recompute_corr=False)
+    assert export["signal_warmup"] == report["signal_warmup"]
+    sweep = rank_sweep(tag="ftag", venue="okx", timeframe="1h", data_venue="okx", start="2024-01-03", end="2024-03-01",
+                       pairs=sorted(panel["__pair__"].unique()), gross_caps=(1.0,), top_ks=(1,), score_thresholds=(1.5,),
+                       rebalance_hours_values=(8,))
+    assert sweep["signal_warmup"]["panel_covers_warmup"] is False
+    assert sweep["results"][0]["signal_warmup"] == sweep["signal_warmup"]
+
+
 def test_funding_settles_once_per_8h_boundary_for_any_bar_size() -> None:
     ts = lambda s: pd.Timestamp(s, tz="UTC")  # noqa: E731
-    assert factor_pnl._settlements(ts("2024-01-01 23:45"), ts("2024-01-02 00:00")) == [ts("2024-01-02")]  # 15m
-    assert factor_pnl._settlements(ts("2024-01-02 00:00"), ts("2024-01-02 00:15")) == []
-    assert factor_pnl._settlements(ts("2024-01-01 04:00"), ts("2024-01-01 08:00")) == [ts("2024-01-01 08:00")]  # 4h
-    assert factor_pnl._settlements(ts("2024-01-01"), ts("2024-01-02")) == [ts("2024-01-01 08:00"), ts("2024-01-01 16:00"),
-                                                                           ts("2024-01-02")]  # 1d
-    assert factor_pnl._settlements(None, ts("2024-01-02")) == []
+    assert factor_pnl._settlements(ts("2024-01-02 00:00"), ts("2024-01-02 00:15")) == [ts("2024-01-02")]  # 15m
+    assert factor_pnl._settlements(ts("2024-01-01 23:45"), ts("2024-01-02 00:00")) == []
+    assert factor_pnl._settlements(ts("2024-01-01 08:00"), ts("2024-01-01 12:00")) == [ts("2024-01-01 08:00")]  # 4h
+    assert factor_pnl._settlements(ts("2024-01-01 04:00"), ts("2024-01-01 08:00")) == []
+    assert factor_pnl._settlements(ts("2024-01-01"), ts("2024-01-02")) == [ts("2024-01-01"), ts("2024-01-01 08:00"),
+                                                                           ts("2024-01-01 16:00")]  # 1d
+    assert factor_pnl._settlements(pd.NaT, pd.NaT) == []
+
+
+@pytest.mark.parametrize("freq, timeframe, n, first, last", [
+    ("15min", "15m", 200, "2024-01-01 08:00", "2024-01-03 00:00"),  # bars to 01-03 01:45
+    ("1D", "1d", 6, "2024-01-02", "2024-01-05 16:00"),  # the position entered at the last open pays nothing
+])
+def test_research_backtest_charges_each_settlement_once(monkeypatch: pytest.MonkeyPatch, freq, timeframe, n, first,
+                                                        last) -> None:
+    """A constant long pays every 8h settlement once on any bar size, at the panel's rate for that instant."""
+    from agent_market.factor_lab import rank_portfolio
+
+    dates = pd.date_range("2024-01-01", periods=n, freq=freq, tz="UTC")
+    signals = pd.DataFrame({"date": dates, "pair": "AAA/USDT", "open": 100.0, "close": 100.0, "high": 100.0,
+                            "low": 100.0, "rp_target_weight": 0.5, "rp_leverage": 1.0, "rp_stop_pct": 0.02,
+                            "rp_liq_distance": 0.15})
+    instants = pd.date_range(first, last, freq="8h", tz="UTC")  # held from the second bar's open
+    panel = {("AAA/USDT", t): 0.0001 * (k + 1) for k, t in enumerate(instants)}
+    monkeypatch.setattr(rank_portfolio, "_load_funding_panel", lambda pairs: panel)
+    cfg = RiskConfig(timeframe=timeframe, fee_rate=0.0, slippage=0.0)
+
+    research = run_research_backtest(signals, cfg)
+
+    assert research["total_funding_cost"] == pytest.approx(0.5 * sum(panel.values()), rel=1e-12)
+    ledger = factor_pnl.simulate_dollar_ledger(signals, cfg, capital_usd=10_000, min_notional_usd=0,
+                                               funding_panel=panel)
+    assert ledger["end_equity_usd"] / 10_000 == pytest.approx(research["end_equity"], rel=1e-9)
+
+
+@pytest.mark.parametrize("dates, timeframe, weights, paid", [
+    # 1d: the position set at a close is held over the next day and pays that day's three settlements; the one
+    # entered at the last open (01-06) is never closed in the data: no price P&L is booked for it and no funding
+    (pd.date_range("2024-01-01", periods=6, freq="1D", tz="UTC"), "1d", [0.5, -0.25, 1.0, 0.0, 0.5, 0.75],
+     {0.5: ["2024-01-02", "2024-01-02 08:00", "2024-01-02 16:00"],
+      -0.25: ["2024-01-03", "2024-01-03 08:00", "2024-01-03 16:00"],
+      1.0: ["2024-01-04", "2024-01-04 08:00", "2024-01-04 16:00"]}),
+    # 1h with no bars 11:00-19:00: the 09:00 position is held from 10:00 to 20:00 and pays 16:00; the -0.75 one is
+    # entered at the last open (01-02 00:00, a settlement instant) and pays nothing
+    (pd.date_range("2024-01-01 05:00", "2024-01-01 10:00", freq="1h", tz="UTC").append(
+        pd.date_range("2024-01-01 20:00", "2024-01-02 00:00", freq="1h", tz="UTC")), "1h",
+     [0.5, -0.5, 0.25, -0.25, 1.0, -1.0, 0.5, 0.5, 0.5, -0.75, 0.3],
+     {0.25: ["2024-01-01 08:00"], 1.0: ["2024-01-01 16:00"]}),
+])
+def test_funding_is_paid_by_the_position_held_at_each_settlement(monkeypatch: pytest.MonkeyPatch, dates, timeframe,
+                                                                 weights, paid) -> None:
+    from agent_market.factor_lab import rank_portfolio
+
+    signals = pd.DataFrame({"date": dates, "pair": "AAA/USDT", "open": 100.0, "close": 100.0, "high": 100.0,
+                            "low": 100.0, "rp_target_weight": weights, "rp_leverage": 1.0, "rp_stop_pct": 0.02,
+                            "rp_liq_distance": 0.15})
+    instants = pd.date_range("2023-12-31", "2024-01-08", freq="8h", tz="UTC")
+    panel = {("AAA/USDT", t): 2.0 ** -(20 + k) for k, t in enumerate(instants)}  # each settlement its own rate
+    monkeypatch.setattr(rank_portfolio, "_load_funding_panel", lambda pairs: panel)
+    cfg = RiskConfig(timeframe=timeframe, fee_rate=0.0, slippage=0.0)
+    expected = sum(w * panel[("AAA/USDT", pd.Timestamp(t, tz="UTC"))] for w, ts in paid.items() for t in ts)
+
+    assert run_research_backtest(signals, cfg)["total_funding_cost"] == pytest.approx(expected, rel=1e-12)
+    ledger = factor_pnl.simulate_dollar_ledger(signals, cfg, capital_usd=10_000, min_notional_usd=0,
+                                               funding_panel=panel)
+    assert ledger["funding_cost_usd"] == pytest.approx(10_000 * expected, rel=1e-4)
+
+
+@pytest.mark.parametrize("freq, start, n, expected", [
+    ("1h", "2024-01-01 03:00", 60, (-0.000163, 0.9442989905070404, -1.4529489281633923, 9442.989905070413)),
+    ("4h", "2024-01-01", 40, (0.0012129999999999997, 0.9182662567509299, 11.607680146554078, 9182.6625675093)),
+])
+def test_funding_on_gapless_1h_and_4h_is_unchanged(monkeypatch: pytest.MonkeyPatch, freq, start, n, expected) -> None:
+    """Numbers from 1f088f3, before funding followed each position's hold span: on 1h / 4h bars without gaps
+    the settlement at a bar's open was already charged to the position opened there."""
+    from agent_market.factor_lab import rank_portfolio
+
+    dates, k = pd.date_range(start, periods=n, freq=freq, tz="UTC"), np.arange(n)
+    frames = []
+    for j, pair in enumerate(("AAA/USDT", "BBB/USDT")):
+        close = 100.0 + 2.0 * np.sin(k / 3.0 + j)
+        open_ = np.concatenate([[close[0]], close[:-1]])
+        frames.append(pd.DataFrame({
+            "date": dates, "pair": pair, "open": open_, "close": close, "high": np.maximum(open_, close) * 1.001,
+            "low": np.minimum(open_, close) * 0.999, "rp_target_weight": np.round(0.6 * np.sin(k / 4.0 + 2 * j), 2),
+            "rp_leverage": 1.0, "rp_stop_pct": 0.05, "rp_liq_distance": 0.15}))
+    signals = pd.concat(frames, ignore_index=True)
+    panel = {(p, t): 1e-4 * (1 + i % 5) * (1 if p == "AAA/USDT" else -1) for p in ("AAA/USDT", "BBB/USDT")
+             for i, t in enumerate(pd.date_range("2024-01-01", periods=60, freq="8h", tz="UTC"))}
+    monkeypatch.setattr(rank_portfolio, "_load_funding_panel", lambda pairs: panel)
+    cfg = RiskConfig(timeframe=freq, fee_rate=0.0005, slippage=0.0002)
+
+    research = run_research_backtest(signals, cfg)
+    ledger = factor_pnl.simulate_dollar_ledger(signals, cfg, capital_usd=10_000, min_notional_usd=0,
+                                               funding_panel=panel)
+
+    got = (research["total_funding_cost"], research["end_equity"], ledger["funding_cost_usd"], ledger["end_equity_usd"])
+    assert got == pytest.approx(expected, rel=1e-12)
 
 
 def test_stateful_vs_none_stop_and_hysteresis_hold_buffer() -> None:

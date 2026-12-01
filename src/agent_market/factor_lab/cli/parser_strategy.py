@@ -1,4 +1,4 @@
-"""factor_lab CLI subparsers from rank-export through shadow-step/shadow-reconcile (rank portfolio, LEAN, strategy loop, rank-sweep, rl, combo, deploy, hub, shadow)."""
+"""factor_lab CLI subparsers from rank-export through shadow-step/shadow-reconcile (rank portfolio, strategy loop, rank-sweep, rl, combo, deploy, hub, shadow)."""
 from __future__ import annotations
 
 import os
@@ -12,9 +12,6 @@ from .commands_data import (
 from .commands_mining import (
     cmd_rank_export,
     cmd_rank_backtest,
-    cmd_lean_export,
-    cmd_lean_backtest,
-    cmd_lean_compare,
     cmd_rank_sweep,
     cmd_factor_pnl,
 )
@@ -25,7 +22,7 @@ from .commands_strategy import (
     cmd_strategy_loop_doctor,
 )
 from .commands_shadow import add_shadow_parsers
-from .common import FUTURES_VENUE_CHOICES, DATA_VENUE_CHOICES, _default_lean_bin
+from .common import FUTURES_VENUE_CHOICES, DATA_VENUE_CHOICES
 
 
 def add_strategy_parsers(sub):
@@ -235,37 +232,6 @@ def add_strategy_parsers(sub):
     fp.add_argument("--out-dir", default=None, help="default artifacts/factor_lab/factor_pnl/<tag>")
     fp.set_defaults(func=cmd_factor_pnl)
 
-    le = sub.add_parser("lean-export", help="export a local LEAN validation project from rank signals")
-    le.add_argument("--rank-artifact", required=True,
-                    help="rank_export.json or backtest.json produced by rank-export/rank-backtest")
-    le.add_argument("--output", required=True,
-                    help="output LEAN project directory, e.g. artifacts/lean/<run_id>")
-    le.add_argument("--timeframe", default=None, choices=["1m", "5m", "15m", "1h", "4h"],
-                    help="optional guard; must match the artifact timeframe")
-    le.add_argument("--data-root", default=None,
-                    help="override futures feather root for the artifact venue")
-    le.set_defaults(func=cmd_lean_export)
-
-    lb = sub.add_parser("lean-backtest", help="run local LEAN backtest for an exported bridge project")
-    lb.add_argument("--lean-project", required=True,
-                    help="exported LEAN project directory")
-    lb.add_argument("--lean-bin", default=_default_lean_bin(),
-                    help="LEAN CLI binary/path (default: lean)")
-    lb.add_argument("--timeout", type=int, default=None,
-                    help="optional subprocess timeout in seconds")
-    lb.set_defaults(func=cmd_lean_backtest)
-
-    lc = sub.add_parser("lean-compare", help="compare rank research metrics with a LEAN result JSON")
-    lc.add_argument("--rank-artifact", required=True,
-                    help="rank_export.json or backtest.json used for the LEAN export")
-    lc.add_argument("--lean-result", required=True,
-                    help="LEAN result JSON or exported LEAN project directory")
-    lc.add_argument("--output", default=None,
-                    help="comparison JSON path (default: <lean-project>/comparison.json when discoverable)")
-    lc.add_argument("--timeframe", default=None, choices=["1m", "5m", "15m", "1h", "4h"],
-                    help="optional guard; must match the artifact timeframe")
-    lc.set_defaults(func=cmd_lean_compare)
-
     sl = sub.add_parser("strategy-loop", help="agentic rank/factor strategy loop with checkpoint/resume")
     sl.add_argument("--tag", default="gpt54_purealpha_v2_full1000_fix1")
     sl.add_argument("--venue", default="okx", choices=FUTURES_VENUE_CHOICES)
@@ -306,7 +272,7 @@ def add_strategy_parsers(sub):
     sl.add_argument("--baseline-profile", default=None,
                     help="optimized_profile.json to use as the baseline/default rank profile")
     sl.add_argument("--formal", action="store_true",
-                    help="private-fund-grade preset: two-stage eval, composite score, final promotion, triple holdout, at least Pareto verification, at least LEAN final gate")
+                    help="private-fund-grade preset: two-stage eval, composite score, final promotion, triple holdout, at least Pareto verification")
     sl.add_argument("--eval-mode", default="two_stage", choices=["research", "two_stage", "freqtrade"],
                     help="research only, two-stage research->fixed Freqtrade validation, or force Freqtrade stage")
     sl.add_argument("--score-mode", default="composite", choices=["research", "freqtrade", "composite"],
@@ -327,18 +293,6 @@ def add_strategy_parsers(sub):
                     help="number of deduped candidates retained per Pareto axis")
     sl.add_argument("--benchmark-suite", default="",
                     help="existing frozen benchmark manifest/directory; required for formal promotion")
-    sl.add_argument("--lean-gate-mode", default="off", choices=["off", "final", "pareto", "all"],
-                    help="run local LEAN validation as a promotion gate; enabled modes fail closed")
-    sl.add_argument("--lean-bin", default=_default_lean_bin(),
-                    help="LEAN CLI binary/path for --lean-gate-mode")
-    sl.add_argument("--lean-timeout", type=int, default=None,
-                    help="optional LEAN backtest timeout in seconds")
-    sl.add_argument("--lean-required-status", default="ok",
-                    help="required lean-compare status, or comma-separated statuses such as ok,partial")
-    sl.add_argument("--lean-data-root", default=None,
-                    help="override futures feather root for LEAN export")
-    sl.add_argument("--score-lean-weight", type=float, default=0.7,
-                    help="weight of LEAN score in blended score (0.0=rank-only, 1.0=lean-only, default 0.7)")
     sl.add_argument("--no-promote", action="store_true",
                     help="score candidates but do not write optimized_profile.json or strategy files")
     sl.set_defaults(func=cmd_strategy_loop)
@@ -372,11 +326,6 @@ def add_strategy_parsers(sub):
     sle.add_argument("--pareto-size-per-axis", type=int, default=3)
     sle.add_argument("--benchmark-suite", default="",
                      help="existing frozen benchmark manifest/directory; required for formal promotion")
-    sle.add_argument("--lean-gate-mode", default="off", choices=["off", "final", "pareto", "all"])
-    sle.add_argument("--lean-bin", default=_default_lean_bin())
-    sle.add_argument("--lean-timeout", type=int, default=None)
-    sle.add_argument("--lean-required-status", default="ok")
-    sle.add_argument("--lean-data-root", default=None)
     sle.add_argument("--promote", action="store_true",
                      help="allow formal promotion if the candidate passes full holdout gates")
     sle.set_defaults(func=cmd_strategy_loop_eval)

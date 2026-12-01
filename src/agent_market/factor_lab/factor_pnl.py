@@ -23,15 +23,15 @@ from agent_market import paths as repo_paths
 
 from .rank_portfolio import (
     DEFAULT_FUNDING_8H, DEFAULT_TAG, RISK_PROFILE_AGGRESSIVE, AccountRiskController, RiskConfig, SelectedFactor,
-    _candidate_state_manifest, _coerce_utc_timestamp, _eval_expression_by_pair, _factor_score, _ic_for_direction,
-    _load_funding_panel, _resolve_rank_pair_universe, _warmup_start_for_rank_signals, _xs_z, add_risk_columns,
+    _candidate_state_manifest, _coerce_utc_timestamp, _eval_expression_by_pair, _factor_score, factor_direction,
+    _hold_spans, _load_funding_panel, _resolve_rank_pair_universe, _settlements, _warmup_start_for_rank_signals, _xs_z,
+    add_risk_columns, panel_warmup_report,
     build_rank_signals, load_candidates, load_feature_panel, load_venue_ohlcv,
 )
 from .mining_state import _lean_gate_rank_kwargs
 from .timeframes import manifest_matches_profile, normalize_timeframe
 
 VAMPIRE_VERDICTS = frozenset({"fee_vampire", "loser"})  # pruned by `mine` on VAL3
-FUNDING_STEP = pd.Timedelta(hours=8)  # settlements at 00:00 / 08:00 / 16:00 UTC
 
 
 def _side_returns(df: pd.DataFrame, *, use_stop: bool = True) -> pd.DataFrame:
@@ -55,13 +55,6 @@ def _side_returns(df: pd.DataFrame, *, use_stop: bool = True) -> pd.DataFrame:
         out[f"{side}_liq"] = hit_liq & finite
         out[f"{side}_stop"] = hit_stop & finite
     return out
-
-
-def _settlements(prev: Optional[pd.Timestamp], now: pd.Timestamp) -> List[pd.Timestamp]:
-    """Funding instants in (prev, now]; one per 8h boundary whatever the bar size."""
-    if prev is None:
-        return []
-    return list(pd.date_range(prev.floor("8h") + FUNDING_STEP, now, freq="8h"))
 
 
 def _worst_segment(pnl: np.ndarray) -> float:
@@ -110,6 +103,7 @@ def simulate_dollar_ledger(
     long_ret, short_ret = grid(side["long_ret"].to_numpy(), np.nan), grid(side["short_ret"].to_numpy(), np.nan)
     long_liq, short_liq = grid(side["long_liq"].to_numpy(), False), grid(side["short_liq"].to_numpy(), False)
     long_stop, short_stop = grid(side["long_stop"].to_numpy(), False), grid(side["short_stop"].to_numpy(), False)
+    span_start, span_end = (grid(s.to_numpy(), pd.NaT) for s in _hold_spans(df))
     funding = funding_panel if funding_panel is not None else _load_funding_panel(pairs)
     norm_pairs = [p.upper().replace(" ", "") for p in pairs]
     fee_rate, slip_rate = float(cfg.fee_rate), float(cfg.slippage)
@@ -118,7 +112,6 @@ def simulate_dollar_ledger(
     equity = capital
     prev = np.zeros(len(pairs))
     stopped_side = np.zeros(len(pairs), dtype=np.int8)
-    prev_date: Optional[pd.Timestamp] = None
     totals = dict(gross=0.0, fee=0.0, slip=0.0, funding=0.0)
     pair_net = np.zeros(len(pairs))
     curve: List[float] = []
@@ -157,8 +150,8 @@ def simulate_dollar_ledger(
         stop_exits += int(hit_stop.sum())
         fund = np.zeros(len(pairs))
         held = np.flatnonzero(np.abs(prev) >= 1e-9)
-        for instant in _settlements(prev_date, date) if held.size else []:
-            for j in held:  # positive rate: longs pay, shorts receive
+        for j in held:  # positive rate: longs pay, shorts receive
+            for instant in _settlements(span_start[t - 1, j], span_end[t - 1, j]):
                 fund[j] += prev[j] * equity * funding.get((norm_pairs[j], instant), DEFAULT_FUNDING_8H)
         turnover = (np.abs(w - prev) + np.where(hit_stop, np.abs(w), 0.0)) * equity
         fee, slip = turnover * fee_rate, turnover * slip_rate
@@ -177,7 +170,7 @@ def simulate_dollar_ledger(
         controller.update(date, equity / capital)
         if rebal_grid is not None:
             stopped_side = np.where(hit_stop, np.sign(w).astype(np.int8), stopped_side)
-        prev, prev_date = np.where(hit_stop, 0.0, w), date
+        prev = np.where(hit_stop, 0.0, w)
         if terminated_at is not None:
             break
 
@@ -250,7 +243,7 @@ def factors_from_candidates(candidates: Sequence[Any]) -> List[SelectedFactor]:
     weights = scores / total if total > 0 else np.full(scores.shape, 1.0 / max(len(scores), 1))
     return [
         SelectedFactor(
-            name=f"f{i + 1:03d}", expression=c.expression, direction=float(np.sign(_ic_for_direction(c)) or 1.0),
+            name=f"f{i + 1:03d}", expression=c.expression, direction=factor_direction(c),
             weight=float(w), ensemble_score=float(s), neutralized_ic=float(getattr(c, "neutralized_ic", 0.0) or 0.0),
             oos_ic=float(getattr(c, "oos_ic", 0.0) or 0.0),
             residual_ic_ratio=float(getattr(c, "residual_ic_ratio", 0.0) or 0.0),
@@ -408,35 +401,43 @@ def write_factor_pnl(report: Mapping[str, Any], out_dir: Path, *, stem: str = "f
     return path
 
 
+def mining_risk_config(cfg: Any) -> RiskConfig:
+    """mine's portfolio risk settings: ``_lean_gate_rank_kwargs`` on the aggressive profile, whose ``RP_*``
+    environment overrides apply too."""
+    return RiskConfig.from_profile(RISK_PROFILE_AGGRESSIVE, timeframe=cfg.timeframe, **_lean_gate_rank_kwargs(cfg))
+
+
 def _mining_window_inputs(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
-                          ) -> Tuple[pd.DataFrame, pd.DataFrame, List[SelectedFactor], RiskConfig]:
-    """Rows of ``panel`` strictly before ``end`` with the rank-export warm-up before ``start``, and mine's
-    portfolio risk settings (``_lean_gate_rank_kwargs``)."""
-    kwargs = {k: v for k, v in _lean_gate_rank_kwargs(cfg).items() if k != "recompute_corr"}
-    risk_cfg = RiskConfig.from_profile(RISK_PROFILE_AGGRESSIVE, timeframe=cfg.timeframe, **kwargs)
-    load_start, _ = _warmup_start_for_rank_signals(str(start), risk_cfg)
+                          ) -> Tuple[pd.DataFrame, pd.DataFrame, List[SelectedFactor], RiskConfig, Dict[str, Any]]:
+    """Rows of ``panel`` strictly before ``end`` with the rank-export warm-up before ``start``, mine's
+    portfolio risk settings (``_lean_gate_rank_kwargs``) and the warm-up report, which says whether the
+    panel reaches back that far."""
+    risk_cfg = mining_risk_config(cfg)
+    factors = factors_from_candidates(candidates)
+    load_start, warmup = _warmup_start_for_rank_signals(str(start), risk_cfg, [f.expression for f in factors])
     dates = pd.to_datetime(panel["date"], utc=True)
+    warmup = panel_warmup_report(warmup, load_start, dates)
     sub = panel.loc[(dates >= _coerce_utc_timestamp(load_start)) & (dates < _coerce_utc_timestamp(end))]
     venue = sub[["date", "__pair__", "open", "high", "low", "close", "volume"]]
-    return sub, venue, factors_from_candidates(candidates), risk_cfg
+    return sub, venue, factors, risk_cfg, warmup
 
 
 def mining_window_dollars(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
                           ) -> Dict[str, Any]:
     """Ledger for mine's frozen selection on rows of ``panel`` strictly before ``end``, trading from ``start``."""
-    sub, venue, factors, risk_cfg = _mining_window_inputs(panel, candidates, cfg, start=start, end=end)
-    return evaluate_factor_dollars(sub, venue, factors, risk_cfg,
-                                   capital_usd=float(cfg.capital_usd), min_notional_usd=float(cfg.min_notional_usd),
-                                   trading_start=start)
+    sub, venue, factors, risk_cfg, warmup = _mining_window_inputs(panel, candidates, cfg, start=start, end=end)
+    report = evaluate_factor_dollars(sub, venue, factors, risk_cfg, capital_usd=float(cfg.capital_usd),
+                                     min_notional_usd=float(cfg.min_notional_usd), trading_start=start)
+    return {**report, "signal_warmup": warmup}
 
 
 def mining_window_signals(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
-                          ) -> Tuple[pd.DataFrame, List[Dict[str, str]], RiskConfig]:
+                          ) -> Tuple[pd.DataFrame, List[Dict[str, str]], RiskConfig, Dict[str, Any]]:
     """The target weights behind ``mining_window_dollars``' portfolio row (the FMZ gate replays them), the
-    factors that failed to evaluate and the risk settings."""
-    sub, venue, factors, risk_cfg = _mining_window_inputs(panel, candidates, cfg, start=start, end=end)
+    factors that failed to evaluate, the risk settings and the warm-up report."""
+    sub, venue, factors, risk_cfg, warmup = _mining_window_inputs(panel, candidates, cfg, start=start, end=end)
     signals, errors = portfolio_signals(sub, venue, factors, risk_cfg, trading_start=start)
-    return signals, errors, risk_cfg
+    return signals, errors, risk_cfg, warmup
 
 
 def run_factor_pnl(
@@ -481,14 +482,15 @@ def run_factor_pnl(
         cfg.fee_rate = float(fee_rate)
     if slippage is not None:
         cfg.slippage = float(slippage)
-    load_start, _ = _warmup_start_for_rank_signals(start, cfg)
+    load_start, warmup = _warmup_start_for_rank_signals(start, cfg, [f.expression for f in factors])
     feature_panel = load_feature_panel(pairs=pair_list, timeframe=tf, data_venue=feature_venue, start=load_start,
                                        end=end)
     venue_panel = load_venue_ohlcv(venue=venue, timeframe=tf, pairs=pair_list, start=load_start, end=end)
     report = evaluate_factor_dollars(feature_panel, venue_panel, factors, cfg, capital_usd=capital_usd,
                                      min_notional_usd=min_notional_usd, trading_start=start)
     report.update(tag=tag, candidate_source=cand_source, venue=venue, data_venue=feature_venue,
-                  pair_universe=pair_report, risk_config=asdict(cfg))
+                  pair_universe=pair_report, risk_config=asdict(cfg),
+                  signal_warmup=panel_warmup_report(warmup, load_start, feature_panel["date"]))
     target = Path(out_dir) if out_dir else repo_paths.artifacts_root() / "factor_lab" / "factor_pnl" / tag
     report["output"] = str(write_factor_pnl(report, target, title=tag))
     return report

@@ -8,13 +8,17 @@
                factors on the pre-holdout panel, freezes ``selected``; the whole selection then passes
                or fails the REAL_TEST3 factor audit and portfolio gate (FMZ backtest). A REAL_TEST3
                dollar bill (holdout_factor_pnl) is exported for reading only.
-5. publish   - only when every gate passes, all of ``selected``: freqai_expressions_<tag>.json, factor
-               cards, FactorHub. Otherwise run-local diagnostics, status gate_failed, RuntimeError.
-               FactorMemory only ever receives search-period (Stage 2/3) information.
+5. publish   - only when every gate passes, all of ``selected``: freqai_expressions_<tag>.json and
+               FactorHub. Otherwise run-local diagnostics, status gate_failed, RuntimeError.
+
+FactorMemory only ever receives search-period (TRAIN3 + VAL3) information: Stage 3 failure cards, and the
+factor cards of the frozen ``selected``, written before REAL_TEST3 is read and the same whether the
+holdout then passes or fails.
 """
 from __future__ import annotations
 
 import json
+import shutil
 import time
 from collections import Counter
 from dataclasses import asdict
@@ -25,7 +29,9 @@ from agent_market import paths as repo_paths
 from agent_market.factor_memory import FactorMemoryStore, _factor_signature
 
 from . import agent_miner, agent_probe, factor_pnl, holdout_audit, mining
+from .cache import stable_hash
 from .mining_state import CandidateRecord, MiningConfig
+from .paths import USER_DATA
 
 TARGET_COL = "__fwd_ret__"
 
@@ -44,6 +50,7 @@ def _prepare_config(cfg: MiningConfig) -> None:
     cfg.label_period = mining.primary_label_horizon(cfg.label_horizons, default=lane.label_horizons)
     # The workflow is locked to TRAIN3 + VAL3 composite evaluation with exposure diagnostics.
     cfg.eval_mode = "composite"
+    cfg.workflow_mode = True  # recorded in its checkpoints: tells them apart from the legacy loop's on a resume
     if str(cfg.purify_mode or "off") == "off":
         cfg.purify_mode = "neutralized"
 
@@ -81,17 +88,15 @@ def _failure_card(tag: str, cfg: MiningConfig, pairs: Sequence[str], *, expressi
                                 if k in metrics}},
         "repair_recipe": dict(metrics.get("repair_hints") or agent_probe.repair_hints(reasons, metrics)),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "search_cut": str(holdout_audit.pre_holdout_cut(cfg)),  # the run saw no data from this instant on
     }
 
 
-def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig, resume: bool, panel, prepared: Dict[str, Any],
+def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig, panel, prepared: Dict[str, Any],
               pairs: Sequence[str], survivors: List[CandidateRecord], evaluated: set, store: FactorMemoryStore,
               rejection_stats: Mapping[str, int]) -> Counter:
     ldir = agent_miner.loop_dir(root, loop)
     cpath = ldir / "candidates.json"
-    if not resume:
-        for stale in (cpath, ldir / "repair" / "repair.json"):
-            stale.unlink(missing_ok=True)
     ctx = agent_miner.write_context(
         ldir, tag=tag, loop=loop, cfg=cfg, survivors=survivors,
         memory=agent_miner.memory_examples(store, cfg), rejection_stats=rejection_stats, **prepared,
@@ -180,16 +185,130 @@ def _prune_vampires(panel: Any, selected: List[CandidateRecord], cfg: MiningConf
     return kept, report
 
 
+# The MiningConfig fields that decide the REAL_TEST3 verdict: the data, the audit's thresholds, the purification
+# behind its exposure_r2, the feature filter behind its random baseline, and the FMZ gate's venue, account and
+# thresholds. The fingerprint adds the frozen selection, the panel's pairs and the gate's own factor weights and
+# risk settings. Paths and timeouts change no verdict, so a run elsewhere is not a new look.
+LOOK_FIELDS = (
+    "timeframe", "data_venue", "label_period", "label_mode", "pair_reference",
+    "holdout_min_lift", "holdout_min_pass_rate", "pure_residual_exposure_r2_gate",
+    "purify_winsor", "purify_standardize", "purify_neutralize", "purify_exposures", "purify_ridge_alpha",
+    "llm_filter_low_coverage", "llm_min_feature_coverage", "llm_min_feature_rows",
+    "lean_gate_venue", "lean_gate_min_final_equity", "lean_gate_max_drawdown_pct", "lean_gate_min_trades",
+    "capital_usd", "min_notional_usd",
+)
+
+
+def _record_holdout_look(tag: str, cfg: MiningConfig, selected: Sequence[CandidateRecord], pairs: Sequence[str]
+                         ) -> Dict[str, Any]:
+    """Append this run's look at REAL_TEST3 to the cross-tag ledger. Call it before any REAL_TEST3 row is read.
+
+    ``look`` is how many distinct selection + settings fingerprints are recorded for this window, this run
+    included; ``rows`` is every recorded holdout run on it. It only counts: nothing is refused.
+    """
+    def sign(x: float) -> int:
+        return (x > 0) - (x < 0)
+
+    path = repo_paths.artifacts_root() / "factor_lab" / "holdout_looks.jsonl"
+    row = {
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "tag": tag,
+        "real_test3": [holdout_audit._ts(x).isoformat() for x in cfg.real_test3],  # noqa: SLF001
+        "fingerprint": stable_hash({
+            # The three search-period IC signs fix every direction rule the audit applies.
+            "selection": [[c.expression, sign(c.raw_ic), sign(c.neutralized_ic), sign(c.oos_ic)] for c in selected],
+            # What the gate replays: its factors' directions and weights (from |IC|, sign_agree, residual ratio and
+            # fitness) under its risk settings, which are the lean_gate_* portfolio fields plus the RP_* variables
+            # those fields do not override.
+            "gate_factors": [[f.expression, f.direction, round(f.weight, 12)]
+                             for f in factor_pnl.factors_from_candidates(selected)],
+            "config": {**{k: getattr(cfg, k) for k in LOOK_FIELDS}, "pairs": sorted(pairs),
+                       "gate_risk": asdict(factor_pnl.mining_risk_config(cfg))},
+        }),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row) + "\n")
+    seen = [r for r in map(json.loads, path.read_text(encoding="utf-8").splitlines())
+            if r["real_test3"] == row["real_test3"]]
+    return {"look": len({r["fingerprint"] for r in seen}), "rows": len(seen), "fingerprint": row["fingerprint"],
+            "ledger": str(path)}
+
+
+# What decides which rows the search sees and how they are scored: a resume reuses loops and survivors only
+# when they were produced under the same values. `workflow_mode`: a --legacy-loop checkpoint was scored by another
+# miner, by default on an OOS window that covers REAL_TEST3.
+RESUME_FIELDS = ("train3", "val3", "val_windows", "real_test3", "embargo_bars", "label_period", "timeframe", "pairs",
+                 "data_venue", "workflow_mode")
+
+
+def _check_resume(tag: str, root: Path, cfg: MiningConfig) -> None:
+    """Refuse to resume a checkpoint or loops written under other windows or data than this run's, by the legacy
+    loop, or unrecorded.
+
+    Their survivors were scored on another panel, which may reach into this run's REAL_TEST3.
+    """
+    stored = [mining.load_state_config(tag)] if (root / "latest.json").exists() else []
+    if (root / "iterations").exists():  # the loops were written by the run that last wrote prepare.json
+        prepare = root / "workflow" / "prepare.json"
+        stored.append(json.loads(prepare.read_text(encoding="utf-8")).get("config") or {} if prepare.exists() else {})
+    now = json.loads(json.dumps(asdict(cfg), default=str))
+    changed = sorted({k for old in stored for k in RESUME_FIELDS if old.get(k) != now[k]})
+    if changed:
+        raise ValueError(
+            f"cannot resume `{tag}`: its checkpoint or loops in {root} were written with other or unrecorded "
+            f"{', '.join(changed)} than this run. Pass --no-resume (they move to {root / 'superseded'}) or use a new "
+            "--tag.")
+
+
+def _retire_previous_result(tag: str, root: Path, *, resume: bool) -> None:
+    """Once a re-run starts, the earlier run's export, summary and Hub deployment stop being the tag's result,
+    and on --no-resume also its checkpoint and loops, so that no later resume picks them up.
+
+    Nothing is deleted: the files move to ``<root>/superseded/<UTC>/`` (out of user_data, where
+    ``freqai_expressions*.json`` globs would still list them, and out of ``<root>/iterations``, where the probe
+    would serve them the live panel) and the Hub rows are renamed. ``workflow/`` stays: its prepare.json carries the
+    tag's ``agent_sandboxed`` mark.
+    """
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    # Both places the live loader looks for a tag's export: the user_data root can differ between two runs.
+    paths = [repo_paths.user_data_root() / f"freqai_expressions_{tag}.json",
+             USER_DATA / f"freqai_expressions_{tag}.json", root / "workflow_summary.json", root / "workflow_summary.md"]
+    if not resume:
+        paths += [root / "latest.json", *sorted(root.glob("state_*.json")), root / "iterations"]
+    for path in paths:
+        if path.exists():
+            dest = root / "superseded" / stamp
+            if (dest / path.name).exists():  # both user_data roots held an export of the tag: keep both
+                dest = dest / "repo_user_data"
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(dest / path.name))
+            print(f"[workflow] re-run of `{tag}`: moved {path} to {dest}", flush=True)
+    from agent_market.factor_hub import db as hub_db
+
+    if hub_db.DEFAULT_DB_PATH.exists():  # never create a Hub database just to retire nothing
+        hub_db.init_schema()
+        with hub_db.connect() as conn:
+            hub_db.retire_deployments(conn, f"mine_{tag}", f".superseded_{stamp}")
+
+
 def _summary_md(summary: Mapping[str, Any]) -> str:
     lines = [f"# Agentic factor workflow `{summary['tag']}`", "", f"- status: **{summary['status']}**",
-             f"- agent: {summary['agent']}", f"- holdout (REAL_TEST3): {summary['real_test3']}",
+             f"- agent: {summary['agent']} (agent_sandboxed: {str(summary['agent_sandboxed']).lower()})",
+             f"- holdout (REAL_TEST3): {summary['real_test3']}",
              f"- pre-holdout cut: {summary['pre_holdout_cut']}", f"- survivors: {summary['n_survivors']}",
              f"- selected for audit: {summary['n_selected']}, passed factor audit: {summary['n_audit_passed']}",
              f"- portfolio gate ({summary['portfolio_gate_mode']}): {summary['portfolio_gate_status']}"]
+    if summary.get("holdout_look"):
+        look = summary["holdout_look"]
+        lines.append(f"- REAL_TEST3 look: selection + settings set #{look['look']} tried on this window, "
+                     f"{look['rows']} holdout run(s) recorded in `{look['ledger']}`")
     if summary.get("failed_gates"):
         lines.append(f"- failed gates: {', '.join(summary['failed_gates'])}")
     if summary.get("expressions_file"):
         lines.append(f"- expressions: `{summary['expressions_file']}`")
+    if summary.get("resume_dropped_lookahead"):
+        lines.append(f"- dropped from the checkpoint as look-ahead: "
+                     f"{', '.join(f'`{e}`' for e in summary['resume_dropped_lookahead'])}")
     if summary.get("val_pruned"):
         lines.append(f"- VAL3 pruned (fee_vampire / loser): {', '.join(f'`{e}`' for e in summary['val_pruned'])}")
     for key, label in (("val_factor_pnl", "VAL3"), ("holdout_factor_pnl", "REAL_TEST3")):
@@ -209,6 +328,10 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         raise ValueError(f"holdout_min_pass_rate must be in (0, 1], got {cfg.holdout_min_pass_rate}")
     agent = agent_miner.resolve_agent(cfg)
     root = mining.state_dir(tag)
+    if resume:
+        _check_resume(tag, root, cfg)
+    # Before any work: a failed or interrupted run must not leave the earlier result in place.
+    _retire_previous_result(tag, root, resume=resume)
     wdir = root / "workflow"
     wdir.mkdir(parents=True, exist_ok=True)
     big, base_cols = mining.build_big(
@@ -216,7 +339,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         pair_reference=cfg.pair_reference, data_dir=cfg.data_dir, data_venue=cfg.data_venue, pairs=cfg.pairs,
         cache_dir=cfg.cache_dir, no_cache=cfg.no_cache,
     )
-    panel_path = wdir / "pre_holdout_panel.feather"
+    panel_path = agent_probe.run_panel_path(root)
     holdout_audit.pre_holdout_panel(big, cfg).to_feather(panel_path)
     panel = agent_probe.load_panel(panel_path)  # identical bytes to what the agent's probe reads
     feature_stats = mining._feature_quality_stats(panel, base_cols)  # noqa: SLF001
@@ -228,21 +351,31 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         "allowed_columns": sorted(set(base_cols) | {"open", "high", "low", "close", "volume"}),
         "feature_stats": feature_stats, "usable_features": usable,
     }
-    _write_json(wdir / "prepare.json", {"tag": tag, "agent": agent, "pairs": pairs, "rows": int(len(panel)),
-                                        "config": asdict(cfg), **prepared})
+    # Loops an earlier agent wrote stay in the run directory and a later resume reuses them. The mark is kept per tag,
+    # --no-resume included: one unsandboxed agent marks every later result of this tag. A prepare.json
+    # written before the mark existed names only the last agent, not every one that wrote loops: unsandboxed.
+    earlier = json.loads((wdir / "prepare.json").read_text(encoding="utf-8")) if (wdir / "prepare.json").exists() else {}
+    sandboxed = agent not in agent_miner.UNSANDBOXED_AGENTS and earlier.get("agent_sandboxed", not earlier)
+    _write_json(wdir / "prepare.json", {"tag": tag, "agent": agent, "agent_sandboxed": sandboxed, "pairs": pairs,
+                                        "rows": int(len(panel)), "config": asdict(cfg), **prepared})
     store = FactorMemoryStore(repo_paths.global_factor_memory_path())
 
     # Stages 2-3: agent generation + deterministic re-evaluation, checkpointed per loop.
     survivors: List[CandidateRecord] = []
     evaluated: set = set()
     start = 1
+    resume_dropped: List[str] = []
     state = mining.load_state(tag) if resume else None
     if state:
-        start, survivors, evaluated = state[0] + 1, state[1], state[2]
-        print(f"[workflow] resumed after loop {start - 1}: {len(survivors)} survivors", flush=True)
+        start, evaluated = state[0] + 1, state[2]
+        # A checkpoint from an older run can hold survivors the probe now rejects as look-ahead.
+        survivors = [c for c in state[1] if not agent_probe.lookahead_detail(c.expression)]
+        resume_dropped = [c.expression for c in state[1] if c not in survivors]
+        print(f"[workflow] resumed after loop {start - 1}: {len(survivors)} survivors, "
+              f"{len(resume_dropped)} dropped as look-ahead", flush=True)
     stats: Mapping[str, int] = {}
     for loop in range(start, int(cfg.rounds) + 1):
-        stats = _run_loop(loop, root=root, agent=agent, tag=tag, cfg=cfg, resume=resume, panel=panel,
+        stats = _run_loop(loop, root=root, agent=agent, tag=tag, cfg=cfg, panel=panel,
                           prepared=prepared, pairs=pairs, survivors=survivors, evaluated=evaluated,
                           store=store, rejection_stats=stats)
 
@@ -255,13 +388,27 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
             survivors, rank_cache, n=int(cfg.export_n), corr_gate=float(cfg.export_corr_gate), score_mode="portfolio",
             family_max=mining._family_limit_for_top_n(int(cfg.max_same_family_in_top40), int(cfg.export_n)),  # noqa: SLF001
         )
+        holdout_audit.freeze_directions(selected)  # the VAL3 pruning ledger below already trades it
     val_pnl: Dict[str, Any] = {}
     if cfg.prune_vampire_factors and len(selected) > 1:
         selected, val_pnl = _prune_vampires(panel, selected, cfg, wdir, tag)
     failed_gates: List[str] = []
     audit: Dict[str, Any] = {"status": holdout_audit.STATUS_FAILED, "n_passed": 0, "factors": []}
     holdout_pnl: Dict[str, Any] = {}
+    look: Dict[str, Any] = {}
     if selected:
+        # The frozen selection goes to memory before REAL_TEST3 is read, whatever the holdout then says: a card
+        # that existed only after a pass would carry the REAL_TEST3 verdict into the next run's prompt.
+        store.merge_payload({"factor_cards": [
+            {"card_id": f"{tag}:{row['name']}", "name": row["name"], "expression": cand.expression,
+             "hypothesis": cand.hypothesis, "timeframe": cfg.timeframe, "universe": pairs, "target_col": TARGET_COL,
+             "metrics": {"weighted_score": row["fitness"], "oos_ic": row["oos_ic"],  # TRAIN3 + VAL3 metrics only
+                         "neutralized_ic": row["neutralized_ic"], "exposure_r2": row["exposure_r2"]},
+             "run_id": tag, "category_tags": list(row["family_tags"]), "search_cut": cut}
+            for cand, row in ((c, mining._candidate_export_row(c, i)) for i, c in enumerate(selected))  # noqa: SLF001
+        ]})
+        store.save()
+        look = _record_holdout_look(tag, cfg, selected, pairs)
         audit = holdout_audit.audit_factors(big, selected, cfg, out_dir=wdir, base_feats=usable or base_cols)
         # Read-only REAL_TEST3 bill: exported, never used to filter or reorder `selected`, never sent to memory.
         holdout_pnl = factor_pnl.mining_window_dollars(big, selected, cfg, start=cfg.real_test3[0],
@@ -282,13 +429,14 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
 
     # Stage 5: publish or fail closed.
     summary: Dict[str, Any] = {
-        "tag": tag, "agent": agent, "status": "passed" if not failed_gates else "gate_failed",
+        "tag": tag, "agent": agent, "agent_sandboxed": sandboxed,
+        "status": "passed" if not failed_gates else "gate_failed",
         "real_test3": list(cfg.real_test3), "pre_holdout_cut": cut, "loops": int(cfg.rounds),
-        "n_survivors": len(survivors), "n_selected": len(selected), "n_audit_passed": audit["n_passed"],
+        "n_survivors": len(survivors), "resume_dropped_lookahead": resume_dropped, "n_selected": len(selected), "n_audit_passed": audit["n_passed"],
         "portfolio_gate_mode": gate["mode"], "portfolio_gate_status": gate["status"],
         "failed_gates": failed_gates, "workflow_dir": str(wdir), "expressions_file": "",
         "val_pruned": val_pnl.get("pruned", []), "val_factor_pnl": _bill(val_pnl),
-        "holdout_factor_pnl": _bill(holdout_pnl),
+        "holdout_factor_pnl": _bill(holdout_pnl), "holdout_look": look,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     if failed_gates:
@@ -306,22 +454,16 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
             **mining._candidate_export_row(cand, i),  # noqa: SLF001
             "hypothesis": cand.hypothesis, "orthogonality_claim": cand.orthogonality_claim,
             "val_ic": cand.oos_ic, "holdout_ic": cand.holdout_ic, "turnover": cand.turnover,
+            "frozen_direction": cand.frozen_direction,
             "holdout_turnover": audit_row["turnover"], "holdout_exposure_r2": audit_row["exposure_r2"],
             **_holdout_dollars(pnl_by_expr[cand.expression]),
         })
     out = repo_paths.user_data_root() / f"freqai_expressions_{tag}.json"
     manifest = mining.mining_lane_manifest(cfg)
     _write_json(out, {"version": f"lab-{tag}-agentic", "workflow": "agentic", "portfolio_gate": gate["mode"],
-                      "real_test3": list(cfg.real_test3), **manifest, "intraday": manifest, "expressions": rows})
-    store.merge_payload({"factor_cards": [
-        {"card_id": f"{tag}:{row['name']}", "name": row["name"], "expression": row["expression"],
-         "hypothesis": row["hypothesis"], "timeframe": cfg.timeframe, "universe": pairs, "target_col": TARGET_COL,
-         "metrics": {"weighted_score": row["fitness"], "oos_ic": row["oos_ic"],  # TRAIN3 + VAL3 metrics only
-                     "neutralized_ic": row["neutralized_ic"], "exposure_r2": row["exposure_r2"]},
-         "gate_pass": True, "run_id": tag, "category_tags": list(row["family_tags"])}
-        for row in rows
-    ]})
-    store.save()
+                      "agent_sandboxed": sandboxed, "real_test3": list(cfg.real_test3), "holdout_look": look,
+                      **manifest, "intraday": manifest,
+                      "expressions": rows})
     from .deploy import sync_to_hub
 
     hub = sync_to_hub(name=str(out), activate=False, deployment_name=f"mine_{tag}",

@@ -1,11 +1,11 @@
-"""Mining config/record dataclasses, Factor Hub helpers, LEAN loop-gate config and rejection stats.
+"""Mining config/record dataclasses, Factor Hub helpers, portfolio-gate config and rejection stats.
 
 Split out of mining.py; mining re-exports every name here.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from .paths import (DEFAULT_TRAIN, DEFAULT_OOS,
                     DEFAULT_TRAIN3, DEFAULT_VAL3, DEFAULT_REAL_TEST3,
@@ -108,20 +108,9 @@ class MiningConfig:
     pure_residual_max_exposure_corr_gate: float = 0.50
     cache_dir: str = str(DEFAULT_CACHE_DIR)
     no_cache: bool = False
-    # Optional post-loop LEAN gate. Disabled by default because each trigger runs
-    # a full rank portfolio backtest, LEAN export, LEAN backtest, and comparison.
-    lean_gate_every: int = 0
-    lean_gate_fail_fast: bool = False
-    lean_gate_force: bool = True
-    lean_gate_n: int = 30
+    # FMZ portfolio gate thresholds and the rank-portfolio risk settings behind it (fmz_gate.py, factor_pnl.py).
+    # The lean_gate_ prefix is historical.
     lean_gate_venue: str = "auto"
-    lean_gate_data_venue: str = "auto"
-    lean_gate_start: str = "2025-12-01"
-    lean_gate_end: str = "2026-04-12"
-    lean_gate_bin: str = "lean"
-    lean_gate_timeout: int = 0
-    lean_gate_data_root: str = ""
-    lean_gate_required_status: str = "ok"
     lean_gate_min_final_equity: float = 1.0
     lean_gate_max_drawdown_pct: float = 25.0
     lean_gate_min_trades: int = 80
@@ -138,7 +127,6 @@ class MiningConfig:
     lean_gate_rebalance_minutes: int = 0
     lean_gate_risk_per_trade: float = 0.08
     lean_gate_leverage_cap: float = 5.0
-    lean_gate_recompute_corr: bool = False
     # Agentic factor workflow (workflow.py). Off for direct MiningConfig() use;
     # the `mine` CLI turns it on unless --legacy-loop is passed.
     workflow_mode: bool = False
@@ -149,6 +137,7 @@ class MiningConfig:
     hermes_reasoning_effort: str = ""
     hermes_toolsets: str = "terminal,file"
     hermes_yolo: bool = False
+    allow_unsandboxed_agent: bool = False  # opencode / hermes run with terminal + file tools and no sandbox
     max_turns: int = 16
     stale_timeout: float = 300.0
     export_n: int = 30
@@ -196,23 +185,10 @@ class CandidateRecord:
     hypothesis: str = ""
     orthogonality_claim: str = ""
     holdout_ic: float = 0.0
+    frozen_direction: float = 0.0  # +1 / -1 once the selection is frozen (holdout_audit.freeze_directions); 0 = not set
 
 
 FUTURES_LEAN_VENUES = {"okx", "bybit", "binance"}
-
-
-def _lean_gate_enabled(cfg: MiningConfig) -> bool:
-    try:
-        return int(getattr(cfg, "lean_gate_every", 0) or 0) > 0
-    except (TypeError, ValueError):
-        return False
-
-
-def _should_run_loop_lean_gate(cfg: MiningConfig, loop: int) -> bool:
-    if not _lean_gate_enabled(cfg):
-        return False
-    every = max(1, int(getattr(cfg, "lean_gate_every", 0) or 0))
-    return loop % every == 0 or loop == int(cfg.rounds)
 
 
 def _effective_lean_gate_venue(cfg: MiningConfig) -> str:
@@ -221,14 +197,6 @@ def _effective_lean_gate_venue(cfg: MiningConfig) -> str:
         return raw
     data_venue = str(getattr(cfg, "data_venue", "") or "").strip().lower()
     return data_venue if data_venue in FUTURES_LEAN_VENUES else "okx"
-
-
-def _effective_lean_gate_data_venue(cfg: MiningConfig) -> str:
-    raw = str(getattr(cfg, "lean_gate_data_venue", "auto") or "auto").strip().lower()
-    if raw != "auto":
-        return raw
-    data_venue = str(getattr(cfg, "data_venue", "") or "").strip().lower()
-    return data_venue if data_venue else "auto"
 
 
 def _lean_gate_rank_kwargs(cfg: MiningConfig) -> Dict[str, Any]:
@@ -250,37 +218,6 @@ def _lean_gate_rank_kwargs(cfg: MiningConfig) -> Dict[str, Any]:
         ),
         "risk_per_trade": float(getattr(cfg, "lean_gate_risk_per_trade", 0.08) or 0.08),
         "leverage_cap": float(getattr(cfg, "lean_gate_leverage_cap", 5.0) or 5.0),
-        "recompute_corr": bool(getattr(cfg, "lean_gate_recompute_corr", False)),
-    }
-
-
-def _cfg_float(cfg: MiningConfig, name: str, default: float) -> float:
-    raw = getattr(cfg, name, default)
-    if raw is None or raw == "":
-        return float(default)
-    return float(raw)
-
-
-def _cfg_int(cfg: MiningConfig, name: str, default: int) -> int:
-    raw = getattr(cfg, name, default)
-    if raw is None or raw == "":
-        return int(default)
-    return int(raw)
-
-
-def _lean_gate_summary(result: Mapping[str, Any], loop: int) -> Dict[str, Any]:
-    artifacts = result.get("artifacts") if isinstance(result.get("artifacts"), dict) else {}
-    return {
-        "loop": int(loop),
-        "status": result.get("status"),
-        "reason": result.get("reason"),
-        "comparison_status": result.get("comparison_status"),
-        "violations": result.get("violations") if isinstance(result.get("violations"), list) else [],
-        "duration_sec": result.get("duration_sec"),
-        "summary": artifacts.get("summary"),
-        "comparison_json": artifacts.get("comparison_json"),
-        "lean_project": artifacts.get("lean_project"),
-        "lean_result": artifacts.get("lean_result"),
     }
 
 

@@ -152,85 +152,6 @@ def test_fixed_freqtrade_rank_config_supports_market_order_analysis() -> None:
     assert payload["exit_pricing"]["price_side"] == "other"
 
 
-def _install_fake_lean_gate(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    comparison_status: str = "ok",
-    lean_overrides: dict | None = None,
-) -> None:
-    def fake_export_project(*, rank_artifact, output, timeframe=None, data_root=None):
-        project = Path(output)
-        (project / "data").mkdir(parents=True, exist_ok=True)
-        (project / "data" / "signals.csv").write_text(
-            "time,pair,symbol,lean_target_weight\n"
-            "2026-04-12 00:00:00,BTC/USDT,BTCUSDT,0\n",
-            encoding="utf-8",
-        )
-        _write_json(project / "manifest.json", {"local_only": True, "timeframe": timeframe, "rank_artifact": str(rank_artifact)})
-        (project / "main.py").write_text("# unit\n", encoding="utf-8")
-        return {"local_only": True, "timeframe": timeframe, "rank_artifact": str(rank_artifact), "data_root": data_root}
-
-    def fake_run_lean_backtest(*, lean_project, lean_bin="lean", timeout=None):
-        result = Path(lean_project) / "results.json"
-        _write_json(result, {"statistics": {"unit": True}})
-        _write_json(Path(lean_project) / "lean_backtest_run.json", {"command": [lean_bin, "backtest", str(lean_project)], "timeout": timeout})
-        return {"command": [lean_bin, "backtest", str(lean_project)], "returncode": 0, "result_path": str(result)}
-
-    def fake_compare_results(*, rank_artifact, lean_result, output=None, timeframe=None, skip_signal_load=False):
-        lean = {
-            "final_equity": 1.12,
-            "max_drawdown": 0.08,
-            "trades": 120.0,
-            "orders": 12.0,
-            "turnover": 1.0,
-            "max_gross": 1.0,
-            "fee_cost": 0.001,
-            "ending_open_positions": 0.0,
-        }
-        if lean_overrides:
-            lean.update(lean_overrides)
-        metrics = {
-            field: {"status": "ok", "research": lean.get(field), "lean": lean.get(field), "threshold": 0.05}
-            for field in ("final_equity", "max_drawdown", "trades", "orders", "turnover")
-        }
-        report = {
-            "status": comparison_status,
-            "metrics": metrics,
-            "lean": lean,
-            "research": dict(lean),
-            "rank_artifact": str(rank_artifact),
-            "lean_result": str(lean_result),
-            "output": str(output) if output else "",
-        }
-        if output:
-            _write_json(Path(output), report)
-        return report
-
-    monkeypatch.setattr(strategy_loop_mod.lean_bridge, "export_project", fake_export_project)
-    monkeypatch.setattr(strategy_loop_mod.lean_bridge, "run_lean_backtest", fake_run_lean_backtest)
-    monkeypatch.setattr(strategy_loop_mod.lean_bridge, "compare_results", fake_compare_results)
-
-
-def test_strategy_loop_expected_open_positions_ignore_terminal_signal(tmp_path: Path) -> None:
-    project = tmp_path / "lean_project"
-    signals = project / "data" / "signals.csv"
-    signals.parent.mkdir(parents=True)
-    signals.write_text(
-        "time,pair,symbol,lean_target_weight\n"
-        "2026-04-11 12:00:00,BTC/USDT,BTCUSDT,0\n"
-        "2026-04-11 16:00:00,BTC/USDT,BTCUSDT,0\n"
-        "2026-04-11 20:00:00,ETH/USDT,ETHUSDT,-1\n",
-        encoding="utf-8",
-    )
-
-    result = strategy_loop_mod._expected_ending_open_positions(project)
-
-    assert result["expected"] == 0
-    assert result["latest_time"] == "2026-04-11 16:00:00"
-    assert result["terminal_time"] == "2026-04-11 20:00:00"
-    assert result["nonzero_symbols"] == []
-
-
 def test_strategy_loop_checkpoint_roundtrip() -> None:
     cfg = StrategyLoopConfig.from_args(tag="unit", run_id="unit_checkpoint", max_iterations=2)
     state = StrategyLoopState(run_id=cfg.run_id, iteration=2, phase=PHASE_BACKTEST)
@@ -246,6 +167,31 @@ def test_strategy_loop_checkpoint_roundtrip() -> None:
     assert loaded_state.phase == PHASE_BACKTEST
     assert loaded_state.best_score == 12.5
     assert loaded_state.candidate_paths == state.candidate_paths
+
+
+def test_strategy_loop_checkpoint_from_older_build_resumes_at_evaluation() -> None:
+    cfg = StrategyLoopConfig.from_args(tag="unit", run_id="unit_old_checkpoint", max_iterations=2)
+    path = save_checkpoint(cfg, StrategyLoopState(run_id=cfg.run_id, iteration=2, phase=PHASE_BACKTEST))
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    # What an older build saved: config fields this build dropped, and a phase it ran after BACKTEST.
+    payload["config"].update(
+        lean_gate_mode="final", lean_bin="lean", lean_timeout=5, lean_required_status="ok", lean_data_root="", score_lean_weight=0.7
+    )
+    payload["state"]["phase"] = "DROPPED_PHASE"
+    _write_json(path, payload)
+
+    loaded_cfg, loaded_state = load_checkpoint(cfg.run_id)
+
+    assert loaded_cfg == cfg
+    assert not hasattr(loaded_cfg, "lean_gate_mode")
+    assert loaded_state.iteration == 2
+    assert loaded_state.phase == strategy_loop_mod.PHASE_EVALUATION
+    # the saved run had the removed gate on: reading it works, resuming it is refused
+    with pytest.raises(ValueError, match="started with the LEAN gate on"):
+        StrategyLoopRunner(StrategyLoopConfig.from_args(tag="unit", run_id=cfg.run_id, max_iterations=3, resume=True))
+    payload["config"]["lean_gate_mode"] = "off"
+    _write_json(path, payload)
+    assert StrategyLoopRunner(StrategyLoopConfig.from_args(tag="unit", run_id=cfg.run_id, max_iterations=3, resume=True))
 
 
 def test_resume_extended_stagnated_run_advances_with_grace() -> None:
@@ -531,7 +477,6 @@ def test_strategy_loop_doctor_accepts_complete_formal_run(tmp_path: Path, monkey
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     config_ref = _write_json_ref(root / "manifest_config_snapshot.json", {"unit": True})
     strategy_ref = _write_json_ref(root / "manifest_strategy_snapshot.py", {"class": "Unit"})
@@ -542,13 +487,6 @@ def test_strategy_loop_doctor_accepts_complete_formal_run(tmp_path: Path, monkey
             "run_id": run_id,
             "cli_args": cfg.__dict__,
             "validation_protocol": strategy_loop_mod.validation_protocol_summary(cfg),
-            "lean_gate": {
-                "mode": cfg.lean_gate_mode,
-                "lean_bin": cfg.lean_bin,
-                "lean_timeout": cfg.lean_timeout,
-                "required_status": cfg.lean_required_status,
-                "data_root": cfg.lean_data_root,
-            },
             "pair_universe": [],
             "config_path": config_ref,
             "strategy_path": strategy_ref,
@@ -603,7 +541,6 @@ def test_strategy_loop_doctor_accepts_complete_formal_run(tmp_path: Path, monkey
     candidate_ref = _write_json_ref(blind_dir / "candidate.json", candidate)
     verification = {"status": VERIFICATION_PASSED}
     verification_ref = _write_json_ref(blind_dir / "verification.json", verification)
-    lean_gate = {"status": VERIFICATION_PASSED, "comparison_status": "ok"}
     selected_candidate = {
         **candidate,
         "description": "",
@@ -621,7 +558,6 @@ def test_strategy_loop_doctor_accepts_complete_formal_run(tmp_path: Path, monkey
         "promotion_eligible": True,
         "verification_status": VERIFICATION_PASSED,
         "verification": verification,
-        "lean_gate": lean_gate,
         "benchmark": benchmark,
         "candidate": selected_candidate,
         "candidate_path": f"artifacts/factor_strategy_loop/{run_id}/blind_1/candidate.json",
@@ -641,8 +577,6 @@ def test_strategy_loop_doctor_accepts_complete_formal_run(tmp_path: Path, monkey
                 "score": selected["score"],
                 "constraints_ok": selected.get("constraints_ok"),
                 "verification_status": selected["verification_status"],
-                "lean_gate_status": lean_gate["status"],
-                "lean_comparison_status": lean_gate["comparison_status"],
                 "promotion_eligible": True,
                 "blind_final": True,
             }
@@ -655,7 +589,6 @@ def test_strategy_loop_doctor_accepts_complete_formal_run(tmp_path: Path, monkey
         root / "final_blind_status.json",
         final_status,
     )
-    _write_json(blind_dir / "lean_gate.json", lean_gate)
     _write_json(
         blind_dir / "manifest.json",
         {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}},
@@ -709,8 +642,6 @@ def test_strategy_loop_doctor_accepts_complete_formal_run(tmp_path: Path, monkey
     assert result["summary"]["selected_finalist_best_rank_mismatches"] == 0
     assert result["summary"]["selected_verification_payload_bindings_checked"] == 1
     assert result["summary"]["selected_verification_payload_binding_mismatches"] == 0
-    assert result["summary"]["selected_lean_gate_payload_bindings_checked"] == 1
-    assert result["summary"]["selected_lean_gate_payload_binding_mismatches"] == 0
     assert result["summary"]["leaderboard_evaluation_bindings_checked"] == 1
     assert result["summary"]["leaderboard_evaluation_binding_mismatches"] == 0
     assert result["summary"]["leaderboard_candidate_payload_bindings_checked"] == 1
@@ -761,7 +692,6 @@ def test_strategy_loop_doctor_binds_leaderboard_row_to_iteration_evaluation(tmp_
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     iter_dir = root / "iter_01"
     candidate = {"candidate_type": "rank_profile", "rank_profile": {"top_k": 1}}
@@ -818,7 +748,6 @@ def test_strategy_loop_doctor_binds_leaderboard_candidate_to_artifact(tmp_path: 
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     iter_dir = root / "iter_01"
     candidate = {"candidate_type": "rank_profile", "rank_profile": {"top_k": 1}}
@@ -878,7 +807,6 @@ def test_strategy_loop_doctor_binds_checkpoint_score_history_to_leaderboard(
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     iter_dir = root / "iter_01"
     candidate = {"candidate_type": "rank_profile", "rank_profile": {"top_k": 1}}
@@ -948,7 +876,6 @@ def test_strategy_loop_doctor_binds_checkpoint_best_and_candidate_paths(
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     rows: list[dict] = []
     for iteration, top_k, score in ((1, 1, 1.0), (2, 2, 3.0)):
@@ -1027,7 +954,6 @@ def test_strategy_loop_doctor_binds_checkpoint_final_artifacts(
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     iter_dir = root / "iter_01"
     candidate = {"candidate_type": "rank_profile", "rank_profile": {"top_k": 1}}
@@ -1104,7 +1030,6 @@ def test_strategy_loop_doctor_binds_run_registry_to_final_artifacts(
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     iter_dir = root / "iter_01"
     candidate = {"candidate_type": "rank_profile", "rank_profile": {"top_k": 1}}
@@ -1163,7 +1088,6 @@ def test_strategy_loop_doctor_binds_run_registry_to_final_artifacts(
             "promote_policy": cfg.promote_policy,
             "score_mode": cfg.score_mode,
             "eval_mode": cfg.eval_mode,
-            "lean_gate_mode": cfg.lean_gate_mode,
         },
         "artifacts": {
             "run_dir": f"artifacts/factor_strategy_loop/{run_id}",
@@ -1203,7 +1127,6 @@ def test_strategy_loop_doctor_checks_run_manifest_artifact_refs(
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     config_ref = _write_json_ref(root / "config_snapshot.json", {"unit": True})
     bad_config_ref = dict(config_ref)
@@ -1268,7 +1191,6 @@ def test_strategy_loop_doctor_binds_run_manifest_structure_to_checkpoint_config(
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     config_ref = _write_json_ref(root / "manifest_config_snapshot.json", {"unit": True})
     strategy_ref = _write_json_ref(root / "manifest_strategy_snapshot.py", {"class": "Unit"})
@@ -1283,13 +1205,6 @@ def test_strategy_loop_doctor_binds_run_manifest_structure_to_checkpoint_config(
             "run_id": run_id,
             "cli_args": tampered_cli_args,
             "validation_protocol": strategy_loop_mod.validation_protocol_summary(cfg),
-            "lean_gate": {
-                "mode": cfg.lean_gate_mode,
-                "lean_bin": cfg.lean_bin,
-                "lean_timeout": cfg.lean_timeout,
-                "required_status": cfg.lean_required_status,
-                "data_root": cfg.lean_data_root,
-            },
             "pair_universe": [],
             "config_path": config_ref,
             "strategy_path": strategy_ref,
@@ -1330,7 +1245,6 @@ def test_strategy_loop_doctor_binds_pareto_pool_rows_to_leaderboard(tmp_path: Pa
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     candidate = {"candidate_type": "rank_profile", "rank_profile": {"top_k": 1}}
     source_ref = _write_json_ref(root / "iter_01" / "candidate.json", candidate)
@@ -1385,7 +1299,6 @@ def test_strategy_loop_doctor_binds_pareto_finalist_axes_to_axis_rows(tmp_path: 
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     candidate = {"candidate_type": "rank_profile", "rank_profile": {"top_k": 1}}
     source_ref = _write_json_ref(root / "iter_01" / "candidate.json", candidate)
@@ -1439,7 +1352,6 @@ def test_strategy_loop_doctor_flags_source_artifact_hash_mismatch(tmp_path: Path
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -1454,7 +1366,6 @@ def test_strategy_loop_doctor_flags_source_artifact_hash_mismatch(tmp_path: Path
     bad_ref = dict(evaluation_ref)
     bad_ref["sha256"] = "0" * 64
     verification_ref = _write_json_ref(blind_dir / "verification.json", {"status": VERIFICATION_PASSED})
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     _write_json(
         root / "final_blind_status.json",
@@ -1463,7 +1374,6 @@ def test_strategy_loop_doctor_flags_source_artifact_hash_mismatch(tmp_path: Path
                 "blind_final": True,
                 "promotion_eligible": True,
                 "verification_status": VERIFICATION_PASSED,
-                "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
                 "artifact_refs": {"evaluation.json": bad_ref},
             },
             "promotion": {"promoted": False},
@@ -1494,7 +1404,6 @@ def test_strategy_loop_doctor_requires_complete_deepresearch_sidecar(tmp_path: P
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -1507,7 +1416,6 @@ def test_strategy_loop_doctor_requires_complete_deepresearch_sidecar(tmp_path: P
     blind_dir = root / "blind_1"
     evaluation_ref = _write_json_ref(blind_dir / "evaluation.json", {"status": "selected"})
     verification_ref = _write_json_ref(blind_dir / "verification.json", {"status": VERIFICATION_PASSED})
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     _write_json(
         root / "final_blind_status.json",
@@ -1516,7 +1424,6 @@ def test_strategy_loop_doctor_requires_complete_deepresearch_sidecar(tmp_path: P
                 "blind_final": True,
                 "promotion_eligible": True,
                 "verification_status": VERIFICATION_PASSED,
-                "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
                 "artifact_refs": {"evaluation.json": evaluation_ref},
             },
             "promotion": {"promoted": False},
@@ -1551,7 +1458,6 @@ def test_strategy_loop_doctor_rejects_deepresearch_artifacts_outside_run(tmp_pat
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -1565,7 +1471,6 @@ def test_strategy_loop_doctor_rejects_deepresearch_artifacts_outside_run(tmp_pat
     blind_dir = root / "blind_1"
     evaluation_ref = _write_json_ref(blind_dir / "evaluation.json", {"status": "selected"})
     verification_ref = _write_json_ref(blind_dir / "verification.json", {"status": VERIFICATION_PASSED})
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     _write_json(
         root / "final_blind_status.json",
@@ -1574,7 +1479,6 @@ def test_strategy_loop_doctor_rejects_deepresearch_artifacts_outside_run(tmp_pat
                 "blind_final": True,
                 "promotion_eligible": True,
                 "verification_status": VERIFICATION_PASSED,
-                "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
                 "artifact_refs": {"evaluation.json": evaluation_ref},
             },
             "promotion": {"promoted": False},
@@ -1600,7 +1504,6 @@ def test_strategy_loop_doctor_accepts_pre_promotion_audit_outcome(tmp_path: Path
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -1611,13 +1514,11 @@ def test_strategy_loop_doctor_accepts_pre_promotion_audit_outcome(tmp_path: Path
     blind_dir = root / "blind_1"
     evaluation_ref = _write_json_ref(blind_dir / "evaluation.json", {"status": "selected"})
     verification_ref = _write_json_ref(blind_dir / "verification.json", {"status": VERIFICATION_PASSED})
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     selected = {
         "blind_final": True,
         "promotion_eligible": True,
         "verification_status": VERIFICATION_PASSED,
-        "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
         "candidate_path": "artifacts/factor_strategy_loop/doctor_formal_stale_deepresearch_context/blind_1/candidate.json",
         "parameter_signature": "unit-signature",
         "artifact_refs": {"evaluation.json": evaluation_ref},
@@ -1650,7 +1551,6 @@ def test_strategy_loop_doctor_rejects_deepresearch_final_status_payload_drift(tm
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -1667,7 +1567,6 @@ def test_strategy_loop_doctor_rejects_deepresearch_final_status_payload_drift(tm
         "blind_final": True,
         "promotion_eligible": True,
         "verification_status": VERIFICATION_PASSED,
-        "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
         "candidate": candidate,
         "candidate_path": f"artifacts/factor_strategy_loop/{run_id}/blind_1/candidate.json",
         "parameter_signature": "unit-signature",
@@ -1675,7 +1574,6 @@ def test_strategy_loop_doctor_rejects_deepresearch_final_status_payload_drift(tm
     }
     _write_json(blind_dir / "evaluation.json", selected)
     evaluation_ref = strategy_loop_mod._artifact_ref(blind_dir / "evaluation.json")
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     final_status = {"promoted": False, "selected": selected, "promotion": promotion}
     stale_context_status = {**final_status, "selected": {**selected, "score": 9.0}}
@@ -1702,7 +1600,6 @@ def test_strategy_loop_doctor_rejects_deepresearch_artifact_hash_mismatch(tmp_pa
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -1712,13 +1609,11 @@ def test_strategy_loop_doctor_rejects_deepresearch_artifact_hash_mismatch(tmp_pa
     blind_dir = root / "blind_1"
     evaluation_ref = _write_json_ref(blind_dir / "evaluation.json", {"status": "selected"})
     verification_ref = _write_json_ref(blind_dir / "verification.json", {"status": VERIFICATION_PASSED})
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     selected = {
         "blind_final": True,
         "promotion_eligible": True,
         "verification_status": VERIFICATION_PASSED,
-        "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
         "artifact_refs": {"evaluation.json": evaluation_ref},
     }
     final_status = {
@@ -1750,7 +1645,6 @@ def test_strategy_loop_doctor_binds_selected_to_blind_evaluation_artifact(tmp_pa
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -1766,7 +1660,6 @@ def test_strategy_loop_doctor_binds_selected_to_blind_evaluation_artifact(tmp_pa
         "blind_final": True,
         "promotion_eligible": True,
         "verification_status": VERIFICATION_PASSED,
-        "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
         "candidate": candidate,
         "candidate_path": f"artifacts/factor_strategy_loop/{run_id}/blind_1/candidate.json",
         "parameter_signature": "unit-signature",
@@ -1775,7 +1668,6 @@ def test_strategy_loop_doctor_binds_selected_to_blind_evaluation_artifact(tmp_pa
     mismatched_evaluation = {**selected, "score": 5.0}
     _write_json(blind_dir / "evaluation.json", mismatched_evaluation)
     evaluation_ref = strategy_loop_mod._artifact_ref(blind_dir / "evaluation.json")
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     final_status = {"promoted": False, "selected": selected, "promotion": {"promoted": False}}
     final_status["deepresearch"] = _write_deepresearch_artifacts(run_id, final_status=final_status)
@@ -1801,7 +1693,6 @@ def test_strategy_loop_doctor_binds_selected_candidate_to_candidate_artifact(tmp
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -1818,7 +1709,6 @@ def test_strategy_loop_doctor_binds_selected_candidate_to_candidate_artifact(tmp
         "blind_final": True,
         "promotion_eligible": True,
         "verification_status": VERIFICATION_PASSED,
-        "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
         "candidate": selected_candidate,
         "candidate_path": f"artifacts/factor_strategy_loop/{run_id}/blind_1/candidate.json",
         "parameter_signature": "unit-signature",
@@ -1826,7 +1716,6 @@ def test_strategy_loop_doctor_binds_selected_candidate_to_candidate_artifact(tmp
     }
     _write_json(blind_dir / "evaluation.json", selected)
     evaluation_ref = strategy_loop_mod._artifact_ref(blind_dir / "evaluation.json")
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     final_status = {"promoted": False, "selected": selected, "promotion": {"promoted": False}}
     final_status["deepresearch"] = _write_deepresearch_artifacts(run_id, final_status=final_status)
@@ -1843,7 +1732,7 @@ def test_strategy_loop_doctor_binds_selected_candidate_to_candidate_artifact(tmp
     assert "selected blind finalist candidate differs from candidate artifact" in messages
 
 
-def test_strategy_loop_doctor_binds_selected_verification_and_lean_payloads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_strategy_loop_doctor_binds_selected_verification_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
     run_id = "doctor_formal_selected_gate_payload_mismatch"
     root = repo_paths.artifacts_root() / "factor_strategy_loop" / run_id
@@ -1854,7 +1743,6 @@ def test_strategy_loop_doctor_binds_selected_verification_and_lean_payloads(tmp_
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -1871,7 +1759,6 @@ def test_strategy_loop_doctor_binds_selected_verification_and_lean_payloads(tmp_
         "promotion_eligible": True,
         "verification_status": VERIFICATION_PASSED,
         "verification": {"status": VERIFICATION_PASSED, "source": "embedded"},
-        "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok", "source": "embedded"},
         "candidate": candidate,
         "candidate_path": f"artifacts/factor_strategy_loop/{run_id}/blind_1/candidate.json",
         "parameter_signature": "unit-signature",
@@ -1879,7 +1766,6 @@ def test_strategy_loop_doctor_binds_selected_verification_and_lean_payloads(tmp_
     }
     _write_json(blind_dir / "evaluation.json", selected)
     evaluation_ref = strategy_loop_mod._artifact_ref(blind_dir / "evaluation.json")
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok", "source": "artifact"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     final_status = {
         "promoted": False,
@@ -1896,10 +1782,7 @@ def test_strategy_loop_doctor_binds_selected_verification_and_lean_payloads(tmp_
     assert result["ok"] is False
     assert result["summary"]["selected_verification_payload_bindings_checked"] == 1
     assert result["summary"]["selected_verification_payload_binding_mismatches"] == 1
-    assert result["summary"]["selected_lean_gate_payload_bindings_checked"] == 1
-    assert result["summary"]["selected_lean_gate_payload_binding_mismatches"] == 1
     assert "selected blind finalist verification differs from verification artifact" in messages
-    assert "selected blind finalist LEAN gate differs from LEAN gate artifact" in messages
 
 
 def test_strategy_loop_doctor_requires_promoted_selected_gate_payloads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1913,14 +1796,12 @@ def test_strategy_loop_doctor_requires_promoted_selected_gate_payloads(tmp_path:
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     profile = {"candidate_state": "state.json", "top_k": 1, "side_mode": "short"}
     candidate = {"candidate_type": "rank_profile", "rank_profile": profile}
     blind_dir = root / "blind_1"
     candidate_ref = _write_json_ref(blind_dir / "candidate.json", candidate)
     verification_ref = _write_json_ref(blind_dir / "verification.json", {"status": VERIFICATION_PASSED})
-    lean_gate = {"status": VERIFICATION_PASSED, "comparison_status": "ok"}
     selected = {
         "score": 10.0,
         "blind_final": True,
@@ -1933,7 +1814,6 @@ def test_strategy_loop_doctor_requires_promoted_selected_gate_payloads(tmp_path:
     }
     _write_json(blind_dir / "evaluation.json", selected)
     evaluation_ref = strategy_loop_mod._artifact_ref(blind_dir / "evaluation.json")
-    _write_json(blind_dir / "lean_gate.json", lean_gate)
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     optimized_profile_path = repo_paths.artifacts_root() / "rank_portfolio" / run_id / "optimized_profile.json"
     _write_json(
@@ -1973,10 +1853,7 @@ def test_strategy_loop_doctor_requires_promoted_selected_gate_payloads(tmp_path:
     assert result["ok"] is False
     assert result["summary"]["selected_verification_payload_bindings_checked"] == 0
     assert result["summary"]["selected_verification_payload_binding_mismatches"] == 1
-    assert result["summary"]["selected_lean_gate_payload_bindings_checked"] == 0
-    assert result["summary"]["selected_lean_gate_payload_binding_mismatches"] == 1
     assert "selected blind finalist is missing embedded verification payload" in messages
-    assert "selected blind finalist is missing embedded LEAN gate payload" in messages
 
 
 def test_strategy_loop_doctor_binds_final_blind_finalists_to_pareto_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1990,7 +1867,6 @@ def test_strategy_loop_doctor_binds_final_blind_finalists_to_pareto_pool(tmp_pat
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -2025,7 +1901,6 @@ def test_strategy_loop_doctor_binds_final_blind_finalists_to_pareto_pool(tmp_pat
     candidate_ref = _write_json_ref(blind_dir / "candidate.json", other_candidate)
     verification = {"status": VERIFICATION_PASSED}
     verification_ref = _write_json_ref(blind_dir / "verification.json", verification)
-    lean_gate = {"status": VERIFICATION_PASSED, "comparison_status": "ok"}
     selected = {
         "score": 20.0,
         "constraints_ok": True,
@@ -2033,7 +1908,6 @@ def test_strategy_loop_doctor_binds_final_blind_finalists_to_pareto_pool(tmp_pat
         "promotion_eligible": True,
         "verification_status": VERIFICATION_PASSED,
         "verification": verification,
-        "lean_gate": lean_gate,
         "candidate": other_candidate,
         "candidate_path": f"artifacts/factor_strategy_loop/{run_id}/blind_2/candidate.json",
         "source_candidate_path": other_candidate_path,
@@ -2042,7 +1916,6 @@ def test_strategy_loop_doctor_binds_final_blind_finalists_to_pareto_pool(tmp_pat
     }
     _write_json(blind_dir / "evaluation.json", selected)
     evaluation_ref = strategy_loop_mod._artifact_ref(blind_dir / "evaluation.json")
-    _write_json(blind_dir / "lean_gate.json", lean_gate)
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     final_status = {
         "promoted": False,
@@ -2055,8 +1928,6 @@ def test_strategy_loop_doctor_binds_final_blind_finalists_to_pareto_pool(tmp_pat
                 "score": selected["score"],
                 "constraints_ok": selected["constraints_ok"],
                 "verification_status": selected["verification_status"],
-                "lean_gate_status": lean_gate["status"],
-                "lean_comparison_status": lean_gate["comparison_status"],
                 "promotion_eligible": True,
                 "blind_final": True,
             }
@@ -2089,7 +1960,6 @@ def test_strategy_loop_doctor_binds_final_blind_evaluation_to_artifact(tmp_path:
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -2112,7 +1982,6 @@ def test_strategy_loop_doctor_binds_final_blind_evaluation_to_artifact(tmp_path:
     candidate_ref = _write_json_ref(blind_dir / "candidate.json", candidate)
     verification = {"status": VERIFICATION_PASSED}
     verification_ref = _write_json_ref(blind_dir / "verification.json", verification)
-    lean_gate = {"status": VERIFICATION_PASSED, "comparison_status": "ok"}
     selected = {
         "score": 10.0,
         "constraints_ok": True,
@@ -2120,7 +1989,6 @@ def test_strategy_loop_doctor_binds_final_blind_evaluation_to_artifact(tmp_path:
         "promotion_eligible": True,
         "verification_status": VERIFICATION_PASSED,
         "verification": verification,
-        "lean_gate": lean_gate,
         "candidate": candidate,
         "candidate_path": f"artifacts/factor_strategy_loop/{run_id}/blind_1/candidate.json",
         "source_candidate_path": source_candidate_path,
@@ -2130,7 +1998,6 @@ def test_strategy_loop_doctor_binds_final_blind_evaluation_to_artifact(tmp_path:
     artifact_eval = {**selected, "score": 9.0}
     _write_json(blind_dir / "evaluation.json", artifact_eval)
     evaluation_ref = strategy_loop_mod._artifact_ref(blind_dir / "evaluation.json")
-    _write_json(blind_dir / "lean_gate.json", lean_gate)
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     final_status = {
         "promoted": False,
@@ -2143,8 +2010,6 @@ def test_strategy_loop_doctor_binds_final_blind_evaluation_to_artifact(tmp_path:
                 "score": selected["score"],
                 "constraints_ok": selected["constraints_ok"],
                 "verification_status": selected["verification_status"],
-                "lean_gate_status": lean_gate["status"],
-                "lean_comparison_status": lean_gate["comparison_status"],
                 "promotion_eligible": True,
                 "blind_final": True,
             }
@@ -2176,7 +2041,6 @@ def test_strategy_loop_doctor_requires_selected_to_be_represented_in_finalists(t
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -2192,7 +2056,6 @@ def test_strategy_loop_doctor_requires_selected_to_be_represented_in_finalists(t
         "blind_final": True,
         "promotion_eligible": True,
         "verification_status": VERIFICATION_PASSED,
-        "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
         "candidate": candidate,
         "candidate_path": f"artifacts/factor_strategy_loop/{run_id}/blind_1/candidate.json",
         "parameter_signature": "unit-signature",
@@ -2200,7 +2063,6 @@ def test_strategy_loop_doctor_requires_selected_to_be_represented_in_finalists(t
     }
     _write_json(blind_dir / "evaluation.json", selected)
     evaluation_ref = strategy_loop_mod._artifact_ref(blind_dir / "evaluation.json")
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     other_eval = {**selected, "score": 9.0}
     final_status = {
@@ -2232,7 +2094,6 @@ def test_strategy_loop_doctor_requires_selected_to_be_top_scoring_eligible_final
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -2248,7 +2109,6 @@ def test_strategy_loop_doctor_requires_selected_to_be_top_scoring_eligible_final
         "blind_final": True,
         "promotion_eligible": True,
         "verification_status": VERIFICATION_PASSED,
-        "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
         "candidate": candidate,
         "candidate_path": f"artifacts/factor_strategy_loop/{run_id}/blind_1/candidate.json",
         "parameter_signature": "unit-signature",
@@ -2256,7 +2116,6 @@ def test_strategy_loop_doctor_requires_selected_to_be_top_scoring_eligible_final
     }
     _write_json(blind_dir / "evaluation.json", selected)
     evaluation_ref = strategy_loop_mod._artifact_ref(blind_dir / "evaluation.json")
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     higher_eval = {**selected, "score": 20.0, "parameter_signature": "higher-signature"}
     final_status = {
@@ -2292,7 +2151,6 @@ def test_strategy_loop_doctor_requires_hashed_finalist_source_refs(tmp_path: Pat
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -2317,7 +2175,6 @@ def test_strategy_loop_doctor_requires_hashed_finalist_source_refs(tmp_path: Pat
         "blind_final": True,
         "promotion_eligible": True,
         "verification_status": VERIFICATION_PASSED,
-        "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
         "artifact_refs": {"evaluation.json": {"path": "blind_1/evaluation.json", "sha256": "abc", "bytes": 1}},
     }
     _write_json(
@@ -2345,7 +2202,6 @@ def test_strategy_loop_doctor_requires_hashed_finalist_source_refs(tmp_path: Pat
     )
     blind_dir = root / "blind_1"
     _write_json(blind_dir / "verification.json", {"status": VERIFICATION_PASSED})
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": {"path": "x", "sha256": "abc", "bytes": 1}}})
 
     result = doctor_strategy_loop_run(run_id, write=False)
@@ -2366,7 +2222,6 @@ def test_strategy_loop_doctor_flags_final_promotion_mismatch(tmp_path: Path, mon
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -2384,7 +2239,6 @@ def test_strategy_loop_doctor_flags_final_promotion_mismatch(tmp_path: Path, mon
                 "blind_final": True,
                 "promotion_eligible": True,
                 "verification_status": VERIFICATION_PASSED,
-                "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
                 "artifact_refs": {"evaluation.json": {"path": "blind_1/evaluation.json", "sha256": "abc", "bytes": 1}},
             },
             "promotion": {"promoted": False, "artifacts": {}, "reason": "status reason"},
@@ -2398,7 +2252,6 @@ def test_strategy_loop_doctor_flags_final_promotion_mismatch(tmp_path: Path, mon
     )
     blind_dir = root / "blind_1"
     _write_json(blind_dir / "verification.json", {"status": VERIFICATION_PASSED})
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": {"path": "x", "sha256": "abc", "bytes": 1}}})
 
     result = doctor_strategy_loop_run(run_id, write=False)
@@ -2418,7 +2271,6 @@ def test_strategy_loop_doctor_requires_promoted_optimized_profile_artifact(tmp_p
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     promotion = {
         "promoted": True,
@@ -2441,7 +2293,6 @@ def test_strategy_loop_doctor_requires_promoted_optimized_profile_artifact(tmp_p
                 "blind_final": True,
                 "promotion_eligible": True,
                 "verification_status": VERIFICATION_PASSED,
-                "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
                 "artifact_refs": {"evaluation.json": {"path": "blind_1/evaluation.json", "sha256": "abc", "bytes": 1}},
             },
             "promotion": promotion,
@@ -2455,7 +2306,6 @@ def test_strategy_loop_doctor_requires_promoted_optimized_profile_artifact(tmp_p
     )
     blind_dir = root / "blind_1"
     _write_json(blind_dir / "verification.json", {"status": VERIFICATION_PASSED})
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": {"path": "x", "sha256": "abc", "bytes": 1}}})
 
     result = doctor_strategy_loop_run(run_id, write=False)
@@ -2476,7 +2326,6 @@ def test_strategy_loop_doctor_rejects_promoted_artifact_hash_mismatch(tmp_path: 
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     profile = {"candidate_state": "state.json", "top_k": 1, "side_mode": "short"}
     candidate = {"candidate_type": "rank_profile", "rank_profile": profile}
@@ -2488,7 +2337,6 @@ def test_strategy_loop_doctor_rejects_promoted_artifact_hash_mismatch(tmp_path: 
         "blind_final": True,
         "promotion_eligible": True,
         "verification_status": VERIFICATION_PASSED,
-        "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
         "candidate": candidate,
         "candidate_path": f"artifacts/factor_strategy_loop/{run_id}/blind_1/candidate.json",
         "parameter_signature": "unit-signature",
@@ -2496,7 +2344,6 @@ def test_strategy_loop_doctor_rejects_promoted_artifact_hash_mismatch(tmp_path: 
     }
     _write_json(blind_dir / "evaluation.json", selected)
     evaluation_ref = strategy_loop_mod._artifact_ref(blind_dir / "evaluation.json")
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     optimized_profile_path = repo_paths.artifacts_root() / "rank_portfolio" / run_id / "optimized_profile.json"
     optimized_profile = {
@@ -2549,7 +2396,6 @@ def test_strategy_loop_doctor_binds_optimized_profile_to_selected_candidate(tmp_
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     profile = {"candidate_state": "state.json", "top_k": 1, "side_mode": "short"}
     promotion = {
@@ -2572,7 +2418,6 @@ def test_strategy_loop_doctor_binds_optimized_profile_to_selected_candidate(tmp_
                 "blind_final": True,
                 "promotion_eligible": True,
                 "verification_status": VERIFICATION_PASSED,
-                "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
             },
         },
     )
@@ -2592,7 +2437,6 @@ def test_strategy_loop_doctor_binds_optimized_profile_to_selected_candidate(tmp_
                 "blind_final": True,
                 "promotion_eligible": True,
                 "verification_status": VERIFICATION_PASSED,
-                "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
                 "candidate": {"candidate_type": "rank_profile", "rank_profile": profile},
                 "candidate_path": "blind_1/candidate.json",
                 "parameter_signature": "selected-signature",
@@ -2609,7 +2453,6 @@ def test_strategy_loop_doctor_binds_optimized_profile_to_selected_candidate(tmp_
     )
     blind_dir = root / "blind_1"
     _write_json(blind_dir / "verification.json", {"status": VERIFICATION_PASSED})
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": {"path": "x", "sha256": "abc", "bytes": 1}}})
 
     result = doctor_strategy_loop_run(run_id, write=False)
@@ -2632,7 +2475,6 @@ def test_strategy_loop_doctor_rejects_optimized_profile_eval_payload_drift(tmp_p
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     profile = {"candidate_state": "state.json", "top_k": 1, "side_mode": "short"}
     candidate = {"candidate_type": "rank_profile", "rank_profile": profile}
@@ -2644,7 +2486,6 @@ def test_strategy_loop_doctor_rejects_optimized_profile_eval_payload_drift(tmp_p
         "blind_final": True,
         "promotion_eligible": True,
         "verification_status": VERIFICATION_PASSED,
-        "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
         "candidate": candidate,
         "candidate_path": f"artifacts/factor_strategy_loop/{run_id}/blind_1/candidate.json",
         "parameter_signature": "unit-signature",
@@ -2652,7 +2493,6 @@ def test_strategy_loop_doctor_rejects_optimized_profile_eval_payload_drift(tmp_p
     }
     _write_json(blind_dir / "evaluation.json", selected)
     evaluation_ref = strategy_loop_mod._artifact_ref(blind_dir / "evaluation.json")
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"evaluation.json": evaluation_ref, "verification.json": verification_ref}})
     promotion = {
         "promoted": True,
@@ -2700,7 +2540,6 @@ def test_strategy_loop_doctor_flags_stale_run_git_commit(tmp_path: Path, monkeyp
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": {"commit": "old-controller-sha", "dirty_files": []}})
@@ -2718,7 +2557,6 @@ def test_strategy_loop_doctor_flags_stale_run_git_commit(tmp_path: Path, monkeyp
                 "blind_final": True,
                 "promotion_eligible": True,
                 "verification_status": VERIFICATION_PASSED,
-                "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"},
             },
             "promotion": {"promoted": False},
             "deepresearch": {
@@ -2731,7 +2569,6 @@ def test_strategy_loop_doctor_flags_stale_run_git_commit(tmp_path: Path, monkeyp
     )
     blind_dir = root / "blind_1"
     _write_json(blind_dir / "verification.json", {"status": VERIFICATION_PASSED})
-    _write_json(blind_dir / "lean_gate.json", {"status": VERIFICATION_PASSED, "comparison_status": "ok"})
     _write_json(blind_dir / "manifest.json", {"artifact_refs": {"verification.json": {"path": "x", "sha256": "abc", "bytes": 1}}})
 
     result = doctor_strategy_loop_run(run_id, write=False)
@@ -2755,7 +2592,6 @@ def test_strategy_loop_doctor_rejects_impactful_dirty_manifest_git(
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     current_commit = strategy_loop_mod._git_provenance().get("commit")
@@ -2796,7 +2632,6 @@ def test_strategy_loop_doctor_no_finalists_does_not_require_final_sidecars(tmp_p
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
     _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
@@ -2848,7 +2683,6 @@ def test_strategy_loop_formal_cli_preset_forces_strict_promotion_gates() -> None
         promote_policy="immediate",
         validation_protocol="single",
         verify_policy="none",
-        lean_gate_mode="off",
     )
 
     _apply_strategy_loop_formal_preset(args)
@@ -2858,7 +2692,6 @@ def test_strategy_loop_formal_cli_preset_forces_strict_promotion_gates() -> None
     assert args.promote_policy == "final"
     assert args.validation_protocol == "triple_holdout"
     assert args.verify_policy == "pareto"
-    assert args.lean_gate_mode == "final"
 
 
 def test_strategy_loop_formal_cli_preset_preserves_stricter_gates() -> None:
@@ -2871,14 +2704,12 @@ def test_strategy_loop_formal_cli_preset_preserves_stricter_gates() -> None:
         promote_policy="immediate",
         validation_protocol="single",
         verify_policy="all",
-        lean_gate_mode="all",
     )
 
     _apply_strategy_loop_formal_preset(args)
 
     assert args.validation_protocol == "triple_holdout"
     assert args.verify_policy == "all"
-    assert args.lean_gate_mode == "all"
 
 
 def test_strategy_loop_formal_cli_preset_leaves_manual_mode_unchanged() -> None:
@@ -2891,7 +2722,6 @@ def test_strategy_loop_formal_cli_preset_leaves_manual_mode_unchanged() -> None:
         promote_policy="immediate",
         validation_protocol="single",
         verify_policy="none",
-        lean_gate_mode="off",
     )
 
     _apply_strategy_loop_formal_preset(args)
@@ -2901,27 +2731,6 @@ def test_strategy_loop_formal_cli_preset_leaves_manual_mode_unchanged() -> None:
     assert args.promote_policy == "immediate"
     assert args.validation_protocol == "single"
     assert args.verify_policy == "none"
-    assert args.lean_gate_mode == "off"
-
-
-def test_factor_lab_cli_default_lean_bin_prefers_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    from scripts.factor_lab import _default_lean_bin
-
-    monkeypatch.setenv("LEAN_BIN", "/opt/lean/bin/lean")
-
-    assert _default_lean_bin() == "/opt/lean/bin/lean"
-
-
-def test_factor_lab_cli_default_lean_bin_finds_user_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from scripts.factor_lab import _default_lean_bin
-
-    user_lean = tmp_path / ".local" / "bin" / "lean"
-    user_lean.parent.mkdir(parents=True)
-    user_lean.write_text("#!/bin/sh\n", encoding="utf-8")
-    monkeypatch.delenv("LEAN_BIN", raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path))
-
-    assert _default_lean_bin() == str(user_lean)
 
 
 def test_triple_holdout_without_finalists_writes_final_promotion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2992,7 +2801,6 @@ def test_deepresearch_sidecar_writes_under_artifacts_not_repo_docs(tmp_path: Pat
         tag="unit_deepresearch",
         run_id=run_id,
         validation_protocol="triple_holdout",
-        lean_gate_mode="final",
     )
     final_status = {
         "promoted": True,
@@ -3000,7 +2808,6 @@ def test_deepresearch_sidecar_writes_under_artifacts_not_repo_docs(tmp_path: Pat
         "selected": {
             "verification_status": VERIFICATION_PASSED,
             "blind_final": True,
-            "lean_gate": {"status": VERIFICATION_PASSED},
         }
     }
 
@@ -4142,8 +3949,6 @@ def test_prepare_context_hides_final_blind_feedback_from_agent_memory() -> None:
                 "score": -2003001.0,
                 "constraints_ok": False,
                 "verification_status": "inconclusive",
-                "lean_gate_status": VERIFICATION_FAILED,
-                "lean_comparison_status": "partial",
                 "promotion_eligible": False,
                 "evaluation": {
                     "candidate": {
@@ -4156,14 +3961,8 @@ def test_prepare_context_hides_final_blind_feedback_from_agent_memory() -> None:
                         "trades": 6,
                         "profit_over_max_drawdown": -0.33,
                     },
-                    "lean_metrics": {
-                        "total_return": 0.04,
-                        "max_drawdown": 0.08,
-                        "trades": 6,
-                        "profit_over_max_drawdown": 0.5,
-                    },
                     "violations": ["research: trades=6 < 7"],
-                    "promotion_reason": "blind/verification/LEAN failed",
+                    "promotion_reason": "blind/verification failed",
                 },
             }
         ],
@@ -4207,115 +4006,6 @@ def test_promotion_requires_passing_constraints(tmp_path: Path) -> None:
     assert passed["artifact_refs"]["optimized_profile"]["sha256"]
     payload = json.loads(out.read_text(encoding="utf-8"))
     assert payload["rank_profile"]["top_k"] == 2
-
-
-def test_promotion_requires_passed_lean_gate_when_enabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
-    cfg = StrategyLoopConfig.from_args(
-        tag="unit_promote_lean",
-        run_id="unit_promote_lean_run",
-        promote=True,
-        lean_gate_mode="final",
-    )
-    iter_dir = tmp_path / "iter_01"
-    iter_dir.mkdir()
-    _write_json(iter_dir / "candidate.json", {"candidate_type": "rank_profile", "rank_profile": {"top_k": 2}})
-    candidate = validate_candidate(iter_dir / "candidate.json")
-    base_eval = {"constraints_ok": True, "score": 123.0, "promotion_reason": "passes hard gates"}
-
-    missing = promote_candidate(candidate, base_eval, cfg, iter_dir=iter_dir)
-    passed = promote_candidate(
-        candidate,
-        {**base_eval, "lean_gate": {"status": VERIFICATION_PASSED, "comparison_status": "ok"}},
-        cfg,
-        iter_dir=iter_dir,
-    )
-
-    assert missing["promoted"] is False
-    assert "lean_gate_status=missing" in missing["reason"]
-    assert passed["promoted"] is True
-
-
-def test_lean_gate_drift_blocks_promotion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
-    _install_fake_lean_gate(monkeypatch, comparison_status="drift")
-    cfg = StrategyLoopConfig.from_args(
-        tag="unit_lean_drift",
-        run_id="unit_lean_drift_run",
-        promote=True,
-        lean_gate_mode="final",
-        lean_timeout=5,
-    )
-    idir = tmp_path / "iter_01"
-    idir.mkdir()
-    _write_json(idir / "backtest.json", {"signals": "unit"})
-    candidate = {"candidate_type": "rank_profile", "rank_profile": {"top_k": 2}}
-    evaluation = {"constraints_ok": True, "score": 10.0, "promotion_eligible": True, "promotion_reason": "passes hard gates"}
-
-    gate = StrategyLoopRunner(cfg)._apply_lean_gate(idir, evaluation, stage="final", timerange=cfg.timerange)
-    promoted = promote_candidate(candidate, evaluation, cfg, iter_dir=idir)
-
-    assert gate["status"] == VERIFICATION_FAILED
-    assert evaluation["promotion_eligible"] is False
-    assert promoted["promoted"] is False
-    assert "lean_gate_status=failed" in promoted["reason"]
-    assert (idir / "lean_gate.json").exists()
-
-
-def test_lean_gate_ok_allows_promotion_and_records_comparison(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
-    _install_fake_lean_gate(monkeypatch, comparison_status="ok")
-    cfg = StrategyLoopConfig.from_args(
-        tag="unit_lean_ok",
-        run_id="unit_lean_ok_run",
-        promote=True,
-        lean_gate_mode="final",
-        lean_timeout=5,
-    )
-    idir = tmp_path / "iter_01"
-    idir.mkdir()
-    _write_json(idir / "backtest.json", {"signals": "unit"})
-    candidate = {"candidate_type": "rank_profile", "rank_profile": {"top_k": 2}}
-    evaluation = {"constraints_ok": True, "score": 10.0, "promotion_eligible": True, "promotion_reason": "passes hard gates"}
-
-    gate = StrategyLoopRunner(cfg)._apply_lean_gate(idir, evaluation, stage="final", timerange=cfg.timerange)
-    promoted = promote_candidate(candidate, evaluation, cfg, iter_dir=idir)
-
-    assert gate["status"] == VERIFICATION_PASSED
-    assert evaluation["lean_comparison"]["status"] == "ok"
-    assert promoted["promoted"] is True
-    assert json.loads((idir / "lean_gate.json").read_text(encoding="utf-8"))["comparison_status"] == "ok"
-
-
-def test_lean_gate_all_uses_validation_stage_artifact_for_triple_holdout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
-    _install_fake_lean_gate(monkeypatch, comparison_status="ok")
-    cfg = StrategyLoopConfig.from_args(
-        tag="unit_lean_all",
-        run_id="unit_lean_all_run",
-        validation_protocol="triple_holdout",
-        lean_gate_mode="all",
-    )
-    idir = tmp_path / "iter_01"
-    idir.mkdir()
-    _write_json(
-        idir / "backtest.json",
-        {
-            "stages": {
-                "search": {"signals": str(tmp_path / "search.feather"), "venue": "okx", "timeframe": "1h"},
-                "validation": {"signals": str(tmp_path / "validation.feather"), "venue": "okx", "timeframe": "1h"},
-            }
-        },
-    )
-    evaluation = {"constraints_ok": True, "score": 10.0, "promotion_eligible": False, "promotion_reason": "validation only"}
-
-    gate = StrategyLoopRunner(cfg)._apply_lean_gate(idir, evaluation, stage="iteration", timerange=cfg.validation_timerange)
-    rank_artifact_path = repo_paths.resolve_repo_path(gate["artifacts"]["rank_artifact"])
-    rank_artifact = json.loads(rank_artifact_path.read_text(encoding="utf-8"))
-
-    assert gate["status"] == VERIFICATION_PASSED
-    assert rank_artifact["signals"].endswith("validation.feather")
-    assert gate["artifacts"]["rank_artifact"].endswith("lean_gate/iteration/rank_artifact.json")
 
 
 def test_freqtrade_window_backtest_exports_stage_signals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -6724,37 +6414,6 @@ def test_iteration_manifest_uses_artifact_refs_without_embedding_payload(tmp_pat
     (idir / "analysis.md").write_text("# Analysis\n", encoding="utf-8")
     _write_json(idir / "freqtrade_override_validation.json", {"signal_dir": "signals"})
     (idir / "freqtrade_validation.log").write_text("freqtrade log text", encoding="utf-8")
-    _write_json(idir / "lean_analysis.json", {"monthly_returns": []})
-    (idir / "lean_analysis.md").write_text("# LEAN\n", encoding="utf-8")
-    lean_project = idir / "lean_gate" / "iteration" / "project"
-    lean_result_dir = lean_project / "backtests" / "unit"
-    (lean_project / "data" / "ohlcv").mkdir(parents=True)
-    lean_result_dir.mkdir(parents=True)
-    (lean_project / "main.py").write_text("print('lean')\n", encoding="utf-8")
-    _write_json(lean_project / "config.json", {"algorithm-language": "Python"})
-    _write_json(lean_project / "manifest.json", {"local_only": True})
-    _write_json(lean_project / "lean_backtest_run.json", {"returncode": 0})
-    (lean_project / "data" / "signals.csv").write_text("time,symbol,lean_target_weight\n", encoding="utf-8")
-    (lean_project / "data" / "funding.csv").write_text("time,pair,rate\n", encoding="utf-8")
-    (lean_project / "data" / "ohlcv" / "BTCUSDT.csv").write_text("time,open,high,low,close,volume\n", encoding="utf-8")
-    lean_result = lean_result_dir / "123-summary.json"
-    _write_json(lean_result, {"total-return": 0.1})
-    _write_json(lean_result_dir / "123-order-events.json", [])
-    _write_json(lean_result_dir / "123.json", {"orders": []})
-    (lean_result_dir / "log.txt").write_text("lean log\n", encoding="utf-8")
-    (lean_result_dir / "config").write_text("lean config\n", encoding="utf-8")
-    _write_json(
-        idir / "lean_gate.json",
-        {
-            "artifacts": {
-                "dir": str(idir / "lean_gate" / "iteration"),
-                "lean_project": str(lean_project),
-                "lean_manifest": str(lean_project / "manifest.json"),
-                "lean_backtest_run": str(lean_project / "lean_backtest_run.json"),
-                "lean_result": str(lean_result),
-            },
-        },
-    )
     gate_dir = idir / "validation_gates" / "validation"
     _write_json(gate_dir / "freqtrade_override_validation.json", {"signal_dir": "signals"})
     (gate_dir / "lookahead.csv").write_text("strategy,has_bias,total_signals\n", encoding="utf-8")
@@ -6786,18 +6445,6 @@ def test_iteration_manifest_uses_artifact_refs_without_embedding_payload(tmp_pat
     assert "sha256" in manifest["artifact_refs"]["context/prepare.json"]
     assert "sha256" in manifest["artifact_refs"]["freqtrade_override_validation.json"]
     assert "sha256" in manifest["artifact_refs"]["freqtrade_validation.log"]
-    assert "sha256" in manifest["artifact_refs"]["lean_analysis.json"]
-    assert "sha256" in manifest["artifact_refs"]["lean_analysis.md"]
-    assert "sha256" in manifest["artifact_refs"]["lean_project_main_py"]
-    assert "sha256" in manifest["artifact_refs"]["lean_project_config_json"]
-    assert "sha256" in manifest["artifact_refs"]["lean_project_signals_csv"]
-    assert "sha256" in manifest["artifact_refs"]["lean_project_funding_csv"]
-    assert "sha256" in manifest["artifact_refs"]["lean_project_ohlcv_BTCUSDT"]
-    assert "sha256" in manifest["artifact_refs"]["lean_result_file_123-summary"]
-    assert "sha256" in manifest["artifact_refs"]["lean_result_file_123-order-events"]
-    assert "sha256" in manifest["artifact_refs"]["lean_result_file_123"]
-    assert "sha256" in manifest["artifact_refs"]["lean_result_file_log"]
-    assert "sha256" in manifest["artifact_refs"]["lean_result_file_config"]
     assert "sha256" in manifest["artifact_refs"]["rank_profile_candidate_state"]
     assert "sha256" in manifest["artifact_refs"]["metadata_baseline_profile"]
     assert "sha256" in manifest["artifact_refs"]["single_rank_export"]
@@ -6815,8 +6462,6 @@ def test_iteration_manifest_uses_artifact_refs_without_embedding_payload(tmp_pat
     assert manifest["candidate_input_artifacts"]["metadata_baseline_profile"] == manifest["artifact_refs"]["metadata_baseline_profile"]
     assert manifest["rank_portfolio_artifacts"]["single_rank_export"] == manifest["artifact_refs"]["single_rank_export"]
     assert manifest["rank_portfolio_artifacts"]["signal_export_rank_export"] == manifest["artifact_refs"]["signal_export_rank_export"]
-    assert manifest["lean_project_artifacts"]["lean_project_signals_csv"] == manifest["artifact_refs"]["lean_project_signals_csv"]
-    assert manifest["lean_project_artifacts"]["lean_result_file_123-summary"] == manifest["artifact_refs"]["lean_result_file_123-summary"]
     assert "fake feather" not in json.dumps(manifest)
 
 
@@ -6834,7 +6479,6 @@ def test_strategy_loop_doctor_flags_iteration_audit_sidecar_hash_mismatch(
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     candidate = {"candidate_type": "rank_profile", "rank_profile": {"top_k": 1}}
     _write_json(iter_dir / "candidate.json", candidate)
@@ -6886,7 +6530,6 @@ def test_strategy_loop_doctor_requires_candidate_input_artifact_refs(
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     state_path = repo_paths.artifacts_root() / "factor_lab" / "mining" / "unit" / "state_0010.json"
     _write_json(state_path, {"candidates": []})
@@ -6916,71 +6559,6 @@ def test_strategy_loop_doctor_requires_candidate_input_artifact_refs(
     assert "candidate input artifact ref missing from manifest" in messages
 
 
-def test_strategy_loop_doctor_requires_lean_audit_artifact_refs(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
-    run_id = "doctor_lean_audit_refs"
-    root = repo_paths.artifacts_root() / "factor_strategy_loop" / run_id
-    iter_dir = root / "iter_01"
-    cfg = StrategyLoopConfig.from_args(
-        tag="unit",
-        run_id=run_id,
-        validation_protocol="triple_holdout",
-        verify_policy="pareto",
-        promote_policy="final",
-        lean_gate_mode="final",
-    )
-    candidate_ref = _write_json_ref(iter_dir / "candidate.json", {"candidate_type": "rank_profile", "rank_profile": {"top_k": 1}})
-    lean_project = iter_dir / "lean_gate" / "iteration" / "project"
-    lean_result_dir = lean_project / "backtests" / "unit"
-    (lean_project / "data" / "ohlcv").mkdir(parents=True)
-    lean_result_dir.mkdir(parents=True)
-    (lean_project / "main.py").write_text("print('lean')\n", encoding="utf-8")
-    _write_json(lean_project / "config.json", {"algorithm-language": "Python"})
-    _write_json(lean_project / "manifest.json", {"local_only": True})
-    _write_json(lean_project / "lean_backtest_run.json", {"returncode": 0})
-    (lean_project / "data" / "signals.csv").write_text("time,symbol,lean_target_weight\n", encoding="utf-8")
-    (lean_project / "data" / "funding.csv").write_text("time,pair,rate\n", encoding="utf-8")
-    (lean_project / "data" / "ohlcv" / "BTCUSDT.csv").write_text("time,open,high,low,close,volume\n", encoding="utf-8")
-    lean_result = lean_result_dir / "123-summary.json"
-    _write_json(lean_result, {"total-return": 0.1})
-    _write_json(lean_result_dir / "123-order-events.json", [])
-    (lean_result_dir / "log.txt").write_text("lean log\n", encoding="utf-8")
-    _write_json(
-        iter_dir / "lean_gate.json",
-        {
-            "artifacts": {
-                "lean_project": str(lean_project),
-                "lean_result": str(lean_result),
-            },
-        },
-    )
-    _write_json(
-        iter_dir / "manifest.json",
-        {
-            "artifact_refs": {
-                "candidate.json": candidate_ref,
-                "lean_lean_project": {"path": strategy_loop_mod._as_repo_meta(lean_project), "kind": "directory"},
-            },
-        },
-    )
-    _write_json(root / "manifest.json", {"cli_args": cfg.__dict__, "git": strategy_loop_mod._git_provenance()})
-    _write_json(root / "checkpoint.json", {"config": cfg.__dict__, "state": {"run_id": run_id, "iteration": 1}})
-    _write_json(root / "leaderboard.json", {"rows": []})
-    _write_json(root / "pareto_pool.json", {"finalists": []})
-    _write_json(root / "final_blind_status.json", {"selected": None, "finalists": [], "promotion": {"promoted": False}})
-    _write_json(root / "final_promotion.json", {"promoted": False})
-
-    result = doctor_strategy_loop_run(run_id, write=False)
-    messages = [item["message"] for item in result["findings"]]
-
-    assert result["summary"]["lean_audit_ref_bindings_checked"] >= 8
-    assert result["summary"]["lean_audit_ref_binding_mismatches"] >= 7
-    assert "LEAN audit artifact ref missing from manifest" in messages
-
-
 def test_strategy_loop_doctor_requires_rank_audit_artifact_refs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -6995,7 +6573,6 @@ def test_strategy_loop_doctor_requires_rank_audit_artifact_refs(
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     rank_root = repo_paths.artifacts_root() / "rank_portfolio" / f"{run_id}_search"
     signal_dir = rank_root / "signals"
@@ -7055,18 +6632,6 @@ def test_best_snapshot_rewrites_artifact_refs_to_best_dir(tmp_path: Path, monkey
     _write_json(idir / "candidate.json", candidate)
     (idir / "agent_response.txt").write_text("assistant response text", encoding="utf-8")
     _write_json(idir / "context" / "prepare.json", {"prompt": "context"})
-    lean_dir = idir / "lean_gate" / "iteration"
-    _write_json(lean_dir / "rank_artifact.json", {"rank": True})
-    _write_json(
-        idir / "lean_gate.json",
-        {
-            "status": VERIFICATION_PASSED,
-            "artifacts": {
-                "dir": str(lean_dir),
-                "rank_artifact": str(lean_dir / "rank_artifact.json"),
-            },
-        },
-    )
     gate_dir = idir / "validation_gates" / "validation"
     (gate_dir).mkdir(parents=True)
     (gate_dir / "lookahead.log").write_text("no bias detected\n", encoding="utf-8")
@@ -7102,7 +6667,6 @@ def test_best_snapshot_rewrites_artifact_refs_to_best_dir(tmp_path: Path, monkey
     assert best_eval["artifact_refs"]["agent_response.txt"]["path"].endswith("/best/agent_response.txt")
     assert best_manifest["artifact_refs"]["candidate.json"]["path"].endswith("/best/candidate.json")
     assert best_manifest["artifact_refs"]["context/prepare.json"]["path"].endswith("/best/context/prepare.json")
-    assert best_manifest["artifact_refs"]["lean_rank_artifact"]["path"].endswith("/best/lean_gate/iteration/rank_artifact.json")
     assert best_manifest["artifact_refs"]["verification_lookahead_log"]["path"].endswith("/best/validation_gates/validation/lookahead.log")
     assert best_manifest["artifact_refs"]["verification_recursive_log"]["path"].endswith("/best/validation_gates/validation/recursive.log")
 
@@ -7120,7 +6684,6 @@ def test_strategy_loop_doctor_rejects_best_manifest_refs_outside_best_snapshot(
         validation_protocol="triple_holdout",
         verify_policy="pareto",
         promote_policy="final",
-        lean_gate_mode="final",
     )
     iter_candidate_ref = _write_json_ref(
         root / "iter_01" / "candidate.json",

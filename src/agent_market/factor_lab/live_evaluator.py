@@ -29,6 +29,7 @@ from .consensus_overlay import (
     apply_consensus_brake_to_signals,
     compute_macro_risk_brake,
 )
+from . import mining
 from .features import FUND_COLS
 from .lsr_collector import LSR_COLS, _LSR_SOURCE_MAP, apply_lsr_crowding_filter
 from .paths import EXPRESSIONS_FILE, FEATURE_FILE, FUNDING_DIR, USER_DATA, resolve_feature_file
@@ -40,7 +41,7 @@ from .rank_portfolio_models import (
     _normalize_pair,
     _parse_pair_list,
 )
-from .rank_portfolio_selection import _candidate_from_row, load_candidates, select_factor_records
+from .rank_portfolio_selection import _candidate_from_row, factor_direction, load_candidates, select_factor_records
 from .rank_portfolio_signals import build_rank_signals, compute_ensemble_scores
 from .timeframes import normalize_timeframe, timeframe_minutes
 
@@ -109,7 +110,9 @@ def _selected_from_explicit_rows(rows: Sequence[Mapping[str, Any]], max_factors:
             continue
         ic = _extract_causal_ic(row) or 0.0
         raw_dir = _finite_float(row.get("direction"))
-        direction = float(np.sign(raw_dir)) if (raw_dir is not None and raw_dir != 0.0) else float(np.sign(ic) or 1.0)
+        # no explicit direction: the rule rank-export and the mine gate use, with the causal IC for other rows
+        direction = (float(np.sign(raw_dir)) if (raw_dir is not None and raw_dir != 0.0)
+                     else factor_direction(_candidate_from_row({**row, "neutralized_ic": ic})))
         weight = abs(_finite_float(row.get("weight")) or abs(ic) or 1.0)
         kept.append(
             SelectedFactor(
@@ -151,7 +154,10 @@ def load_live_selected_factors(
             raise ValueError(f"no valid factors in {sf_path}")
         return factors, {"source": str(sf_path), "mode": "selected_factors_file", "count": len(factors)}
 
-    if expressions_file is None and tag:
+    # Agentic tag: only its gated export is servable. Checkpoint survivors never passed a gate, and neither did a
+    # `rank-export` / `rank-backtest` selection, which is drawn from them.
+    agentic = bool(tag) and (mining.LAB_STATE / "mining" / str(tag) / "workflow").is_dir()
+    if expressions_file is None and tag and not agentic:
         sf_candidate = repo_paths.artifacts_root() / "rank_portfolio" / str(tag) / "selected_factors.json"
         if sf_candidate.exists():
             payload = json.loads(sf_candidate.read_text(encoding="utf-8-sig"))
@@ -171,6 +177,10 @@ def load_live_selected_factors(
                 expr_path = cand
                 break
         if expr_path is None:
+            if agentic:
+                raise FileNotFoundError(
+                    f"tag `{tag}` was mined by the agentic workflow and has no gated export: its latest `mine` run "
+                    "failed a gate, was interrupted, or is still running")
             cands, src = load_candidates(str(tag))
             selected, sel_rep = select_factor_records(cands, config=SelectionConfig(n=int(max_factors)))
             if selected:

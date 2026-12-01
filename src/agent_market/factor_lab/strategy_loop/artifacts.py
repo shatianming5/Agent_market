@@ -198,7 +198,6 @@ _ITERATION_CORE_ARTIFACTS = (
     "evaluation.json",
     "verification.json",
     "benchmark_verdict.json",
-    "lean_gate.json",
     "manifest.json",
 )
 _ITERATION_AUDIT_ARTIFACTS = (
@@ -215,13 +214,9 @@ _ITERATION_AUDIT_ARTIFACTS = (
     "freqtrade_override_validation.json",
     "freqtrade_override_blind.json",
     "freqtrade_override_final.json",
-    "lean_analysis.json",
-    "lean_analysis.md",
-    "lean_analysis_hermes.txt",
 )
 _ITERATION_CONTEXT_ARTIFACTS = (
     "prepare.json",
-    "lean_analysis_prompt.json",
 )
 _BEST_LOCAL_ARTIFACT_REF_KEYS = {
     *[name for name in _ITERATION_CORE_ARTIFACTS if name != "manifest.json"],
@@ -365,48 +360,6 @@ def _rank_audit_expected_artifact_refs(idir: Path) -> dict[str, Any]:
     }
 
 
-def _add_lean_project_artifact_refs(refs: dict[str, Any], raw_project: Any) -> None:
-    if not raw_project:
-        return
-    project = repo_paths.resolve_repo_path(str(raw_project))
-    if not project.is_dir():
-        return
-    for key, relative in (
-        ("lean_project_main_py", "main.py"),
-        ("lean_project_config_json", "config.json"),
-        ("lean_project_manifest_json", "manifest.json"),
-        ("lean_project_backtest_run_json", "lean_backtest_run.json"),
-        ("lean_project_signals_csv", "data/signals.csv"),
-        ("lean_project_funding_csv", "data/funding.csv"),
-    ):
-        path = project / relative
-        if path.is_file():
-            refs[key] = _artifact_ref(path)
-    ohlcv_dir = project / "data" / "ohlcv"
-    if ohlcv_dir.is_dir():
-        for path in sorted(ohlcv_dir.glob("*.csv")):
-            refs[f"lean_project_ohlcv_{_artifact_key_token(path.stem)}"] = _artifact_ref(path)
-
-
-def _add_lean_result_artifact_refs(refs: dict[str, Any], raw_result: Any) -> None:
-    if not raw_result:
-        return
-    result = repo_paths.resolve_repo_path(str(raw_result))
-    result_dir = result.parent if result.is_file() else result
-    if not result_dir.is_dir():
-        return
-    refs["lean_result_dir"] = {"path": _as_repo_meta(result_dir), "kind": "directory"}
-    for path in sorted(item for item in result_dir.iterdir() if item.is_file()):
-        if path.name == "__pycache__":
-            continue
-        token = _artifact_key_token(path.stem if path.suffix else path.name)
-        refs[f"lean_result_file_{token}"] = _artifact_ref(path)
-
-
-def _is_lean_project_artifact_ref_key(key: str) -> bool:
-    return key.startswith("lean_project_") or key.startswith("lean_result_file_") or key == "lean_result_dir"
-
-
 def _artifact_refs_for_iteration(idir: Path, *, exclude: Optional[set[str]] = None) -> dict[str, Any]:
     excluded = exclude or set()
     refs: dict[str, Any] = {}
@@ -433,20 +386,6 @@ def _artifact_refs_for_iteration(idir: Path, *, exclude: Optional[set[str]] = No
         baseline_ref = _maybe_artifact_ref_for_existing_file(metadata.get("baseline_profile") if metadata else None)
         if baseline_ref is not None:
             refs["metadata_baseline_profile"] = baseline_ref
-    lean_gate = load_json(idir / "lean_gate.json", {})
-    lean_artifacts = lean_gate.get("artifacts") if isinstance(lean_gate, Mapping) and isinstance(lean_gate.get("artifacts"), Mapping) else {}
-    for key, raw in lean_artifacts.items():
-        if key == "dir":
-            continue
-        if not raw:
-            continue
-        path = repo_paths.resolve_repo_path(str(raw))
-        if path.exists():
-            refs[f"lean_{key}"] = _artifact_ref(path)
-    if lean_artifacts.get("dir"):
-        refs["lean_gate_dir"] = {"path": str(lean_artifacts["dir"]), "kind": "directory"}
-    _add_lean_project_artifact_refs(refs, lean_artifacts.get("lean_project"))
-    _add_lean_result_artifact_refs(refs, lean_artifacts.get("lean_result"))
     verification = load_json(idir / "verification.json", {})
     verification_artifacts = (
         verification.get("artifacts")
@@ -556,13 +495,6 @@ def build_run_manifest(config: StrategyLoopConfig) -> dict[str, Any]:
         "git": _git_provenance(),
         "cli_args": asdict(config),
         "validation_protocol": validation_protocol_summary(config),
-        "lean_gate": {
-            "mode": config.lean_gate_mode,
-            "lean_bin": config.lean_bin,
-            "lean_timeout": config.lean_timeout,
-            "required_status": config.lean_required_status,
-            "data_root": config.lean_data_root,
-        },
         "pair_universe": pairs,
         "freqtrade_version": _run_capture([sys.executable, str(repo_paths.REPO_ROOT / "scripts" / "freqtrade_cli.py"), "--version"], timeout=15.0),
         "config_path": _artifact_ref(config_path) if config_path.exists() else {"path": _as_repo_meta(config_path), "missing": True},
@@ -623,18 +555,6 @@ def build_iteration_manifest(
             key: ref
             for key, ref in sorted(refs.items())
             if _is_rank_portfolio_artifact_ref_key(key)
-        },
-        "lean_gate": {
-            "status": (evaluation.get("lean_gate") or {}).get("status") if isinstance(evaluation.get("lean_gate"), Mapping) else None,
-            "comparison_status": (evaluation.get("lean_gate") or {}).get("comparison_status") if isinstance(evaluation.get("lean_gate"), Mapping) else None,
-            "comparison_json": refs.get("lean_comparison_json"),
-            "lean_project": refs.get("lean_lean_project"),
-            "lean_result": refs.get("lean_lean_result"),
-        },
-        "lean_project_artifacts": {
-            key: ref
-            for key, ref in sorted(refs.items())
-            if _is_lean_project_artifact_ref_key(key)
         },
         "artifact_refs": refs,
         "window_metrics": evaluation.get("window_metrics") or {},
@@ -718,7 +638,6 @@ def write_strategy_loop_registry_entry(
             "promote_policy": config.promote_policy,
             "score_mode": config.score_mode,
             "eval_mode": config.eval_mode,
-            "lean_gate_mode": config.lean_gate_mode,
         },
         "artifacts": {
             "run_dir": _as_repo_meta(root),

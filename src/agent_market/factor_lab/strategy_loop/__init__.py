@@ -28,21 +28,19 @@ from typing import Any, Mapping, Optional, Sequence
 
 from agent_market import paths as repo_paths
 from agent_market.backtest_results import build_backtest_summary
-from agent_market.factor_lab import lean_bridge, rank_portfolio
-from agent_market.factor_lab.lean_analysis import compute_lean_analysis
+from agent_market.factor_lab import rank_portfolio
 from agent_market.factor_lab.timeframes import manifest_matches_profile, normalize_lane, normalize_timeframe
 
 # Split-out modules; the strategy_loop package re-exports every name they define.
 from .config import (  # noqa: F401
-    PHASE_PREPARE, PHASE_CODE_GEN, PHASE_SIGNAL_EXPORT, PHASE_BACKTEST, PHASE_LEAN_ANALYSIS,
+    PHASE_PREPARE, PHASE_CODE_GEN, PHASE_SIGNAL_EXPORT, PHASE_BACKTEST,
     PHASE_EVALUATION, PHASE_ANALYSIS, PHASE_COMPLETE, PHASES, CANDIDATE_RANK_PROFILE,
     CANDIDATE_FREQTRADE_STRATEGY, CANDIDATE_TYPES, AGENT_HERMES, AGENT_OPENAI, AGENT_OPENCODE,
     AGENT_TYPES, HERMES_REASONING_EFFORTS, EVAL_RESEARCH, EVAL_TWO_STAGE, EVAL_FREQTRADE,
     EVAL_MODES, SCORE_RESEARCH, SCORE_FREQTRADE, SCORE_COMPOSITE, SCORE_MODES, PROMOTE_IMMEDIATE,
     PROMOTE_FINAL, PROMOTE_NONE, PROMOTE_POLICIES, VALIDATION_SINGLE, VALIDATION_TRIPLE_HOLDOUT,
     VALIDATION_WALKFORWARD, VALIDATION_PROTOCOLS, VERIFY_PARETO, VERIFY_BEST, VERIFY_ALL,
-    VERIFY_NONE, VERIFY_POLICIES, LEAN_GATE_OFF, LEAN_GATE_FINAL, LEAN_GATE_PARETO, LEAN_GATE_ALL,
-    LEAN_GATE_MODES, VERIFICATION_PASSED, VERIFICATION_FAILED, VERIFICATION_INCONCLUSIVE,
+    VERIFY_NONE, VERIFY_POLICIES, VERIFICATION_PASSED, VERIFICATION_FAILED, VERIFICATION_INCONCLUSIVE,
     VERIFICATION_PENDING, VERIFICATION_STATUSES, LOOP_RUNNING, LOOP_COMPLETED,
     LOOP_STOPPED_STAGNATED, STAGNATION_EXPLORE_AFTER, STAGNATION_STOP_AFTER,
     STAGNATION_RECOVERY_GRACE_CANDIDATES, DEFAULT_START, DEFAULT_END, DEFAULT_SEARCH_TIMERANGE,
@@ -89,8 +87,7 @@ from .artifacts import (  # noqa: F401
     _rank_sidecar_key_name, _rank_payload_signal_paths, _rank_payload_roots,
     _add_rank_payload_artifact_refs, _is_rank_portfolio_artifact_ref_key,
     _rank_stage_sources_from_backtest, _rank_audit_expected_artifact_refs,
-    _add_lean_project_artifact_refs, _add_lean_result_artifact_refs,
-    _is_lean_project_artifact_ref_key, _artifact_refs_for_iteration, _run_capture, _git_provenance,
+    _artifact_refs_for_iteration, _run_capture, _git_provenance,
     _pair_universe_from_config, _data_files_for_pairs, build_run_manifest, build_iteration_manifest,
     refresh_iteration_manifest_artifact_refs, strategy_loop_retention_tier,
     write_strategy_loop_registry_entry,
@@ -102,13 +99,10 @@ from .scoring import (  # noqa: F401
     validate_candidate, _candidate_state_should_use_fallback, _resolve_candidate_state_value,
     _candidate_state_selection_window, _assert_candidate_state_pre_search, score_backtest_result,
     _score_quality, _freqtrade_metrics_from_backtest, _score_freqtrade_stage,
-    score_strategy_loop_backtest, _score_lean_result, apply_lean_score_blend,
-    _lean_analysis_summary, _leaderboard_row_from_evaluation, score_research_only_window,
+    score_strategy_loop_backtest, _leaderboard_row_from_evaluation, score_research_only_window,
     _stage_window_metrics, score_triple_holdout_backtest, _lower_key_map, _boolish_false,
     _numeric_zero, _lookahead_rows_from_log, parse_lookahead_csv, parse_recursive_output,
-    combine_verification_status, _is_full_holdout, _lean_gate_active, _lean_required_statuses,
-    _lean_gate_status, _lean_gate_passed, _optional_float, _expected_ending_open_positions,
-    _evaluate_lean_gate_report,
+    combine_verification_status, _is_full_holdout,
 )
 from .context import (  # noqa: F401
     _loop_memory, _metric_subset, _compact_behavior_novelty_for_prompt,
@@ -121,7 +115,7 @@ from .doctor import (  # noqa: F401
     _LOW_IMPACT_UNTRACKED_PREFIXES, _RUNTIME_UNTRACKED_PREFIXES, _RUNTIME_UNTRACKED_SUFFIXES,
     _impactful_git_dirty_files, _doctor_config_from_payloads, _doctor_window_order,
     _doctor_artifact_refs_hash_status, _doctor_run_manifest_artifact_refs,
-    _doctor_manifest_hash_status, _lean_audit_expected_artifact_refs, doctor_strategy_loop_run,
+    _doctor_manifest_hash_status, doctor_strategy_loop_run,
 )
 from .prompts import (  # noqa: F401
     promote_candidate, render_agent_prompt, _truncate_text, _failure_message,

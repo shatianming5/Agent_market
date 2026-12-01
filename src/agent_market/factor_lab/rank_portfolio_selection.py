@@ -61,6 +61,19 @@ def _ic_for_direction(cand: mining.CandidateRecord) -> float:
     return _safe_float(getattr(cand, "oos_ic", 0.0))
 
 
+def factor_direction(cand: Any) -> float:
+    """+1 / -1 applied to the raw expression: the direction frozen with the selection when the candidate
+    carries one; else, for a survivor of the agentic ``mine`` (origin ``agent:...``, as its checkpoint holds
+    them), the sign the workflow freezes (``holdout_audit.freeze_directions``: raw IC, else ``oos_ic``); else
+    the sign of ``_ic_for_direction``. The ledger, the gate, rank signals and live read it here."""
+    frozen = np.sign(_safe_float(getattr(cand, "frozen_direction", 0.0)))
+    if str(getattr(cand, "origin", "") or "").startswith("agent:"):
+        ic = _safe_float(getattr(cand, "raw_ic", 0.0)) or _safe_float(getattr(cand, "oos_ic", 0.0))
+    else:
+        ic = _ic_for_direction(cand)
+    return float(frozen or np.sign(ic) or 1.0)
+
+
 def _residual_ratio(cand: mining.CandidateRecord) -> float:
     ratio = _safe_float(getattr(cand, "residual_ic_ratio", 0.0), default=0.0)
     return ratio if ratio > 0 else 1.0
@@ -212,13 +225,11 @@ def select_factor_records(
 
     selected_factors: List[SelectedFactor] = []
     for i, (cand, weight) in enumerate(zip(selected, weights)):
-        ic = _ic_for_direction(cand)
-        direction = float(np.sign(ic) or 1.0)
         selected_factors.append(
             SelectedFactor(
                 name=f"rp_f{i + 1:03d}",
                 expression=cand.expression,
-                direction=direction,
+                direction=factor_direction(cand),
                 weight=float(weight),
                 ensemble_score=float(_factor_score(cand)),
                 neutralized_ic=_safe_float(getattr(cand, "neutralized_ic", 0.0)),

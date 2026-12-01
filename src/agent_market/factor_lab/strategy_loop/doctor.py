@@ -10,20 +10,20 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 from agent_market import paths as repo_paths
 from .config import (
-    DEFAULT_BLIND_TIMERANGE, DEFAULT_SEARCH_TIMERANGE, DEFAULT_VALIDATION_TIMERANGE, LEAN_GATE_OFF,
+    DEFAULT_BLIND_TIMERANGE, DEFAULT_SEARCH_TIMERANGE, DEFAULT_VALIDATION_TIMERANGE,
     PARETO_AXES, PROMOTE_FINAL, StrategyLoopConfig, VALIDATION_TRIPLE_HOLDOUT,
     VALIDATION_WALKFORWARD, VERIFICATION_INCONCLUSIVE, VERIFICATION_PASSED, VERIFICATION_PENDING,
     VERIFY_NONE, VERIFY_PARETO, _as_repo_meta, load_json, loop_root, normalize_rank_profile,
     parse_timerange, strategy_loop_registry_path, validation_protocol_summary, write_json,
 )
 from .artifacts import (
-    _BEST_LOCAL_ARTIFACT_REF_KEYS, _add_lean_project_artifact_refs, _add_lean_result_artifact_refs,
-    _artifact_ref, _data_files_for_pairs, _git_provenance, _load_optimized_baseline,
+    _BEST_LOCAL_ARTIFACT_REF_KEYS,
+    _data_files_for_pairs, _git_provenance, _load_optimized_baseline,
     _pair_universe_from_config, _rank_audit_expected_artifact_refs, _sha256_file,
     strategy_loop_retention_tier,
 )
 from .scoring import (
-    _axis_value, _compact_leaderboard_row, _leaderboard_row_from_evaluation, _lean_gate_status,
+    _axis_value, _compact_leaderboard_row, _leaderboard_row_from_evaluation,
 )
 
 
@@ -217,26 +217,6 @@ def _doctor_manifest_hash_status(manifest: Mapping[str, Any]) -> dict[str, int]:
     return _doctor_artifact_refs_hash_status(manifest.get("artifact_refs"))
 
 
-def _lean_audit_expected_artifact_refs(lean_gate_payload: Mapping[str, Any]) -> dict[str, Any]:
-    artifacts = (
-        lean_gate_payload.get("artifacts")
-        if isinstance(lean_gate_payload.get("artifacts"), Mapping)
-        else {}
-    )
-    refs: dict[str, Any] = {}
-    raw_project = artifacts.get("lean_project")
-    if raw_project:
-        project = repo_paths.resolve_repo_path(str(raw_project))
-        refs["lean_lean_project"] = {"path": _as_repo_meta(project), "kind": "directory"}
-        _add_lean_project_artifact_refs(refs, raw_project)
-    raw_result = artifacts.get("lean_result")
-    if raw_result:
-        result = repo_paths.resolve_repo_path(str(raw_result))
-        refs["lean_lean_result"] = _artifact_ref(result)
-        _add_lean_result_artifact_refs(refs, raw_result)
-    return refs
-
-
 def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: bool = True) -> dict[str, Any]:
     """Audit a factor strategy-loop run and optionally persist doctor_latest.json."""
     root = loop_root(str(run_id))
@@ -255,7 +235,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
     protocol = str(config_payload.get("validation_protocol") or "").strip().lower()
     verify_policy = str(config_payload.get("verify_policy") or "").strip().lower()
     promote_policy = str(config_payload.get("promote_policy") or "").strip().lower()
-    lean_gate_mode = str(config_payload.get("lean_gate_mode") or LEAN_GATE_OFF).strip().lower()
     if strict_formal:
         if protocol != VALIDATION_TRIPLE_HOLDOUT:
             findings.append(_doctor_finding("BLOCKER", "formal run must use validation_protocol=triple_holdout"))
@@ -263,8 +242,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
             findings.append(_doctor_finding("BLOCKER", "formal run must use verify_policy=pareto"))
         if promote_policy != PROMOTE_FINAL:
             findings.append(_doctor_finding("BLOCKER", "formal run must use promote_policy=final"))
-        if lean_gate_mode == LEAN_GATE_OFF:
-            findings.append(_doctor_finding("BLOCKER", "formal run must enable lean_gate_mode"))
 
     windows_ok, windows_detail = _doctor_window_order(config_payload)
     if protocol in {VALIDATION_TRIPLE_HOLDOUT, VALIDATION_WALKFORWARD} and not windows_ok:
@@ -353,8 +330,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
     candidate_input_ref_binding_mismatches = 0
     rank_audit_ref_bindings_checked = 0
     rank_audit_ref_binding_mismatches = 0
-    lean_audit_ref_bindings_checked = 0
-    lean_audit_ref_binding_mismatches = 0
     best_dir = root / "best"
     best_dir_resolved = best_dir.resolve()
     all_iteration_like_manifests = [*iteration_manifests, *blind_manifests, *best_manifests]
@@ -364,7 +339,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
         for key, ref in refs.items():
             if not (
                 key in _BEST_LOCAL_ARTIFACT_REF_KEYS
-                or str(key).startswith("lean_")
                 or str(key).startswith("verification_")
             ):
                 continue
@@ -418,36 +392,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
             if _as_repo_meta(repo_paths.resolve_repo_path(ref_raw)) != _as_repo_meta(expected_path):
                 rank_audit_ref_binding_mismatches += 1
                 findings.append(_doctor_finding("BLOCKER", "rank audit artifact ref path differs from backtest artifact", path=ref_raw, detail=detail))
-        lean_gate_payload = load_json(manifest_path.parent / "lean_gate.json", {})
-        expected_lean_refs = _lean_audit_expected_artifact_refs(lean_gate_payload) if isinstance(lean_gate_payload, Mapping) else {}
-        for ref_key, expected_ref in expected_lean_refs.items():
-            if not isinstance(expected_ref, Mapping):
-                continue
-            expected_raw = str(expected_ref.get("path") or "").strip()
-            if not expected_raw:
-                continue
-            lean_audit_ref_bindings_checked += 1
-            expected_path = repo_paths.resolve_repo_path(expected_raw)
-            expected_exists = expected_path.is_dir() if expected_ref.get("kind") == "directory" else expected_path.is_file()
-            ref = refs.get(ref_key) if isinstance(refs.get(ref_key), Mapping) else {}
-            ref_raw = str(ref.get("path") or "").strip() if isinstance(ref, Mapping) else ""
-            detail = {
-                "manifest": _as_repo_meta(manifest_path),
-                "ref_key": ref_key,
-                "expected_path": _as_repo_meta(expected_path),
-                "ref_path": ref_raw,
-            }
-            if not expected_exists:
-                lean_audit_ref_binding_mismatches += 1
-                findings.append(_doctor_finding("BLOCKER", "LEAN audit artifact path does not exist", path=expected_raw, detail=detail))
-                continue
-            if not ref_raw:
-                lean_audit_ref_binding_mismatches += 1
-                findings.append(_doctor_finding("BLOCKER", "LEAN audit artifact ref missing from manifest", path=_as_repo_meta(manifest_path), detail=detail))
-                continue
-            if _as_repo_meta(repo_paths.resolve_repo_path(ref_raw)) != _as_repo_meta(expected_path):
-                lean_audit_ref_binding_mismatches += 1
-                findings.append(_doctor_finding("BLOCKER", "LEAN audit artifact ref path differs from lean_gate artifact", path=ref_raw, detail=detail))
         candidate_ref = refs.get("candidate.json") if isinstance(refs.get("candidate.json"), Mapping) else {}
         candidate_ref_raw = str(candidate_ref.get("path") or "").strip() if isinstance(candidate_ref, Mapping) else ""
         if not candidate_ref_raw:
@@ -529,8 +473,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
     selected_finalist_best_rank_mismatches = 0
     selected_verification_payload_bindings_checked = 0
     selected_verification_payload_binding_mismatches = 0
-    selected_lean_gate_payload_bindings_checked = 0
-    selected_lean_gate_payload_binding_mismatches = 0
     leaderboard_evaluation_bindings_checked = 0
     leaderboard_evaluation_binding_mismatches = 0
     leaderboard_candidate_payload_bindings_checked = 0
@@ -722,8 +664,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
                     findings.append(_doctor_finding("BLOCKER", "optimized_profile evaluation is not promotion_eligible", path=str(raw or "")))
                 if str(artifact_eval.get("verification_status") or "").lower() != VERIFICATION_PASSED:
                     findings.append(_doctor_finding("BLOCKER", "optimized_profile evaluation did not pass verification", path=str(raw or "")))
-                if lean_gate_mode != LEAN_GATE_OFF and _lean_gate_status(artifact_eval) != VERIFICATION_PASSED:
-                    findings.append(_doctor_finding("BLOCKER", "optimized_profile evaluation did not pass LEAN gate", path=str(raw or "")))
                 if selected_candidate and artifact_candidate and dict(artifact_candidate) != dict(selected_candidate):
                     findings.append(_doctor_finding("BLOCKER", "optimized_profile candidate differs from selected candidate", path=str(raw or "")))
 
@@ -731,7 +671,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
         nonlocal selected_eval_bindings_checked, selected_eval_binding_mismatches, selected_candidate_path_missing
         nonlocal selected_candidate_payload_bindings_checked, selected_candidate_payload_binding_mismatches
         nonlocal selected_verification_payload_bindings_checked, selected_verification_payload_binding_mismatches
-        nonlocal selected_lean_gate_payload_bindings_checked, selected_lean_gate_payload_binding_mismatches
         raw_candidate = str(selected_payload.get("candidate_path") or "").strip()
         if not raw_candidate:
             selected_candidate_path_missing += 1
@@ -791,22 +730,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
         elif promotion.get("promoted") and verify_policy != VERIFY_NONE:
             selected_verification_payload_binding_mismatches += 1
             findings.append(_doctor_finding("BLOCKER", "selected blind finalist is missing embedded verification payload", path=raw_candidate))
-        lean_gate_payload = selected_payload.get("lean_gate") if isinstance(selected_payload.get("lean_gate"), Mapping) else {}
-        if lean_gate_mode != LEAN_GATE_OFF:
-            if lean_gate_payload:
-                lean_gate_path = candidate_path.parent / "lean_gate.json"
-                if not lean_gate_path.exists():
-                    selected_lean_gate_payload_binding_mismatches += 1
-                    findings.append(_doctor_finding("BLOCKER", "selected blind finalist LEAN gate artifact does not exist", path=_as_repo_meta(lean_gate_path)))
-                else:
-                    selected_lean_gate_payload_bindings_checked += 1
-                    lean_gate_artifact = load_json(lean_gate_path, {})
-                    if not isinstance(lean_gate_artifact, Mapping) or dict(lean_gate_artifact) != dict(lean_gate_payload):
-                        selected_lean_gate_payload_binding_mismatches += 1
-                        findings.append(_doctor_finding("BLOCKER", "selected blind finalist LEAN gate differs from LEAN gate artifact", path=_as_repo_meta(lean_gate_path)))
-            elif promotion.get("promoted"):
-                selected_lean_gate_payload_binding_mismatches += 1
-                findings.append(_doctor_finding("BLOCKER", "selected blind finalist is missing embedded LEAN gate payload", path=raw_candidate))
         evaluation_path = candidate_path.parent / "evaluation.json"
         if not evaluation_path.exists():
             selected_eval_binding_mismatches += 1
@@ -984,16 +907,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
             manifest_validation = run_manifest.get("validation_protocol") if isinstance(run_manifest.get("validation_protocol"), Mapping) else {}
             if dict(manifest_validation) != dict(expected_validation):
                 add_mismatch("validation_protocol", manifest_validation, expected_validation)
-            expected_lean = {
-                "mode": expected_loop_config.lean_gate_mode,
-                "lean_bin": expected_loop_config.lean_bin,
-                "lean_timeout": expected_loop_config.lean_timeout,
-                "required_status": expected_loop_config.lean_required_status,
-                "data_root": expected_loop_config.lean_data_root,
-            }
-            manifest_lean = run_manifest.get("lean_gate") if isinstance(run_manifest.get("lean_gate"), Mapping) else {}
-            if dict(manifest_lean) != expected_lean:
-                add_mismatch("lean_gate", manifest_lean, expected_lean)
             manifest_baseline = run_manifest.get("baseline_profile") if isinstance(run_manifest.get("baseline_profile"), Mapping) else {}
             expected_baseline = _load_optimized_baseline(expected_loop_config)
             for key in ("available", "path", "rank_profile"):
@@ -1218,7 +1131,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
             "promote_policy": promote_policy,
             "score_mode": config_payload.get("score_mode"),
             "eval_mode": config_payload.get("eval_mode"),
-            "lean_gate_mode": lean_gate_mode,
         }
         if dict(entry_summary) != expected_summary:
             add_mismatch("verification_summary", dict(entry_summary), expected_summary)
@@ -1424,21 +1336,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
                         detail={"index": idx, "actual": summary_actual, "expected": summary_expected},
                     )
                 )
-            if lean_gate_mode != LEAN_GATE_OFF:
-                lean_expected = {
-                    "lean_gate_status": _lean_gate_status(evaluation) or None,
-                    "lean_comparison_status": (evaluation.get("lean_gate") or {}).get("comparison_status") if isinstance(evaluation.get("lean_gate"), Mapping) else None,
-                }
-                lean_actual = {key: row.get(key) for key in lean_expected}
-                if lean_actual != lean_expected:
-                    final_blind_evaluation_binding_mismatches += 1
-                    findings.append(
-                        _doctor_finding(
-                            "BLOCKER",
-                            "final blind finalist LEAN summary differs from evaluation",
-                            detail={"index": idx, "actual": lean_actual, "expected": lean_expected},
-                        )
-                    )
             finalist_candidate = str(finalist.get("candidate_path") or "").strip() if finalist else ""
             source_candidate = str(evaluation.get("source_candidate_path") or "").strip()
             if finalist_candidate and source_candidate != finalist_candidate:
@@ -1475,8 +1372,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
                 findings.append(_doctor_finding("BLOCKER", "selected candidate is not marked blind_final"))
             if selected.get("promotion_eligible") and str(selected.get("verification_status") or "").lower() != VERIFICATION_PASSED:
                 findings.append(_doctor_finding("BLOCKER", "promotion_eligible selected candidate did not pass verification"))
-            if selected.get("promotion_eligible") and lean_gate_mode != LEAN_GATE_OFF and _lean_gate_status(selected) != VERIFICATION_PASSED:
-                findings.append(_doctor_finding("BLOCKER", "promotion_eligible selected candidate did not pass LEAN gate"))
             if selected.get("promotion_eligible") or promotion.get("promoted"):
                 benchmark = selected.get("benchmark") if isinstance(selected.get("benchmark"), Mapping) else {}
                 candidate_path = str(selected.get("candidate_path") or "")
@@ -1491,8 +1386,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
             findings.append(_doctor_finding("BLOCKER", "final_blind_status promoted flag differs from nested promotion"))
         if promotion.get("promoted") and not selected.get("promotion_eligible"):
             findings.append(_doctor_finding("BLOCKER", "promotion artifact says promoted but selected candidate is not promotion_eligible"))
-        if promotion.get("promoted") and lean_gate_mode != LEAN_GATE_OFF and _lean_gate_status(selected) != VERIFICATION_PASSED:
-            findings.append(_doctor_finding("BLOCKER", "promotion artifact says promoted without a passed LEAN gate"))
         if promotion.get("promoted"):
             record_promoted_artifacts(promotion)
 
@@ -1519,15 +1412,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
     needs_final_verification = bool(selected) or bool(final_blind_finalists) or bool(blind_manifests)
     if verify_policy != VERIFY_NONE and needs_final_verification and not verification_files and (protocol == VALIDATION_TRIPLE_HOLDOUT or strict_formal):
         findings.append(_doctor_finding("BLOCKER", "verify_policy requires lookahead/recursive artifacts but no verification.json files were found"))
-
-    lean_gate_files = sorted([*root.glob("iter_*/lean_gate.json"), *root.glob("blind_*/lean_gate.json"), *root.glob("best/lean_gate.json")])
-    lean_gate_counts: dict[str, int] = {}
-    for path in lean_gate_files:
-        payload = load_json(path, {})
-        status = str(payload.get("status") or VERIFICATION_PENDING).lower() if isinstance(payload, Mapping) else VERIFICATION_INCONCLUSIVE
-        lean_gate_counts[status] = lean_gate_counts.get(status, 0) + 1
-    if lean_gate_mode != LEAN_GATE_OFF and not lean_gate_files and (protocol == VALIDATION_TRIPLE_HOLDOUT or strict_formal):
-        findings.append(_doctor_finding("BLOCKER", "lean_gate_mode requires LEAN gate artifacts but no lean_gate.json files were found"))
 
     deepresearch = final_status.get("deepresearch") if isinstance(final_status, Mapping) and isinstance(final_status.get("deepresearch"), Mapping) else {}
     deep_artifacts = deepresearch.get("artifacts") if isinstance(deepresearch.get("artifacts"), Mapping) else {}
@@ -1626,15 +1510,12 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
 
                     def selected_binding(payload: Any) -> dict[str, Any]:
                         item = payload if isinstance(payload, Mapping) else {}
-                        lean_gate = item.get("lean_gate") if isinstance(item.get("lean_gate"), Mapping) else {}
                         return {
                             "candidate_path": item.get("candidate_path"),
                             "parameter_signature": item.get("parameter_signature"),
                             "blind_final": bool(item.get("blind_final")),
                             "promotion_eligible": bool(item.get("promotion_eligible")),
                             "verification_status": str(item.get("verification_status") or "").lower(),
-                            "lean_gate_status": str(lean_gate.get("status") or "").lower(),
-                            "lean_comparison_status": str(lean_gate.get("comparison_status") or "").lower(),
                         }
 
                     if selected_binding(context_final.get("selected")) != selected_binding(selected):
@@ -1653,7 +1534,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
             "validation_protocol": protocol,
             "verify_policy": verify_policy,
             "promote_policy": promote_policy,
-            "lean_gate_mode": lean_gate_mode,
         },
         "windows": windows_detail,
         "artifacts": {**root_artifacts, "doctor_latest.json": _as_repo_meta(doctor_path)},
@@ -1707,8 +1587,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
             "selected_finalist_best_rank_mismatches": selected_finalist_best_rank_mismatches,
             "selected_verification_payload_bindings_checked": selected_verification_payload_bindings_checked,
             "selected_verification_payload_binding_mismatches": selected_verification_payload_binding_mismatches,
-            "selected_lean_gate_payload_bindings_checked": selected_lean_gate_payload_bindings_checked,
-            "selected_lean_gate_payload_binding_mismatches": selected_lean_gate_payload_binding_mismatches,
             "leaderboard_evaluation_bindings_checked": leaderboard_evaluation_bindings_checked,
             "leaderboard_evaluation_binding_mismatches": leaderboard_evaluation_binding_mismatches,
             "leaderboard_candidate_payload_bindings_checked": leaderboard_candidate_payload_bindings_checked,
@@ -1719,8 +1597,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
             "candidate_input_ref_binding_mismatches": candidate_input_ref_binding_mismatches,
             "rank_audit_ref_bindings_checked": rank_audit_ref_bindings_checked,
             "rank_audit_ref_binding_mismatches": rank_audit_ref_binding_mismatches,
-            "lean_audit_ref_bindings_checked": lean_audit_ref_bindings_checked,
-            "lean_audit_ref_binding_mismatches": lean_audit_ref_binding_mismatches,
             "run_manifest_structure_bindings_checked": run_manifest_structure_bindings_checked,
             "run_manifest_structure_binding_mismatches": run_manifest_structure_binding_mismatches,
             "checkpoint_identity_bindings_checked": checkpoint_identity_bindings_checked,
@@ -1756,8 +1632,6 @@ def doctor_strategy_loop_run(run_id: str, *, strict_formal: bool = True, write: 
             "promoted_artifact_files": promoted_artifact_files,
             "verification_files": len(verification_files),
             "verification_counts": verification_counts,
-            "lean_gate_files": len(lean_gate_files),
-            "lean_gate_counts": lean_gate_counts,
             "final_promoted": bool(promotion.get("promoted")) if promotion else False,
             "run_manifest_commit": manifest_commit,
             "current_commit": current_commit,
