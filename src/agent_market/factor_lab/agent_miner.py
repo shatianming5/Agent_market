@@ -17,11 +17,13 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+import pandas as pd
+
 from agent_market.factor_memory import FactorMemoryStore
 from agent_market.freqai.expression_engine import allowed_expression_functions
 from agent_market.freqai.llm_miner_v2 import FactorExample, build_refinement_prompt
 
-from . import mining
+from . import holdout_audit, mining
 from .mining_state import CandidateRecord, MiningConfig
 from .strategy_loop.config import (
     _hermes_cli_env,
@@ -99,7 +101,15 @@ def memory_examples(store: FactorMemoryStore, cfg: MiningConfig) -> Dict[str, Li
         value = (card.get("metrics") or {}).get("weighted_score")
         return float(value) if isinstance(value, (int, float)) else 0.0
 
-    cards = [c for c in store.factor_cards if str(c.get("timeframe") or "").strip() == str(cfg.timeframe).strip()]
+    # Only cards from runs whose data ended no later than this run's: another tag's search period can cover this
+    # run's REAL_TEST3. A card without `pre_holdout_cut` (written before it existed) says nothing, so it is left out.
+    cut = holdout_audit.pre_holdout_cut(cfg)
+
+    def before_cut(card: Mapping[str, Any]) -> bool:
+        return bool(card.get("pre_holdout_cut")) and pd.Timestamp(card["pre_holdout_cut"]) <= cut
+
+    cards = [c for c in store.factor_cards
+             if str(c.get("timeframe") or "").strip() == str(cfg.timeframe).strip() and before_cut(c)]
     factor_cards = [
         {**{k: card.get(k) for k in PROMPT_CARD_FIELDS},
          "metrics": {k: v for k, v in (card.get("metrics") or {}).items() if k in PROMPT_CARD_METRICS}}
@@ -108,7 +118,7 @@ def memory_examples(store: FactorMemoryStore, cfg: MiningConfig) -> Dict[str, Li
     avoid = []
     cards = store.query_failure_cards(top_n=len(store.failure_cards), timeframe=cfg.timeframe)
     # Older runs wrote REAL_TEST3 (stage "holdout") failure cards; they must never reach the agent.
-    for card in [c for c in cards if (c.get("detail") or {}).get("stage") != "holdout"][:10]:
+    for card in [c for c in cards if (c.get("detail") or {}).get("stage") != "holdout" and before_cut(c)][:10]:
         detail = card.get("detail") or {}
         avoid.append({
             "expression": detail.get("expression", ""),
