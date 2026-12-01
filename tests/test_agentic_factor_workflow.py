@@ -364,6 +364,25 @@ def test_legacy_checkpoint_without_new_fields_still_loads(env: dict) -> None:
     assert loop == 3 and survivors[0].holdout_ic == 0.0 and survivors[0].hypothesis == "" and evaluated == {"close"}
 
 
+
+def test_resume_drops_checkpoint_survivors_the_probe_now_rejects(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    monkeypatch.setenv("FAKE_AGENT_PLAN", json.dumps({"1": [GOOD], "repair": REPAIR}))
+    workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
+    loop, survivors, evaluated = mining.load_state("unit")
+    leaky = f"z({GOOD})"  # a survivor of an older run, saved before the probe rejected z() as look-ahead
+    mining.save_state("unit", loop, [survivors[0], replace(survivors[0], expression=leaky)], evaluated)
+
+    selected = workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=True)
+
+    assert [c.expression for c in selected] == [GOOD]
+    summary = json.loads((env["state"] / "workflow_summary.json").read_text())
+    assert summary["n_survivors"] == 1 and summary["resume_dropped_lookahead"] == [leaky]
+    assert f"`{leaky}`" in (env["state"] / "workflow_summary.md").read_text()
+
 # Review fixes: frozen selection (B1), search-period-only memory (B2), N1-N3 ---------------------
 
 def test_frozen_selection_passes_or_fails_as_a_whole_and_memory_keeps_search_period_only(
