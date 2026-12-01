@@ -1,8 +1,8 @@
 """Local stand-in for FMZ's cloud backtester, for offline tests of the mine FMZ gate.
 
 ``FakeRuntime`` gives a strategy source the FMZ globals it uses (``exchange``, ``Log``, ``LogProfit``, ``Sleep``,
-``EnableLog``, ``PERIOD_*``) on a set of OHLC bars; ``FakeFmz`` answers the four MCP tools by running the request's
-source on it.
+``EnableLog``, ``PERIOD_*``) on a set of OHLC bars, which it serves in the period asked for, opening where FMZ's
+bars do; ``FakeFmz`` answers the four MCP tools by running the request's source on it.
 """
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ import pandas as pd
 CT_VAL = 0.01  # every fake contract: 0.01 coin, whole contracts only
 PERIODS = {"PERIOD_M1": 60, "PERIOD_M5": 300, "PERIOD_M15": 900, "PERIOD_H1": 3600, "PERIOD_H4": 14400,
            "PERIOD_D1": 86400}
+# measured on FMZ: its D1 bar opens at 16:00 UTC (midnight UTC+8); its 1h and 4h bars on UTC multiples of the period
+D1_OPEN_MS = 16 * 3600 * 1000
 
 
 def bars_from_panel(panel: pd.DataFrame) -> Dict[str, List[Dict[str, float]]]:
@@ -36,6 +38,7 @@ class FakeRuntime:
                  fee_pct: float = 0.0) -> None:
         self.bars = bars
         self.times = {s: [b["Time"] for b in rows] for s, rows in bars.items()}
+        self.series: Dict[tuple, tuple] = {}  # (symbol, period) -> _series
         self.now, self.end = int(begin_ms), int(end_ms)
         self.asked: set = set()  # symbols whose bars were read since the last Sleep
         self.cash, self.fee = float(balance), float(fee_pct) / 100.0
@@ -77,11 +80,30 @@ class FakeRuntime:
     def SetMarginLevel(self, sym: str, leverage: int) -> None:
         self.leverage[sym] = leverage
 
-    def GetRecords(self, sym: str, _period: int) -> List[Dict[str, float]]:
+    def _series(self, sym: str, period: int) -> tuple:
+        """``sym``'s bars put into bars of ``period`` seconds that open where FMZ's do, and when each first shows."""
+        if (sym, period) not in self.series:
+            step, shift = period * 1000, D1_OPEN_MS if period == PERIODS["PERIOD_D1"] else 0
+            shown: List[int] = []
+            rows: List[Dict[str, float]] = []
+            for b in self.bars[sym]:
+                t = (b["Time"] - shift) // step * step + shift
+                if rows and rows[-1]["Time"] == t:
+                    rows[-1].update(High=max(rows[-1]["High"], b["High"]), Low=min(rows[-1]["Low"], b["Low"]),
+                                    Close=b["Close"])
+                else:
+                    shown.append(b["Time"])
+                    rows.append(dict(b, Time=t))
+            self.series[sym, period] = (shown, rows)
+        return self.series[sym, period]
+
+    def GetRecords(self, sym: str, period: int) -> List[Dict[str, float]]:
+        """Every bar so far (how far back FMZ's own list reaches at the start of a backtest is not measured)."""
         if sym in self.asked:  # measured on FMZ: a second read of a symbol before the next Sleep waits for its next tick
             self.now += 20 * 60_000
         self.asked.add(sym)
-        return self._seen(sym)[-4:]
+        shown, rows = self._series(sym, period)
+        return rows[:bisect.bisect_right(shown, self.now)]
 
     def GetTicker(self, sym: str) -> Dict[str, float]:
         return {"Time": self.now, "Last": self._px(sym)}

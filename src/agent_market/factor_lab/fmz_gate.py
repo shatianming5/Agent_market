@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import pandas as pd
 
-from . import factor_pnl
+from . import factor_pnl, fmz_gate_strategy
 from .fmz_basket import backtest as fmz
 from .mining_state import MiningConfig, _effective_lean_gate_venue
 from .rank_portfolio import RiskConfig, _coerce_utc_timestamp
@@ -89,11 +89,14 @@ def build_request(source: str, cfg: MiningConfig, risk_cfg: RiskConfig) -> Dict[
     venue = _effective_lean_gate_venue(cfg)
     if venue not in FMZ_EXCHANGES:
         raise ValueError(f"the FMZ gate supports venues {sorted(FMZ_EXCHANGES)}, got {venue!r}")
+    minutes = timeframe_minutes(risk_cfg.timeframe)
+    if minutes * 60 not in fmz_gate_strategy.PERIODS:  # the strategy has no FMZ bars to read such a bar from
+        raise ValueError(f"the FMZ gate cannot replay {risk_cfg.timeframe!r} signal bars")
     # FMZ slippage is in price ticks, not a ratio, so the ledger's slippage rate rides on the fee
     fee_pct = round((float(risk_cfg.fee_rate) + float(risk_cfg.slippage)) * 100.0, 8)
     begin, end = (_coerce_utc_timestamp(v).strftime("%Y-%m-%dT%H:%M:%SZ") for v in cfg.real_test3)
     return {
-        "begin": begin, "end": end, "period": ENGINE_PERIODS[min(timeframe_minutes(risk_cfg.timeframe), 60)],
+        "begin": begin, "end": end, "period": ENGINE_PERIODS[min(minutes, 60)],
         "exchanges": [{"exchange": FMZ_EXCHANGES[venue], "pair": "BTC_USDT", "balance": float(cfg.capital_usd),
                        "fee_maker": fee_pct, "fee_taker": fee_pct}],
         "slippage": 0, "source": source, "language": "python",
@@ -122,7 +125,8 @@ def judge(run: Mapping[str, Any], pack: Mapping[str, Any], thresholds: Mapping[s
     init_eq, final_eq = float(stats["init_equity"]), float(stats["final_equity"])
 
     bar_sec, ts = int(pack["bar_sec"]), [p[0] // 1000 for p in pts]
-    # one point per signal bar. FMZ can hand a bar over late (seen: 2.5 h on one bar), so the spacing is not fixed
+    # one point per signal bar. FMZ can hand a bar over late, so the spacing is not fixed (seen: 2.5 h on one bar,
+    # where FMZ's own 1h and 4h OKX BTC bars stopped for those hours, so most likely FMZ's data has no ticks there)
     breaks = sum(b // bar_sec - a // bar_sec != 1 for a, b in zip(ts, ts[1:]))
     if not ts or breaks:
         violations.append(f"equity curve skips or repeats a {bar_sec} s bar in {breaks} place(s)" if ts

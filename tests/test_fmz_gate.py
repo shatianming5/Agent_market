@@ -20,7 +20,7 @@ from agent_market.factor_lab.fmz_basket import backtest
 from agent_market.factor_lab.rank_portfolio import AccountRiskController, RiskConfig
 
 START, END = "2024-02-10", "2024-03-10"
-H4 = 4 * 3600 * 1000
+H1, H4, DAY = 3600 * 1000, 4 * 3600 * 1000, 24 * 3600 * 1000
 SELECTED = [SimpleNamespace(expression="sig", neutralized_ic=0.05, oos_ic=0.05, sign_agree=10)]
 OK_CALLS = ["list_backtests", "run_backtest", "get_backtest", "get_backtest", "stop_backtest"]
 
@@ -159,14 +159,33 @@ def test_stop_hit_measures_the_bar_extreme_against_the_position() -> None:
     assert not strat.stop_hit(1, bar, 0.0) and not strat.stop_hit(1, bar, float("nan"))
 
 
-def _replay(stop_mode: str, liq: float = 999.0) -> tuple:
-    """18 flat 4h bars at 100 for BTC / AAA / BBB / CCC; AAA's bar 11 dips 5% and recovers."""
-    t = [1_700_006_400_000 + i * H4 for i in range(18)]
-    flat = [{"Time": ms, "Open": 100.0, "High": 100.0, "Low": 100.0, "Close": 100.0} for ms in t]
+def test_closed_bar_puts_a_day_together_from_its_1h_bars_and_drops_one_that_fmz_cuts_short() -> None:
+    hours = [{"Time": DAY + i * H1, "Open": 100.0 + i, "High": 101.0 + i, "Low": 99.0 + i, "Close": 100.5 + i}
+             for i in range(-2, 26) if i != 23]  # the day's last hour has no bar, as where FMZ's data has no ticks
+    assert strat.closed_bar(hours, DAY, DAY) == {"Open": 100.0, "High": 123.0, "Low": 99.0, "Close": 122.5}
+    assert strat.closed_bar(hours[3:], DAY, DAY) is None  # the list begins at 01:00: the day's open is not in it
+    assert strat.closed_bar(hours, 3 * DAY, DAY) is None and strat.closed_bar([], DAY, DAY) is None
+    assert strat.closed_bar(hours, DAY + 5 * H1, H1) == {k: v for k, v in hours[7].items() if k != "Time"}  # own period
+
+
+def test_fake_serves_d1_bars_from_16_utc_and_shorter_bars_on_utc_multiples() -> None:
+    rt = _replay("none", bar=DAY, feed=H1)[0]  # what was measured on FMZ, and why a daily pack is not read from D1 bars
+    sym, h1 = "BTC_USDT.swap", rt.GetRecords("BTC_USDT.swap", 3600)
+    assert len(h1) > 17 * 24 and h1 == rt.bars[sym][:len(h1)]  # the bars it holds, as they are
+    assert {b["Time"] % H4 for b in rt.GetRecords(sym, 14400)} == {0}
+    assert {b["Time"] % DAY for b in rt.GetRecords(sym, 86400)} == {16 * H1}
+
+
+def _replay(stop_mode: str, liq: float = 999.0, bar: int = H4, feed: int = H4) -> tuple:
+    """18 flat signal bars of ``bar`` ms at 100 for BTC / AAA / BBB / CCC, opening at 00:00 UTC and held by the fake
+    as ``feed`` ms bars; inside signal bar 11, half way through, AAA dips 5% and recovers."""
+    n = bar // feed
+    t = [1_700_006_400_000 + i * bar for i in range(18)]
+    flat = [{"Time": t[0] + i * feed, "Open": 100.0, "High": 100.0, "Low": 100.0, "Close": 100.0} for i in range(18 * n)]
     bars = {f"{c}_USDT.swap": [dict(b) for b in flat] for c in ("BTC", "AAA", "BBB", "CCC")}
-    bars["AAA_USDT.swap"][11]["Low"] = 95.0
+    bars["AAA_USDT.swap"][11 * n + n // 2]["Low"] = 95.0
     pack = {
-        "bar_sec": 14400, "coins": ["AAA_USDT", "BBB_USDT", "CCC_USDT", "ZZZ_USDT"],
+        "bar_sec": bar // 1000, "coins": ["AAA_USDT", "BBB_USDT", "CCC_USDT", "ZZZ_USDT"],
         "targets": {
             # no ZZZ on FMZ
             str(t[1]): {"AAA_USDT": [0.5, 0.03, liq], "BBB_USDT": [-0.25, 0.03, liq], "ZZZ_USDT": [0.1, 0.03, liq]},
@@ -181,12 +200,14 @@ def _replay(stop_mode: str, liq: float = 999.0) -> tuple:
     }
     rt = FakeRuntime(bars, t[0], t[17], balance=10000.0)
     run_strategy(fmz_gate.build_source(pack), rt)
-    orders = [((o["t"] - t[0]) // H4, o["sym"][:3], o["side"], o["qty"]) for o in rt.orders]
+    orders = [((o["t"] - t[0]) // bar, o["sym"][:3], o["side"], o["qty"]) for o in rt.orders]
     return rt, t, orders, json.loads(rt.logs[-1][7][len("FINAL_STATS="):])
 
 
-def test_strategy_follows_the_targets_on_a_fake_runtime() -> None:
-    rt, t, orders, stats = _replay("stateful")
+# a daily pack opens its bars at 00:00 UTC and FMZ's own D1 bar at 16:00 UTC: the day is replayed from FMZ's 1h bars
+@pytest.mark.parametrize("bar, feed", [(H4, H4), (DAY, H1)], ids=["4h", "1d"])
+def test_strategy_follows_the_targets_on_a_fake_runtime(bar: int, feed: int) -> None:
+    rt, t, orders, stats = _replay("stateful", bar=bar, feed=feed)
     # a signal bar is traded when the next bar opens; at 100 a contract of 0.01 coin is worth 1 USD
     assert orders == [
         (2, "BBB", "sell", 2500.0), (2, "AAA", "buy", 5000.0),
@@ -309,6 +330,12 @@ def test_gate_fails_without_calling_fmz_when_a_factor_does_not_evaluate_or_the_v
     gate, fmz = _run(panel, tmp_path, lean_gate_venue="bybit")
     assert gate["status"] == "failed" and "supports venues ['binance', 'okx'], got 'bybit'" in gate["reason"]
     assert fmz.calls == []
+
+
+def test_gate_refuses_a_signal_period_the_strategy_cannot_read_without_calling_fmz(panel, tmp_path, monkeypatch) -> None:
+    monkeypatch.delitem(strat.PERIODS, 4 * 3600)  # today the table holds every period timeframe_minutes accepts
+    gate, fmz = _run(panel, tmp_path)
+    assert gate["status"] == "failed" and "cannot replay '4h' signal bars" in gate["reason"] and fmz.calls == []
 
 
 class _Broken(FakeFmz):
