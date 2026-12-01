@@ -18,7 +18,7 @@ import sys
 import time
 from dataclasses import asdict, fields
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -48,14 +48,8 @@ from .mining_state import (  # noqa: F401
     MiningConfig,
     CandidateRecord,
     FUTURES_LEAN_VENUES,
-    _lean_gate_enabled,
-    _should_run_loop_lean_gate,
     _effective_lean_gate_venue,
-    _effective_lean_gate_data_venue,
     _lean_gate_rank_kwargs,
-    _cfg_float,
-    _cfg_int,
-    _lean_gate_summary,
     REJECTION_REASON_ORDER,
     _new_rejection_summary,
     _normalize_rejection_reason,
@@ -1004,62 +998,6 @@ def load_state(tag: str) -> Optional[Tuple[int, List[CandidateRecord], set]]:
     return int(d["loop"]), sur, set(d.get("all_evaluated", []))
 
 
-def _record_loop_lean_gate(tag: str, loop: int, result: Mapping[str, Any]) -> None:
-    sd = state_dir(tag)
-    summary = _lean_gate_summary(result, loop)
-    history_path = sd / "lean_gate_history.jsonl"
-    with history_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(summary, sort_keys=True, default=str) + "\n")
-    for state_path in (sd / "latest.json", sd / f"state_{loop:04d}.json"):
-        if not state_path.exists():
-            continue
-        try:
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-            state["lean_gate_latest"] = summary
-            state["lean_gate_history"] = str(history_path)
-            state_path.write_text(json.dumps(state), encoding="utf-8")
-        except Exception:
-            pass
-
-
-def _run_loop_lean_gate(tag: str, loop: int, cfg: MiningConfig) -> Dict[str, Any]:
-    from . import mine_lean_gate
-
-    sd = state_dir(tag)
-    candidate_state = sd / f"state_{loop:04d}.json"
-    if not candidate_state.exists():
-        raise FileNotFoundError(f"mining state snapshot missing for LEAN gate: {candidate_state}")
-    run_id = f"loop_{loop:04d}"
-    result = mine_lean_gate.run_mine_lean_gate(
-        tag=tag,
-        n=int(getattr(cfg, "lean_gate_n", 30) or 30),
-        candidate_state=candidate_state,
-        run_id=run_id,
-        output=sd / "lean_gate" / run_id,
-        rank_tag=f"{tag}_lean_{run_id}",
-        venue=_effective_lean_gate_venue(cfg),
-        timeframe=cfg.timeframe,
-        data_venue=_effective_lean_gate_data_venue(cfg),
-        start=str(getattr(cfg, "lean_gate_start", "2025-12-01") or "2025-12-01"),
-        end=str(getattr(cfg, "lean_gate_end", "2026-04-12") or "2026-04-12"),
-        lean_bin=str(getattr(cfg, "lean_gate_bin", "lean") or "lean"),
-        lean_timeout=(
-            int(getattr(cfg, "lean_gate_timeout", 0))
-            if int(getattr(cfg, "lean_gate_timeout", 0) or 0) > 0
-            else None
-        ),
-        lean_data_root=(str(getattr(cfg, "lean_gate_data_root", "") or "") or None),
-        lean_required_status=str(getattr(cfg, "lean_gate_required_status", "ok") or "ok"),
-        min_final_equity=_cfg_float(cfg, "lean_gate_min_final_equity", 1.0),
-        max_drawdown_pct=_cfg_float(cfg, "lean_gate_max_drawdown_pct", 25.0),
-        min_trades=_cfg_int(cfg, "lean_gate_min_trades", 80),
-        force=bool(getattr(cfg, "lean_gate_force", True)),
-        rank_kwargs=_lean_gate_rank_kwargs(cfg),
-    )
-    _record_loop_lean_gate(tag, loop, result)
-    return dict(result)
-
-
 # ============================================================
 # LLM helper
 # ============================================================
@@ -1484,46 +1422,10 @@ def mine(cfg: MiningConfig, tag: str = "default", resume: bool = True) -> List[C
                    elapsed_min=round(elapsed, 2))
 
         should_checkpoint = loop % cfg.checkpoint_every == 0
-        should_lean_gate = _should_run_loop_lean_gate(cfg, loop)
-        if should_checkpoint or should_lean_gate:
+        if should_checkpoint:
             save_state(tag, loop, survivors, evaluated, cfg, rejection_summary=rejection_summary)
-        if should_lean_gate:
-            print(f"[lean-gate loop {loop:>3}/{cfg.rounds}] running LEAN gate...", flush=True)
-            try:
-                gate_result = _run_loop_lean_gate(tag, loop, cfg)
-            except Exception as exc:
-                gate_result = {
-                    "status": "failed",
-                    "reason": f"LEAN gate hook failed: {exc}",
-                    "violations": [f"LEAN gate hook failed: {exc}"],
-                    "artifacts": {},
-                }
-                _record_loop_lean_gate(tag, loop, gate_result)
-            status = str(gate_result.get("status") or "unknown")
-            comparison_status = str(gate_result.get("comparison_status") or "missing")
-            reason = str(gate_result.get("reason") or "")
-            print(
-                f"[lean-gate loop {loop:>3}/{cfg.rounds}] "
-                f"status={status} comparison={comparison_status} reason={reason[:220]}",
-                flush=True,
-            )
-            _hub_event(
-                hub,
-                "mining.lean_gate_completed",
-                tag=tag,
-                loop=loop,
-                status=status,
-                comparison_status=comparison_status,
-                reason=reason,
-                artifacts=gate_result.get("artifacts"),
-            )
-            if bool(getattr(cfg, "lean_gate_fail_fast", False)) and status != "passed":
-                raise RuntimeError(f"LEAN gate failed at loop {loop}: {reason or status}")
 
-    final_saved_in_loop = (
-        (int(cfg.rounds) % int(cfg.checkpoint_every) == 0)
-        or _should_run_loop_lean_gate(cfg, int(cfg.rounds))
-    )
+    final_saved_in_loop = int(cfg.rounds) % int(cfg.checkpoint_every) == 0
     if not final_saved_in_loop:
         save_state(tag, cfg.rounds, survivors, evaluated, cfg, rejection_summary=rejection_summary)
     _hub_event(hub, "mining.finished", tag=tag, rounds=cfg.rounds,

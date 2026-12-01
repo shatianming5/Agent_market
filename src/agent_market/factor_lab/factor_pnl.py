@@ -412,8 +412,7 @@ def _mining_window_inputs(panel: pd.DataFrame, candidates: Sequence[Any], cfg: A
                           ) -> Tuple[pd.DataFrame, pd.DataFrame, List[SelectedFactor], RiskConfig]:
     """Rows of ``panel`` strictly before ``end`` with the rank-export warm-up before ``start``, and mine's
     portfolio risk settings (``_lean_gate_rank_kwargs``)."""
-    kwargs = {k: v for k, v in _lean_gate_rank_kwargs(cfg).items() if k != "recompute_corr"}
-    risk_cfg = RiskConfig.from_profile(RISK_PROFILE_AGGRESSIVE, timeframe=cfg.timeframe, **kwargs)
+    risk_cfg = RiskConfig.from_profile(RISK_PROFILE_AGGRESSIVE, timeframe=cfg.timeframe, **_lean_gate_rank_kwargs(cfg))
     load_start, _ = _warmup_start_for_rank_signals(str(start), risk_cfg)
     dates = pd.to_datetime(panel["date"], utc=True)
     sub = panel.loc[(dates >= _coerce_utc_timestamp(load_start)) & (dates < _coerce_utc_timestamp(end))]

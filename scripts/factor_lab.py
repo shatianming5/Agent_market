@@ -30,7 +30,6 @@ from agent_market.factor_lab.cli.commands_strategy import (  # noqa: F401  (impo
     _apply_strategy_loop_formal_preset,
     cmd_strategy_loop_doctor,
 )
-from agent_market.factor_lab.cli.common import _default_lean_bin  # noqa: F401  (imported by tests)
 
 
 if __name__ == "__main__":

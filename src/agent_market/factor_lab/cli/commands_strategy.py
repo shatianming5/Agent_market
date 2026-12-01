@@ -15,11 +15,6 @@ def _apply_strategy_loop_formal_preset(args) -> None:
     args.validation_protocol = strategy_loop.VALIDATION_TRIPLE_HOLDOUT
     if getattr(args, "verify_policy", strategy_loop.VERIFY_NONE) != strategy_loop.VERIFY_ALL:
         args.verify_policy = strategy_loop.VERIFY_PARETO
-    if getattr(args, "lean_gate_mode", strategy_loop.LEAN_GATE_OFF) not in {
-        strategy_loop.LEAN_GATE_PARETO,
-        strategy_loop.LEAN_GATE_ALL,
-    }:
-        args.lean_gate_mode = strategy_loop.LEAN_GATE_FINAL
 
 
 def cmd_strategy_loop(args):
@@ -110,12 +105,6 @@ def cmd_strategy_loop(args):
         verify_policy=args.verify_policy,
         pareto_size_per_axis=args.pareto_size_per_axis,
         benchmark_suite=args.benchmark_suite,
-        lean_gate_mode=args.lean_gate_mode,
-        lean_bin=args.lean_bin,
-        lean_timeout=args.lean_timeout,
-        lean_required_status=args.lean_required_status,
-        lean_data_root=args.lean_data_root,
-        score_lean_weight=args.score_lean_weight,
     )
     print(json.dumps(result, indent=2, default=str))
 
@@ -146,11 +135,6 @@ def cmd_strategy_loop_eval(args):
         verify_policy=args.verify_policy,
         pareto_size_per_axis=args.pareto_size_per_axis,
         benchmark_suite=args.benchmark_suite,
-        lean_gate_mode=args.lean_gate_mode,
-        lean_bin=args.lean_bin,
-        lean_timeout=args.lean_timeout,
-        lean_required_status=args.lean_required_status,
-        lean_data_root=args.lean_data_root,
     )
     print(json.dumps(result, indent=2, default=str))
 

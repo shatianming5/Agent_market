@@ -2,7 +2,7 @@
 
 [返回主 README](../../../README.md)
 
-Factor Lab 是 crypto / Freqtrade 研究方向的统一 CLI，覆盖数据下载、特征合并、因子挖掘、验证、回测、rank portfolio、LEAN 桥接、RL、组合搜索和 Factor Hub。
+Factor Lab 是 crypto / Freqtrade 研究方向的统一 CLI，覆盖数据下载、特征合并、因子挖掘、验证、回测、rank portfolio、RL、组合搜索和 Factor Hub。
 
 ## 代码入口
 
@@ -25,9 +25,8 @@ Factor Lab 是 crypto / Freqtrade 研究方向的统一 CLI，覆盖数据下载
 | `lsr-ranking` | 分页拉取 LSR 异动榜并过滤小分母碎单与非加密/美股永续噪音 |
 | `consensus-brake` | 计算 KOL 大周期共识净敞口风控刹车（`RiskBrakeDecision`）及跨所资金费率套利扫描 |
 | `fmz-basket pull` / `build` / `backtest` | FMZ 策略 554997（山寨永续篮子）：按窗口拉原始数据、构建数据包和 FMZ 源码、跑 4 组 FMZ 云回测并算指标（见 [fmz_basket.md](fmz_basket.md)） |
-| `mine` | 默认：5 阶段 Agentic 因子挖掘 workflow（见下文）；`--legacy-loop`：旧的 IC / 组合 / LLM / LEAN gate 迭代循环 |
+| `mine` | 默认：5 阶段 Agentic 因子挖掘 workflow（见下文）；`--legacy-loop`：旧的 IC / 组合 / LLM 迭代循环 |
 | `mine-export` | 导出挖掘结果 Top-N；Agentic workflow 挖过的 tag（`mining/<tag>/workflow/` 存在）不写 `freqai_expressions_<tag>.json`，直接报错（该文件只由 `mine` 在 gate 全过后写），`--diverse` 写自己的 `_diverse` 文件，除非该文件名正好是另一个 Agentic tag 的 gated 导出 |
-| `mine-lean-gate` | 对挖掘候选做 LEAN gate |
 | `factor-report` | 生成 IC / turnover / decay 诊断 |
 | `exposure-report` | 因子收益 exposure attribution |
 | `cache` | 查看或清理 Factor Lab cache |
@@ -40,7 +39,6 @@ Factor Lab 是 crypto / Freqtrade 研究方向的统一 CLI，覆盖数据下载
 | `shadow-step` | 零实盘密钥 `dry_run=true` 影子盘单步推进（逐 K 线驱动 `ELRankPortfolioLeverageStrategy` 内存合并特征与实时求值） |
 | `shadow-reconcile` | 对比影子盘逐 K 线虚拟美元账本与全窗口批量 `factor-pnl` 回测预期净值，量化净值与仓位漂移 |
 | `rank-sweep` | 扫 top-k、gross-cap 等配置 |
-| `lean-export` / `lean-backtest` / `lean-compare` | 本地 LEAN 桥接验证 |
 | `strategy-loop*` | agentic rank/factor strategy loop |
 | `rl` | PPO / recurrent PPO / BC train/eval |
 | `combo` | 因子组合搜索 |
@@ -116,7 +114,7 @@ python scripts/factor_lab.py deploy describe
    | 两次权重变化之间 | 持有固定合约张数 | 每根 bar 按权益比例重算仓位 |
    | 运行条件 | 需要 `~/.config/fmz/mcp.json`（键 `mcp_url`、`secret_key`，只在调用时读取）和空闲回测槽（FMZ 一个账号同一时间只能跑一个回测，等不到就失败） | 无 |
 
-   `rank-backtest` 和 `mine-lean-gate` 仍是独立子命令，`--legacy-loop` 的 `--lean-gate-every` 钩子不变；它们不再是 `mine` 默认流程的一部分，`--portfolio-gate` 选项已删除。
+   `rank-backtest` 仍是独立子命令，不是 `mine` 默认流程的一部分；`--portfolio-gate` 选项已删除。
 
 全部通过才导出全部 `selected` 到 `user_data/freqai_expressions_<tag>.json`（含 hypothesis、orthogonality_claim、train / val / holdout IC、neutralized_ic、exposure_r2、turnover、family、sign_agree、origin，以及 REAL_TEST3 美元字段 `holdout_standalone_net_usd`、`holdout_marginal_net_usd`、`holdout_gross_usd`、`holdout_friction_usd`、`holdout_max_dd_usd`、`pnl_verdict`）、写 `gate_pass=True` 的 factor card（metrics 只含 TRAIN3 + VAL3 指标）并同步 Factor Hub；任一 gate 失败则只在本次 run 目录写诊断（`workflow/holdout_*.json`、`portfolio_gate.json`），不写 FactorMemory，`workflow_summary.json` 状态 `gate_failed`、以非 0 退出，不导出也不同步。两种情况都写 `workflow_summary.json` / `.md`，其中含 VAL3 / REAL_TEST3 美元账单摘要和 `val_pruned`；美元字段不进入 FactorMemory。
 

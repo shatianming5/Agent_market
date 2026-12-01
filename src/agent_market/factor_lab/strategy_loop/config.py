@@ -25,7 +25,6 @@ PHASE_PREPARE = "PREPARE"
 PHASE_CODE_GEN = "CODE_GEN"
 PHASE_SIGNAL_EXPORT = "SIGNAL_EXPORT"
 PHASE_BACKTEST = "BACKTEST"
-PHASE_LEAN_ANALYSIS = "LEAN_ANALYSIS"
 PHASE_EVALUATION = "EVALUATION"
 PHASE_ANALYSIS = "ANALYSIS"
 PHASE_COMPLETE = "COMPLETE"
@@ -35,7 +34,6 @@ PHASES = (
     PHASE_CODE_GEN,
     PHASE_SIGNAL_EXPORT,
     PHASE_BACKTEST,
-    PHASE_LEAN_ANALYSIS,
     PHASE_EVALUATION,
     PHASE_ANALYSIS,
     PHASE_COMPLETE,
@@ -77,11 +75,6 @@ VERIFY_ALL = "all"
 VERIFY_NONE = "none"
 VERIFY_POLICIES = {VERIFY_PARETO, VERIFY_BEST, VERIFY_ALL, VERIFY_NONE}
 
-LEAN_GATE_OFF = "off"
-LEAN_GATE_FINAL = "final"
-LEAN_GATE_PARETO = "pareto"
-LEAN_GATE_ALL = "all"
-LEAN_GATE_MODES = {LEAN_GATE_OFF, LEAN_GATE_FINAL, LEAN_GATE_PARETO, LEAN_GATE_ALL}
 
 VERIFICATION_PASSED = "passed"
 VERIFICATION_FAILED = "failed"
@@ -407,12 +400,6 @@ class StrategyLoopConfig:
     verify_policy: str = VERIFY_NONE
     pareto_size_per_axis: int = 3
     benchmark_suite: str = ""
-    lean_gate_mode: str = LEAN_GATE_OFF
-    lean_bin: str = "lean"
-    lean_timeout: Optional[int] = None
-    lean_required_status: str = "ok"
-    lean_data_root: str = ""
-    score_lean_weight: float = 0.7
 
     @classmethod
     def from_args(
@@ -454,12 +441,6 @@ class StrategyLoopConfig:
         verify_policy: Optional[str] = None,
         pareto_size_per_axis: int = 3,
         benchmark_suite: str = "",
-        lean_gate_mode: str = LEAN_GATE_OFF,
-        lean_bin: str = "lean",
-        lean_timeout: Optional[int] = None,
-        lean_required_status: str = "ok",
-        lean_data_root: Optional[str] = None,
-        score_lean_weight: float = 0.7,
     ) -> "StrategyLoopConfig":
         protocol = str(validation_protocol or VALIDATION_SINGLE).strip().lower()
         if protocol not in VALIDATION_PROTOCOLS:
@@ -504,12 +485,6 @@ class StrategyLoopConfig:
         futures_venues = set(getattr(rank_portfolio, "FUTURES_VENUES", {"okx"}))
         if venue_s not in futures_venues:
             raise ValueError(f"venue must be one of {sorted(futures_venues)}, got {venue!r}")
-        lean_mode = str(lean_gate_mode or LEAN_GATE_OFF).strip().lower()
-        if lean_mode not in LEAN_GATE_MODES:
-            raise ValueError(f"lean_gate_mode must be one of {sorted(LEAN_GATE_MODES)}, got {lean_gate_mode!r}")
-        lean_status = str(lean_required_status or "ok").strip().lower()
-        if not lean_status:
-            lean_status = "ok"
         lane_raw = str(evaluation_lane or "auto").strip().lower()
         if lane_raw not in {"", "auto", "1h"} and str(timeframe or "1h").strip().lower() == "1h":
             lane = normalize_lane(lane_raw)
@@ -561,12 +536,6 @@ class StrategyLoopConfig:
             verify_policy=verify,
             pareto_size_per_axis=max(1, int(pareto_size_per_axis)),
             benchmark_suite=str(benchmark_suite or "").strip(),
-            lean_gate_mode=lean_mode,
-            lean_bin=str(lean_bin or "lean"),
-            lean_timeout=None if lean_timeout is None else int(lean_timeout),
-            lean_required_status=lean_status,
-            lean_data_root=str(lean_data_root or ""),
-            score_lean_weight=float(score_lean_weight) if score_lean_weight is not None else 0.7,
         )
 
     @classmethod
@@ -598,10 +567,15 @@ class StrategyLoopState:
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "StrategyLoopState":
+        phase = str(payload.get("phase") or PHASE_PREPARE)
+        # A checkpoint from an older build can sit in a phase this build dropped. The dropped phase ran
+        # between BACKTEST and EVALUATION, so the run picks up at EVALUATION.
+        if phase not in PHASES:
+            phase = PHASE_EVALUATION
         return cls(
             run_id=str(payload.get("run_id") or ""),
             iteration=int(payload.get("iteration") or 1),
-            phase=str(payload.get("phase") or PHASE_PREPARE),
+            phase=phase,
             best_candidate=payload.get("best_candidate"),
             best_score=float(payload.get("best_score", float("-inf"))),
             score_history=list(payload.get("score_history") or []),

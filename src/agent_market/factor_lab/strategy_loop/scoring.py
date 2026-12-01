@@ -1,4 +1,4 @@
-"""Leaderboard rows, Pareto pool, candidate validation, backtest scoring, verification parsing and the Lean gate report.
+"""Leaderboard rows, Pareto pool, candidate validation, backtest scoring and verification parsing.
 
 Split out of the former strategy_loop.py; the strategy_loop package re-exports every name here.
 """
@@ -16,7 +16,7 @@ from agent_market import paths as repo_paths
 from .config import (
     BANNED_STRATEGY_IMPORTS, BEHAVIOR_DUPLICATE_STATUSES, CANDIDATE_FREQTRADE_STRATEGY,
     CANDIDATE_RANK_PROFILE, CANDIDATE_TYPES, DEFAULT_END, DEFAULT_START, FAILED_ITERATION_SCORE,
-    FIXED_FREQTRADE_STRATEGY, LEAN_GATE_OFF, PARETO_AXES, PARETO_MAX_TOTAL, RANK_PROFILE_KEYS,
+    FIXED_FREQTRADE_STRATEGY, PARETO_AXES, PARETO_MAX_TOTAL, RANK_PROFILE_KEYS,
     SCORE_COMPOSITE, SCORE_FREQTRADE, SCORE_RESEARCH, StrategyLoopConfig, VALIDATION_TRIPLE_HOLDOUT,
     VERIFICATION_FAILED, VERIFICATION_INCONCLUSIVE, VERIFICATION_PASSED, VERIFICATION_PENDING,
     VERIFICATION_STATUSES, _as_repo_meta, _coerce_finite_float, _coerce_int, _date_from_iso,
@@ -34,7 +34,6 @@ def _compact_leaderboard_row(row: Mapping[str, Any]) -> dict[str, Any]:
     metrics = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else {}
     research_metrics = row.get("research_metrics") if isinstance(row.get("research_metrics"), Mapping) else metrics
     freqtrade_metrics = row.get("freqtrade_metrics") if isinstance(row.get("freqtrade_metrics"), Mapping) else {}
-    lean_metrics = row.get("lean_metrics") if isinstance(row.get("lean_metrics"), Mapping) else {}
     score_components = row.get("score_components") if isinstance(row.get("score_components"), Mapping) else {}
     return {
         "iteration": row.get("iteration"),
@@ -52,9 +51,6 @@ def _compact_leaderboard_row(row: Mapping[str, Any]) -> dict[str, Any]:
                 "freqtrade_score",
                 "composite_score",
                 "selection_reason",
-                "lean_score",
-                "blended_score",
-                "score_lean_weight",
                 "regime_stability_score",
             )
             if key in score_components
@@ -84,15 +80,6 @@ def _compact_leaderboard_row(row: Mapping[str, Any]) -> dict[str, Any]:
             for key in ("ok", "profit_pct", "max_drawdown_pct", "trades", "profit_over_max_drawdown", "backtest_zip")
             if key in freqtrade_metrics
         },
-        "lean_gate_status": row.get("lean_gate_status"),
-        "lean_comparison_status": row.get("lean_comparison_status"),
-        "lean_metrics": {
-            key: lean_metrics.get(key)
-            for key in ("final_equity", "max_drawdown", "trades", "orders", "turnover", "max_gross", "fee_cost", "ending_open_positions")
-            if key in lean_metrics
-        },
-        "lean_score": row.get("lean_score"),
-        "lean_analysis_summary": row.get("lean_analysis_summary") or {},
         "violations": row.get("violations") or [],
         "window_metrics": {
             key: value
@@ -746,113 +733,6 @@ def score_strategy_loop_backtest(
     }
 
 
-def _score_lean_result(
-    lean_metrics: Mapping[str, Any],
-    lean_analysis: Optional[Mapping[str, Any]],
-    config: "StrategyLoopConfig",
-) -> float:
-    """Compute a score from LEAN backtest metrics and time-period analysis."""
-    total_return = float(lean_metrics.get("total_return") or 0.0)
-    profit_pct = total_return * 100.0
-    max_dd = float(lean_metrics.get("max_drawdown") or 0.0)
-    max_dd_pct = max_dd * 100.0
-    profit_over_dd = float(lean_metrics.get("profit_over_max_drawdown") or 0.0)
-    trades = float(lean_metrics.get("trades") or 0.0)
-
-    score = 0.0
-    score += profit_pct * 10.0
-    score -= max_dd_pct * 5.0
-    score += profit_over_dd * 1000.0
-    score += min(trades, 1000) * 0.05
-    if profit_pct > 0:
-        score += 1000.0
-    elif profit_pct < 0:
-        score -= 1000.0
-    if profit_pct >= float(getattr(config, "target_profit_pct", 25.0)):
-        score += 25.0
-
-    # Time-period adjustments from lean_analysis
-    if isinstance(lean_analysis, Mapping):
-        regime = lean_analysis.get("regime_segments") if isinstance(lean_analysis.get("regime_segments"), Mapping) else {}
-        dd_episodes = lean_analysis.get("drawdown_episodes") if isinstance(lean_analysis.get("drawdown_episodes"), list) else []
-        pair_contrib = lean_analysis.get("pair_contribution") if isinstance(lean_analysis.get("pair_contribution"), Mapping) else {}
-
-        consecutive_loss = int(regime.get("consecutive_loss_months") or 0)
-        if consecutive_loss >= 3:
-            score -= 500.0
-        worst_month_ret = float((regime.get("worst_month") or {}).get("return_pct") or 0.0)
-        if worst_month_ret < -20.0:
-            score -= 300.0
-        pos_pct = float(regime.get("positive_month_pct") or 0.0)
-        if pos_pct >= 60.0:
-            score += 500.0
-
-        herfindahl = pair_contrib.get("herfindahl_index")
-        if herfindahl is not None and float(herfindahl) > 0.5:
-            score -= 200.0
-
-        total_dd_depth = sum(abs(float(ep.get("depth_pct") or 0.0)) for ep in dd_episodes)
-        if total_dd_depth > 50.0:
-            score -= 500.0
-
-    return float(score)
-
-
-def apply_lean_score_blend(
-    evaluation: dict[str, Any],
-    config: "StrategyLoopConfig",
-) -> None:
-    """Blend LEAN score into evaluation in-place. Must be called after lean_gate is loaded."""
-    lean_gate = evaluation.get("lean_gate")
-    if not isinstance(lean_gate, Mapping):
-        # No LEAN data: penalize rank score to discourage LEAN-free candidates in leaderboard
-        rank_score = float(evaluation.get("score") or float("-inf"))
-        if math.isfinite(rank_score) and _lean_gate_active(config):
-            evaluation["score"] = rank_score * 0.5
-            (evaluation.setdefault("score_components", {}))["lean_penalty"] = "no_lean_data_0.5x"
-        return
-
-    lean_metrics = lean_gate.get("lean_metrics")
-    if not isinstance(lean_metrics, Mapping):
-        return
-
-    lean_analysis = evaluation.get("lean_analysis")
-    lean_score = _score_lean_result(lean_metrics, lean_analysis, config)
-    rank_score = float(evaluation.get("score") or 0.0)
-    w = float(getattr(config, "score_lean_weight", 0.7))
-    w = max(0.0, min(1.0, w))
-    blended = (1.0 - w) * rank_score + w * lean_score
-    evaluation["score"] = float(blended)
-    sc = evaluation.setdefault("score_components", {})
-    sc["lean_score"] = float(lean_score)
-    sc["rank_score_pre_blend"] = float(rank_score)
-    sc["blended_score"] = float(blended)
-    sc["score_lean_weight"] = float(w)
-
-
-def _lean_analysis_summary(lean_analysis: Optional[Any]) -> dict[str, Any]:
-    """Extract compact summary from lean_analysis dict for leaderboard rows."""
-    if not isinstance(lean_analysis, Mapping):
-        return {}
-    regime = lean_analysis.get("regime_segments") if isinstance(lean_analysis.get("regime_segments"), Mapping) else {}
-    dd_episodes = lean_analysis.get("drawdown_episodes") if isinstance(lean_analysis.get("drawdown_episodes"), list) else []
-    pair_contrib = lean_analysis.get("pair_contribution") if isinstance(lean_analysis.get("pair_contribution"), Mapping) else {}
-    worst_month = regime.get("worst_month") or {}
-    best_month = regime.get("best_month") or {}
-    top_dd = dd_episodes[0] if dd_episodes else {}
-    return {
-        "worst_month": {"period": worst_month.get("period"), "return_pct": worst_month.get("return_pct")},
-        "best_month": {"period": best_month.get("period"), "return_pct": best_month.get("return_pct")},
-        "consecutive_loss_months": regime.get("consecutive_loss_months"),
-        "positive_month_pct": regime.get("positive_month_pct"),
-        "max_drawdown_episode_pct": top_dd.get("depth_pct"),
-        "max_drawdown_recovery_days": top_dd.get("recovery_days"),
-        "herfindahl_index": pair_contrib.get("herfindahl_index"),
-        "top_winners": (pair_contrib.get("top_winners") or [])[:3],
-        "top_losers": (pair_contrib.get("top_losers") or [])[:3],
-    }
-
-
 def _leaderboard_row_from_evaluation(
     evaluation: Mapping[str, Any],
     run_id: str,
@@ -861,8 +741,6 @@ def _leaderboard_row_from_evaluation(
 ) -> dict[str, Any]:
     """Project an iteration evaluation into the canonical leaderboard row shape."""
     candidate = evaluation.get("candidate") if isinstance(evaluation.get("candidate"), Mapping) else {}
-    lean_gate = evaluation.get("lean_gate") if isinstance(evaluation.get("lean_gate"), Mapping) else {}
-    score_components = evaluation.get("score_components") if isinstance(evaluation.get("score_components"), Mapping) else {}
     return {
         "run_id": str(run_id),
         "iteration": evaluation.get("iteration") if iteration is None else iteration,
@@ -877,12 +755,6 @@ def _leaderboard_row_from_evaluation(
         "selected_metrics": evaluation.get("selected_metrics") or {},
         "research_metrics": evaluation.get("research_metrics") or evaluation.get("metrics"),
         "freqtrade_metrics": evaluation.get("freqtrade_metrics") or {},
-        "lean_gate_status": lean_gate.get("status") if isinstance(lean_gate, Mapping) else None,
-        "lean_comparison_status": lean_gate.get("comparison_status") if isinstance(lean_gate, Mapping) else None,
-        "lean_metrics": lean_gate.get("lean_metrics") if isinstance(lean_gate, Mapping) else {},
-        "lean_gate": evaluation.get("lean_gate"),
-        "lean_score": score_components.get("lean_score") if isinstance(score_components, Mapping) else None,
-        "lean_analysis_summary": _lean_analysis_summary(evaluation.get("lean_analysis")),
         "window_metrics": evaluation.get("window_metrics") or {},
         "verification_status": evaluation.get("verification_status") or VERIFICATION_PENDING,
         "promotion_eligible": evaluation.get("promotion_eligible"),
@@ -1230,169 +1102,3 @@ def combine_verification_status(results: Mapping[str, Any]) -> str:
 
 def _is_full_holdout(config: StrategyLoopConfig) -> bool:
     return config.start <= DEFAULT_START and config.end >= DEFAULT_END
-
-
-def _lean_gate_active(config: StrategyLoopConfig) -> bool:
-    return str(config.lean_gate_mode or LEAN_GATE_OFF).lower() != LEAN_GATE_OFF
-
-
-def _lean_required_statuses(config: StrategyLoopConfig) -> set[str]:
-    raw = str(config.lean_required_status or "ok").strip().lower()
-    if raw in {"*", "any", "all"}:
-        return {"ok", "partial", "drift"}
-    statuses = {item.strip().lower() for item in raw.split(",") if item.strip()}
-    result = statuses or {"ok"}
-    # Historical LEAN comparisons may be partial when order-level research
-    # stats are unavailable; treat partial as equivalent to ok unless caller
-    # explicitly excluded it.
-    if "ok" in result:
-        result = result | {"partial"}
-    return result
-
-
-def _lean_gate_status(evaluation: Mapping[str, Any]) -> str:
-    gate = evaluation.get("lean_gate") if isinstance(evaluation.get("lean_gate"), Mapping) else {}
-    return str(gate.get("status") or "").strip().lower()
-
-
-def _lean_gate_passed(evaluation: Mapping[str, Any]) -> bool:
-    return _lean_gate_status(evaluation) == VERIFICATION_PASSED
-
-
-def _optional_float(value: Any) -> Optional[float]:
-    if value is None:
-        return None
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
-
-
-def _expected_ending_open_positions(lean_project: Path) -> dict[str, Any]:
-    signals_path = lean_project / "data" / "signals.csv"
-    if not signals_path.exists():
-        return {
-            "expected": None,
-            "reason": f"signals.csv missing: {_as_repo_meta(signals_path)}",
-        }
-    with signals_path.open("r", encoding="utf-8-sig", newline="") as fh:
-        rows = list(csv.DictReader(fh))
-    if not rows:
-        return {"expected": 0, "latest_time": None, "nonzero_symbols": [], "terminal_time": None}
-    times = sorted({str(row.get("time") or "") for row in rows if str(row.get("time") or "")})
-    if len(times) < 2:
-        return {"expected": 0, "latest_time": None, "nonzero_symbols": [], "terminal_time": times[-1] if times else None}
-    terminal_time = times[-1]
-    latest_time = times[-2]
-    latest_rows = [row for row in rows if str(row.get("time") or "") == latest_time]
-    symbols = [
-        str(row.get("symbol") or row.get("pair") or "")
-        for row in latest_rows
-        if abs(_optional_float(row.get("lean_target_weight")) or 0.0) > 1e-12
-    ]
-    return {
-        "expected": len(symbols),
-        "latest_time": latest_time,
-        "terminal_time": terminal_time,
-        "nonzero_symbols": sorted(symbols),
-    }
-
-
-def _evaluate_lean_gate_report(
-    report: Mapping[str, Any],
-    config: StrategyLoopConfig,
-    *,
-    gates: Mapping[str, Any],
-    expected_positions: Mapping[str, Any],
-) -> dict[str, Any]:
-    violations: list[str] = []
-    checks: dict[str, Any] = {}
-    allowed_statuses = _lean_required_statuses(config)
-    comparison_status = str(report.get("status") or "").strip().lower()
-    if not comparison_status:
-        violations.append("LEAN comparison status missing")
-    elif comparison_status not in allowed_statuses:
-        violations.append(
-            f"LEAN comparison status={comparison_status!r} not in required statuses {sorted(allowed_statuses)}"
-        )
-
-    metrics = report.get("metrics") if isinstance(report.get("metrics"), Mapping) else {}
-    for field in ("trades",):
-        item = metrics.get(field) if isinstance(metrics.get(field), Mapping) else {}
-        status = str(item.get("status") or "").strip().lower()
-        checks[f"{field}_comparison"] = dict(item) if isinstance(item, Mapping) else {}
-        if not item or status == "missing":
-            violations.append(f"LEAN comparison metric missing: {field}")
-        elif status == "drift" and "drift" not in allowed_statuses:
-            violations.append(f"LEAN comparison metric drift: {field}")
-    for field in ("orders", "turnover", "final_equity", "max_drawdown"):
-        item = metrics.get(field) if isinstance(metrics.get(field), Mapping) else {}
-        checks[f"{field}_comparison"] = dict(item) if isinstance(item, Mapping) else {}
-
-    lean = report.get("lean") if isinstance(report.get("lean"), Mapping) else {}
-    research = report.get("research") if isinstance(report.get("research"), Mapping) else {}
-    final_equity = _optional_float(lean.get("final_equity"))
-    max_drawdown_limit = float(config.max_drawdown_pct) / 100.0
-    checks["final_equity"] = {"value": final_equity, "informational": True}
-    checks["max_drawdown"] = {"value": _optional_float(lean.get("max_drawdown")), "max": max_drawdown_limit, "informational": True}
-    if final_equity is None:
-        violations.append("LEAN final_equity missing")
-
-    trades = _optional_float(lean.get("trades"))
-    min_trades = int(gates.get("min_trades", config.min_trades))
-    checks["trades"] = {"value": trades, "min": min_trades}
-    if trades is None:
-        violations.append("LEAN trades missing")
-    elif trades < min_trades:
-        violations.append(f"LEAN trades={trades:.6g} < {min_trades}")
-
-    orders = _optional_float(lean.get("orders"))
-    turnover = _optional_float(lean.get("turnover"))
-    max_gross = _optional_float(lean.get("max_gross"))
-    fee_cost = _optional_float(lean.get("fee_cost"))
-    research_max_gross = _optional_float(research.get("max_gross"))
-    orders_comparison = metrics.get("orders") if isinstance(metrics.get("orders"), Mapping) else {}
-    turnover_comparison = metrics.get("turnover") if isinstance(metrics.get("turnover"), Mapping) else {}
-    checks["orders"] = {"value": orders, "comparison_threshold": orders_comparison.get("threshold")}
-    checks["turnover"] = {"value": turnover, "comparison_threshold": turnover_comparison.get("threshold")}
-    checks["max_gross"] = {"value": max_gross, "research": research_max_gross, "max_rel_drift": 0.10}
-    checks["fee_cost"] = {"value": fee_cost, "min": 0.0}
-    if orders is None:
-        violations.append("LEAN orders missing")
-    if turnover is None:
-        violations.append("LEAN turnover missing")
-    if max_gross is None:
-        violations.append("LEAN max_gross missing")
-    elif research_max_gross is not None and max_gross > research_max_gross * 1.10 + 1e-12:
-        violations.append(
-            f"LEAN max_gross={max_gross:.6g} > research max_gross {research_max_gross:.6g} by more than 10%"
-        )
-    if fee_cost is None:
-        violations.append("LEAN fee_cost missing")
-    elif fee_cost < 0.0:
-        violations.append(f"LEAN fee_cost={fee_cost:.6g} < 0")
-
-    expected_open = expected_positions.get("expected")
-    actual_open = _optional_float(lean.get("ending_open_positions"))
-    checks["ending_open_positions"] = {
-        "value": actual_open,
-        "expected": expected_open,
-        "latest_time": expected_positions.get("latest_time"),
-        "terminal_time": expected_positions.get("terminal_time"),
-        "nonzero_symbols": expected_positions.get("nonzero_symbols") or [],
-    }
-    if expected_open is None:
-        violations.append(str(expected_positions.get("reason") or "expected ending open positions unavailable"))
-    elif actual_open is None:
-        violations.append("LEAN ending_open_positions missing")
-    elif actual_open > float(expected_open) + 1e-9:
-        violations.append(f"LEAN ending_open_positions={actual_open:.6g} > expected {expected_open}")
-
-    return {
-        "status": VERIFICATION_FAILED if violations else VERIFICATION_PASSED,
-        "comparison_status": comparison_status,
-        "required_statuses": sorted(allowed_statuses),
-        "violations": violations,
-        "checks": checks,
-    }

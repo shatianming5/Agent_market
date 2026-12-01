@@ -21,7 +21,7 @@ from .artifacts import (
     _artifact_ref,
 )
 from .scoring import (
-    _is_full_holdout, _lean_gate_active, _lean_gate_passed, _lean_gate_status, _safe_relative_path,
+    _is_full_holdout, _safe_relative_path,
 )
 
 
@@ -45,18 +45,12 @@ def promote_candidate(
         reason = f"{config.validation_protocol} promotion requires final blind evaluation"
     elif str(evaluation.get("verification_status") or VERIFICATION_PASSED).lower() != VERIFICATION_PASSED:
         reason = f"verification_status={evaluation.get('verification_status')} blocks promotion"
-    elif evaluation.get("promotion_eligible") is False and _lean_gate_active(config) and not _lean_gate_passed(evaluation):
-        status = _lean_gate_status(evaluation) or "missing"
-        reason = f"lean_gate_status={status} blocks promotion"
     elif evaluation.get("promotion_eligible") is False:
         reason = "promotion_eligible=false"
     elif not _is_full_holdout(config):
         reason = f"not full holdout ({config.start} to {config.end}); formal promotion skipped"
     elif config.promote_policy == PROMOTE_FINAL and not final:
         reason = "promotion deferred until run completion by promote_policy=final"
-    elif _lean_gate_active(config) and not _lean_gate_passed(evaluation):
-        status = _lean_gate_status(evaluation) or "missing"
-        reason = f"lean_gate_status={status} blocks promotion"
     elif config.validation_protocol != VALIDATION_SINGLE and not (
         config.benchmark_suite
         and isinstance(evaluation.get("benchmark"), Mapping)
@@ -194,25 +188,6 @@ def render_agent_prompt(context_path: Path, *, candidate_type: str = "auto") -> 
 
 Read `context/prepare.json` first. Use these sections before proposing changes:
 
-**LEAN P&L is the primary signal. Always read these LEAN sections FIRST:**
-- `previous_iteration["lean_analysis.md"]`: LLM-generated analysis of the previous LEAN backtest —
-  headline P&L, monthly stability, drawdown episodes, pair contributions, and rank vs LEAN divergence.
-  This is the most important context for your next candidate.
-- `previous_iteration["lean_analysis.json"]`: structured LEAN time-period metrics — monthly_returns,
-  drawdown_episodes (top-3), pair_contribution (per-symbol P&L and herfindahl index), regime_segments.
-- `loop_memory.lean_metrics_history`: last 8 iterations' LEAN scores, worst/best month, deepest
-  drawdown, and consecutive-loss-month count. Identify patterns before proposing changes.
-- `loop_memory.best_lean_candidate`: the iteration with the highest LEAN score so far.
-- `previous_iteration["evaluation.json"].score_components.lean_score`: LEAN's contribution to the blended score.
-- `previous_iteration["evaluation.json"].score_components.blended_score`: final score (0.7 LEAN + 0.3 rank).
-
-**Score formula (DO NOT optimize for rank alone):**
-The score is a weighted blend: `0.7 × lean_score + 0.3 × rank_score`.
-LEAN score bonuses/penalties: monthly win rate ≥60% → +500; consecutive loss months ≥3 → -500;
-worst monthly return < -20% → -300; pair concentration (herfindahl) > 0.5 → -200;
-top-3 drawdown total depth > 50% → -500. Focus on monthly stability and balanced pair exposure.
-
-**Then read these for search discipline:**
 - `objective`: hard gates and target metric.
 - `optimized_baseline`: expected reference, frozen candidate state,
   no-correlation-recompute setting, and the filters that must be preserved unless you are ablating one.
@@ -271,10 +246,6 @@ Search discipline:
 - In composite scoring, research is the Stage A risk gate and fixed Freqtrade metrics are the primary
   ranking target. The hard goal is to improve fixed Freqtrade profit/drawdown while preserving research
   and Freqtrade `min_trades`, zero research liquidations, and max drawdown limits.
-- **LEAN-guided changes**: if `lean_analysis.md` shows consecutive loss months, reduce leverage or tighten
-  entry filters. If it shows high pair concentration (herfindahl > 0.5), expand top_k or diversify
-  universe. If rank vs LEAN divergence is high, reduce rank-only signals that don't hold in execution.
-  If the worst monthly return < -20%, add ATR/momentum filters to reduce tail exposure.
 
 Candidate schema:
 ```json

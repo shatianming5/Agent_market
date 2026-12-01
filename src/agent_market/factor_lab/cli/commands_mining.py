@@ -1,9 +1,9 @@
-"""factor_lab CLI handlers: mine, mine-export, mine-lean-gate, rank-export/backtest/sweep, lean-*."""
+"""factor_lab CLI handlers: mine, mine-export, rank-export/backtest/sweep, factor-pnl."""
 from __future__ import annotations
 
 import json
 
-from agent_market.factor_lab import mining, rank_portfolio, lean_bridge, mine_lean_gate
+from agent_market.factor_lab import mining, rank_portfolio
 from agent_market.factor_lab.timeframes import bps_to_rate, normalize_lane, parse_label_horizons, primary_label_horizon
 
 
@@ -109,18 +109,7 @@ def cmd_mine(args):
         llm_min_feature_rows=args.llm_min_feature_rows,
         cache_dir=args.cache_dir,
         no_cache=args.no_cache,
-        lean_gate_every=args.lean_gate_every,
-        lean_gate_fail_fast=args.lean_gate_fail_fast,
-        lean_gate_force=not args.lean_gate_no_force,
-        lean_gate_n=args.lean_gate_n,
         lean_gate_venue=args.lean_gate_venue,
-        lean_gate_data_venue=args.lean_gate_data_venue,
-        lean_gate_start=args.lean_gate_start,
-        lean_gate_end=args.lean_gate_end,
-        lean_gate_bin=args.lean_gate_bin,
-        lean_gate_timeout=args.lean_gate_timeout,
-        lean_gate_data_root=args.lean_gate_data_root,
-        lean_gate_required_status=args.lean_gate_required_status,
         lean_gate_min_final_equity=args.lean_gate_min_final_equity,
         lean_gate_max_drawdown_pct=args.lean_gate_max_drawdown_pct,
         lean_gate_min_trades=args.lean_gate_min_trades,
@@ -137,7 +126,6 @@ def cmd_mine(args):
         lean_gate_rebalance_minutes=args.lean_gate_rebalance_minutes,
         lean_gate_risk_per_trade=args.lean_gate_risk_per_trade,
         lean_gate_leverage_cap=args.lean_gate_leverage_cap,
-        lean_gate_recompute_corr=args.lean_gate_recompute_corr,
         workflow_mode=not args.legacy_loop,
         agent=args.agent,
         agent_model=args.model,
@@ -196,85 +184,6 @@ def cmd_mine_export(args):
     if args.diverse:
         from agent_market.factor_lab.paths import USER_DATA
         print(f"Wrote {USER_DATA / f'factor_diversity_report_{args.tag}.json'}")
-
-
-def _rank_gate_kwargs_from_args(args):
-    return {
-        "top_k": args.top_k,
-        "gross_cap": args.gross_cap,
-        "net_cap": args.net_cap,
-        "single_pair_cap": args.single_pair_cap,
-        "risk_profile": args.risk_profile,
-        "side_mode": args.side_mode,
-        "min_abs_score_z": args.score_threshold,
-        "hold_score_threshold": args.hold_score_threshold,
-        "hold_buffer_k": args.hold_buffer_k,
-        "stop_mode": args.stop_mode,
-        "rebalance_hours": args.rebalance_hours,
-        "rebalance_minutes": args.rebalance_minutes,
-        "risk_per_trade": args.risk_per_trade,
-        "leverage_cap": args.leverage_cap,
-        "edge_mode": args.edge_mode,
-        "edge_lookback_hours": args.edge_lookback_hours,
-        "edge_min_periods": args.edge_min_periods,
-        "edge_deadband": args.edge_deadband,
-        "pair_edge_leverage": args.pair_edge_leverage,
-        "pair_edge_deadband": args.pair_edge_deadband,
-        "pair_edge_strong_ic": args.pair_edge_strong_ic,
-        "pair_edge_very_strong_ic": args.pair_edge_very_strong_ic,
-        "pair_edge_weak_cap": args.pair_edge_weak_cap,
-        "pair_edge_min_entry_ic": args.pair_edge_min_entry_ic,
-        "pair_edge_min_hold_ic": args.pair_edge_min_hold_ic,
-        "regime_mode": args.regime_mode,
-        "regime_min_edge_ic": args.regime_min_edge_ic,
-        "regime_min_pair_edge_ic": args.regime_min_pair_edge_ic,
-        "regime_min_pair_count": args.regime_min_pair_count,
-        "regime_short_max_market_mom_24h": args.regime_short_max_market_mom_24h,
-        "regime_short_max_market_mom_72h": args.regime_short_max_market_mom_72h,
-        "regime_max_market_atr_pct": args.regime_max_market_atr_pct,
-        "short_max_mom_24h": args.short_max_mom_24h,
-        "short_max_mom_72h": args.short_max_mom_72h,
-        "long_min_mom_24h": args.long_min_mom_24h,
-        "max_entry_atr_pct": args.max_entry_atr_pct,
-        "short_max_market_mom_24h": args.short_max_market_mom_24h,
-        "short_max_market_mom_72h": args.short_max_market_mom_72h,
-        "short_max_market_ma_gap": args.short_max_market_ma_gap,
-        "short_exit_mom_24h": args.short_exit_mom_24h,
-        "short_exit_mom_72h": args.short_exit_mom_72h,
-        "short_exit_market_mom_24h": args.short_exit_market_mom_24h,
-        "short_exit_market_ma_gap": args.short_exit_market_ma_gap,
-        "exclude_pairs": args.exclude_pairs,
-        "recompute_corr": not args.no_corr_recompute,
-    }
-
-
-def cmd_mine_lean_gate(args):
-    result = mine_lean_gate.run_mine_lean_gate(
-        tag=args.tag,
-        n=args.n,
-        candidate_state=args.candidate_state,
-        run_id=args.run_id,
-        output=args.output,
-        rank_tag=args.rank_tag,
-        venue=args.venue,
-        timeframe=args.timeframe,
-        data_venue=args.data_venue,
-        pairs=args.pairs,
-        start=args.start,
-        end=args.end,
-        lean_bin=args.lean_bin,
-        lean_timeout=args.lean_timeout,
-        lean_data_root=args.lean_data_root,
-        lean_required_status=args.lean_required_status,
-        min_final_equity=args.min_final_equity,
-        max_drawdown_pct=args.max_drawdown_pct,
-        min_trades=args.min_trades,
-        force=args.force,
-        rank_kwargs=_rank_gate_kwargs_from_args(args),
-    )
-    print(json.dumps(result, indent=2, default=str))
-    if result.get("status") != mine_lean_gate.STATUS_PASSED and not args.no_fail_on_reject:
-        raise SystemExit(2)
 
 
 def cmd_rank_export(args):
@@ -420,35 +329,6 @@ def cmd_factor_pnl(args):
         print(f"{r['name']:<6} {r['standalone_net_pnl_usd']:>15,.2f} {r['marginal_net_usd']:>13,.2f}  "
               f"{r['pnl_verdict']:<11}  {r['expression'][:60]}")
     print(f"-> {report['output']}")
-
-def cmd_lean_export(args):
-    manifest = lean_bridge.export_project(
-        rank_artifact=args.rank_artifact,
-        output=args.output,
-        timeframe=args.timeframe,
-        data_root=args.data_root,
-    )
-    print(json.dumps(manifest, indent=2, default=str))
-
-
-def cmd_lean_backtest(args):
-    result = lean_bridge.run_lean_backtest(
-        lean_project=args.lean_project,
-        lean_bin=args.lean_bin,
-        timeout=args.timeout,
-    )
-    print(json.dumps(result, indent=2, default=str))
-
-
-def cmd_lean_compare(args):
-    report = lean_bridge.compare_results(
-        rank_artifact=args.rank_artifact,
-        lean_result=args.lean_result,
-        output=args.output,
-        timeframe=args.timeframe,
-    )
-    print(json.dumps(report, indent=2, default=str))
-
 
 def cmd_rank_sweep(args):
     gross_caps = [float(x) for x in str(args.gross_caps).split(",") if str(x).strip()]
