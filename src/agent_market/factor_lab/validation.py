@@ -159,6 +159,7 @@ def validate_panel(
         "sign_flipping": flipping,
         "mean_abs_ic": float(np.mean(factor_ics)) if factor_ics else 0,
         "random_mean_ic": float(np.mean(rnd_ics)) if rnd_ics else 0,
+        "n_random_valid": len(rnd_ics),  # random expressions that produced a usable IC
         "ic_lift_vs_random": float(np.mean(factor_ics) / (np.mean(rnd_ics) + 1e-9)) if rnd_ics and factor_ics else 0,
         "per_factor": per_factor,
         "periods": PERIODS,

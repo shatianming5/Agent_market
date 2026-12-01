@@ -720,3 +720,18 @@ def test_mine_export_refuses_the_gated_path_for_an_agentic_tag(
     with pytest.raises(Stop):  # --diverse writes another file: not refused, it goes on to load data
         mining.export_top("unit", diverse=True)
 
+
+def test_holdout_lift_check_fails_when_no_random_expression_evaluates(env: dict, market: dict) -> None:
+    cfg = _cfg(market)
+    workflow._prepare_config(cfg)  # noqa: SLF001
+    big, _ = mining.build_big(timeframe="4h", label_bars=3, data_dir=cfg.data_dir, data_venue="okx",
+                              pairs=cfg.pairs, cache_dir=cfg.cache_dir)
+    good = mining.CandidateRecord(expression=GOOD, origin="unit", raw_ic=0.3, oos_ic=0.3)
+
+    # Every random expression uses an unknown column, so none evaluates and there is no baseline to beat.
+    report = holdout_audit.audit_factors(big, [good], cfg, out_dir=env["tmp"], base_feats=["missing_col"])
+
+    row = report["factors"][0]
+    assert row["holdout_ic"] > 0.1 and row["ic_lift_vs_random"] == 0.0
+    assert row["failed_checks"] == ["random_lift"] and report["status"] == "failed"
+    assert json.loads((env["tmp"] / "holdout_validation.json").read_text())["n_random_valid"] == 0
