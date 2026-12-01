@@ -185,14 +185,16 @@ def _prune_vampires(panel: Any, selected: List[CandidateRecord], cfg: MiningConf
     return kept, report
 
 
-LOOK_THRESHOLDS = ("holdout_min_pass_rate", "holdout_min_lift", "pure_residual_exposure_r2_gate",
-                   "lean_gate_min_final_equity", "lean_gate_max_drawdown_pct", "lean_gate_min_trades")
+# With the frozen selection, what decides the REAL_TEST3 verdict: every `holdout_*` (audit) and `lean_gate_*`
+# (portfolio gate) setting, plus these: the data both are computed on and the gate's cost and sizing inputs.
+LOOK_FIELDS = ("pure_residual_exposure_r2_gate", "timeframe", "data_venue", "pairs", "label_period", "label_mode",
+               "fee_rate", "slippage", "capital_usd", "min_notional_usd")
 
 
 def _record_holdout_look(tag: str, cfg: MiningConfig, selected: Sequence[CandidateRecord]) -> Dict[str, Any]:
     """Append this run's look at REAL_TEST3 to the cross-tag ledger. Call it before any REAL_TEST3 row is read.
 
-    ``look`` is how many distinct selection + threshold fingerprints are recorded for this window, this run
+    ``look`` is how many distinct selection + settings fingerprints are recorded for this window, this run
     included; ``rows`` is every recorded holdout run on it. It only counts: nothing is refused.
     """
     def sign(x: float) -> int:
@@ -205,7 +207,8 @@ def _record_holdout_look(tag: str, cfg: MiningConfig, selected: Sequence[Candida
         "fingerprint": stable_hash({
             # The three search-period IC signs fix every direction rule the audit and the gate apply.
             "selection": [[c.expression, sign(c.raw_ic), sign(c.neutralized_ic), sign(c.oos_ic)] for c in selected],
-            "thresholds": {k: getattr(cfg, k) for k in LOOK_THRESHOLDS},
+            "config": {k: v for k, v in asdict(cfg).items()
+                       if k.startswith(("holdout_", "lean_gate_")) or k in LOOK_FIELDS},
         }),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -248,7 +251,7 @@ def _summary_md(summary: Mapping[str, Any]) -> str:
              f"- portfolio gate ({summary['portfolio_gate_mode']}): {summary['portfolio_gate_status']}"]
     if summary.get("holdout_look"):
         look = summary["holdout_look"]
-        lines.append(f"- REAL_TEST3 look: selection + threshold set #{look['look']} tried on this window, "
+        lines.append(f"- REAL_TEST3 look: selection + settings set #{look['look']} tried on this window, "
                      f"{look['rows']} holdout run(s) recorded in `{look['ledger']}`")
     if summary.get("failed_gates"):
         lines.append(f"- failed gates: {', '.join(summary['failed_gates'])}")
@@ -293,8 +296,9 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         "allowed_columns": sorted(set(base_cols) | {"open", "high", "low", "close", "volume"}),
         "feature_stats": feature_stats, "usable_features": usable,
     }
-    # A resumed run keeps the loops an earlier agent wrote, so one unsandboxed agent marks the whole result.
-    earlier = json.loads((wdir / "prepare.json").read_text(encoding="utf-8")) if resume and (wdir / "prepare.json").exists() else {}
+    # Loops an earlier agent wrote stay in the run directory and a later resume reuses them, also after a
+    # --no-resume run that stopped early, so one unsandboxed agent marks every later result of this tag.
+    earlier = json.loads((wdir / "prepare.json").read_text(encoding="utf-8")) if (wdir / "prepare.json").exists() else {}
     sandboxed = (agent not in agent_miner.UNSANDBOXED_AGENTS and earlier.get("agent") not in agent_miner.UNSANDBOXED_AGENTS
                  and earlier.get("agent_sandboxed", True))
     _write_json(wdir / "prepare.json", {"tag": tag, "agent": agent, "agent_sandboxed": sandboxed, "pairs": pairs,

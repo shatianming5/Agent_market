@@ -203,7 +203,7 @@ open, high, low, close, volume, {feats}
 ## Current elite pool (do not resubmit near-duplicates)
 {elites}
 
-## Validated factors from memory
+## Factors selected by earlier runs (from memory)
 {cards}
 
 ## Avoid these (failed before)

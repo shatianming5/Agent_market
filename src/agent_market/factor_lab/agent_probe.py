@@ -256,9 +256,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("agent_probe: pass at least one --expr or --candidates-file", file=sys.stderr)
         return 2
     ctx_path = Path(args.context).resolve()
-    context = json.loads(ctx_path.read_text(encoding="utf-8"))
     # <run>/iterations/loop_XXXX/context/prepare.json -> the panel the prepare stage wrote for <run>.
-    panel_path = run_panel_path(ctx_path.parent.parent.parent.parent)
+    run_root = ctx_path.parent.parent.parent.parent
+    panel_path = run_panel_path(run_root)
+    # The agent is started inside its own run (cwd = its loop or repair directory) and its Bash whitelist has no
+    # `cd`, so the working directory says which run is asking. Another run's panel can cover this run's REAL_TEST3.
+    if not Path.cwd().resolve().is_relative_to(run_root / "iterations"):
+        print(f"agent_probe: refusing --context {ctx_path}: the probe only serves the run it is started in, and "
+              f"the working directory {Path.cwd()} is not under {run_root / 'iterations'}", file=sys.stderr)
+        return 2
+    context = json.loads(ctx_path.read_text(encoding="utf-8"))
     named = context.get("panel_path")
     if not panel_path.is_file() or (named is not None and Path(str(named)).resolve() != panel_path):
         print(f"agent_probe: refusing --context {ctx_path}: the probe only reads the pre-holdout panel of the run "

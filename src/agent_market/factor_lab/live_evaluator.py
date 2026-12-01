@@ -152,7 +152,10 @@ def load_live_selected_factors(
             raise ValueError(f"no valid factors in {sf_path}")
         return factors, {"source": str(sf_path), "mode": "selected_factors_file", "count": len(factors)}
 
-    if expressions_file is None and tag:
+    # Agentic tag: only its gated export is servable. Checkpoint survivors never passed a gate, and neither did a
+    # `rank-export` / `rank-backtest` selection, which is drawn from them.
+    agentic = bool(tag) and (mining.LAB_STATE / "mining" / str(tag) / "workflow").is_dir()
+    if expressions_file is None and tag and not agentic:
         sf_candidate = repo_paths.artifacts_root() / "rank_portfolio" / str(tag) / "selected_factors.json"
         if sf_candidate.exists():
             payload = json.loads(sf_candidate.read_text(encoding="utf-8-sig"))
@@ -172,8 +175,7 @@ def load_live_selected_factors(
                 expr_path = cand
                 break
         if expr_path is None:
-            if (mining.LAB_STATE / "mining" / str(tag) / "workflow").is_dir():
-                # Agentic tag: only its gated export is servable. Checkpoint survivors never passed a gate.
+            if agentic:
                 raise FileNotFoundError(
                     f"tag `{tag}` was mined by the agentic workflow and has no gated export: its latest `mine` run "
                     "failed a gate, was interrupted, or is still running")

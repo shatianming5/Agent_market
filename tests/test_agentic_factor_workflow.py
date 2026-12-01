@@ -216,16 +216,22 @@ def test_agent_probe_refuses_a_panel_the_prepare_stage_did_not_write(env: dict, 
     elsewhere.parent.mkdir()
     elsewhere.write_text(forged.read_text(encoding="utf-8"), encoding="utf-8")
 
-    def probe(path: Path) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, "-m", "agent_market.factor_lab.agent_probe", "--context", str(path),
-                               "--expr", GOOD], capture_output=True, text=True, cwd=env["tmp"])
+    loop = ctx.parent.parent  # where the workflow starts the agent
+    (loop / "repair").mkdir()
+    other = env["tmp"] / "other_run" / "iterations" / "loop_0001"  # an agent of another run, whose REAL_TEST3
+    other.mkdir(parents=True)                                      # this run's pre-holdout panel may cover
 
-    for path in (forged, elsewhere):
-        proc = probe(path)
-        assert proc.returncode == 2 and "refusing" in proc.stderr and not proc.stdout, path
-    ok = probe(ctx)
-    assert ok.returncode == 0, ok.stderr
-    assert pd.Timestamp(json.loads(ok.stdout)["panel_max_date"]) < pd.Timestamp(cfg.real_test3[0], tz="UTC")
+    def probe(path: Path, cwd: Path = loop) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-m", "agent_market.factor_lab.agent_probe", "--context", str(path),
+                               "--expr", GOOD], capture_output=True, text=True, cwd=cwd)
+
+    for path, cwd in ((forged, loop), (elsewhere, loop), (ctx, other), (ctx, env["tmp"])):
+        proc = probe(path, cwd)
+        assert proc.returncode == 2 and "refusing" in proc.stderr and not proc.stdout, (path, cwd)
+    for cwd in (loop, loop / "repair"):
+        ok = probe(ctx, cwd)
+        assert ok.returncode == 0, ok.stderr
+        assert pd.Timestamp(json.loads(ok.stdout)["panel_max_date"]) < pd.Timestamp(cfg.real_test3[0], tz="UTC")
 
 
 def test_agent_probe_cli_scores_on_pre_holdout_panel_only(env: dict, market: dict) -> None:
@@ -233,7 +239,7 @@ def test_agent_probe_cli_scores_on_pre_holdout_panel_only(env: dict, market: dic
     proc = subprocess.run(
         [sys.executable, "-m", "agent_market.factor_lab.agent_probe", "--context", str(ctx),
          "--expr", GOOD, "--expr", BAD, "--expr", "missing_col + 1"],
-        capture_output=True, text=True, check=True, cwd=env["tmp"],
+        capture_output=True, text=True, check=True, cwd=ctx.parent.parent,
     )
     payload = json.loads(proc.stdout)
     good, bad, missing = payload["results"]
@@ -379,6 +385,10 @@ def test_rerun_retires_the_earlier_export_and_hub_deployment_before_any_work(
     first = env["expressions"].read_text()
     with sqlite3.connect(env["hub"]) as conn:
         conn.execute("UPDATE deployments SET is_active = 1")  # as if someone activated it in the Hub UI
+    # What `rank-export --tag unit` leaves behind: a selection drawn from the ungated checkpoint survivors.
+    ungated = env["tmp"] / "artifacts" / "rank_portfolio" / "unit" / "selected_factors.json"
+    ungated.parent.mkdir(parents=True)
+    ungated.write_text(json.dumps({"factors": [{"expression": BAD, "oos_ic": 0.1}]}), encoding="utf-8")
     assert load_live_selected_factors(tag="unit")[1]["source"] == str(env["expressions"])
 
     def interrupted(**_):
@@ -395,8 +405,8 @@ def test_rerun_retires_the_earlier_export_and_hub_deployment_before_any_work(
     with sqlite3.connect(env["hub"]) as conn:
         rows = conn.execute("SELECT name, is_active FROM deployments").fetchall()
     assert len(rows) == 1 and rows[0][0].startswith("mine_unit.superseded_") and rows[0][1] == 0
-    with pytest.raises(FileNotFoundError, match="no gated export"):  # not the checkpoint survivors either
-        load_live_selected_factors(tag="unit")
+    with pytest.raises(FileNotFoundError, match="no gated export"):  # not the checkpoint survivors,
+        load_live_selected_factors(tag="unit")  # nor the rank-export selection drawn from them
 
 
 def test_legacy_checkpoint_without_new_fields_still_loads(env: dict) -> None:
@@ -470,6 +480,24 @@ def test_frozen_selection_passes_or_fails_as_a_whole_and_memory_keeps_search_per
     assert [c["detail"]["expression"] for c in memory["failure_cards"]] == ["legacy_holdout_leak"]
 
 
+def test_unsandboxed_mark_outlives_no_resume(env: dict, market: dict) -> None:
+    workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)  # opencode writes loop 1
+    claude = env["bin"] / "claude"
+    claude.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")  # a sandboxed agent that dies at once
+    claude.chmod(0o755)
+    sandboxed = {"agent": "claude", "allow_unsandboxed_agent": False}
+    with pytest.raises(RuntimeError, match="claude CLI failed"):  # --no-resume, stopped before loop 1 is saved
+        workflow.run_agentic_factor_workflow(_cfg(market, **sandboxed), tag="unit", resume=False)
+    before = len(_calls(env["log"]))
+    workflow.run_agentic_factor_workflow(_cfg(market, **sandboxed), tag="unit", resume=True)
+
+    # The resume picked up opencode's checkpoint and called no agent, so its result is not a sandboxed one.
+    assert len(_calls(env["log"])) == before
+    summary = json.loads((env["state"] / "workflow_summary.json").read_text())
+    assert (summary["agent"], summary["agent_sandboxed"]) == ("claude", False)
+    assert json.loads(env["expressions"].read_text())["agent_sandboxed"] is False
+
+
 def test_holdout_look_ledger_counts_distinct_fingerprints_per_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -488,10 +516,13 @@ def test_holdout_look_ledger_counts_distinct_fingerprints_per_window(
     assert look("b", cfg, [down]) == (2, 4)  # same expression, opposite direction
     loose = mining.MiningConfig(real_test3=("2024-03-25 00:00", "2024-05-20"), lean_gate_min_trades=1)
     assert look("b", loose, [down]) == (3, 5)  # a changed gate threshold; the window is the same instant
+    for n, other in enumerate(({"lean_gate_rank_top_k": 7}, {"pairs": "BTC/USDT"}, {"timeframe": "4h"}), start=1):
+        changed = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"), lean_gate_min_trades=1, **other)
+        assert look("b", changed, [down]) == (3 + n, 5 + n), other  # another portfolio or other data: a new look
     assert look("c", mining.MiningConfig(real_test3=("2024-06-01", "2024-07-01")), [up]) == (1, 1)  # another window
 
     rows = [json.loads(line) for line in (tmp_path / "factor_lab" / "holdout_looks.jsonl").read_text().splitlines()]
-    assert [r["tag"] for r in rows] == ["a", "a", "b", "b", "b", "c"]  # append-only, in order
+    assert [r["tag"] for r in rows] == ["a", "a"] + ["b"] * 6 + ["c"]  # append-only, in order
     assert all(set(r) == {"at", "tag", "real_test3", "fingerprint"} and r["at"].endswith("Z") for r in rows)
     assert rows[0]["real_test3"] == rows[4]["real_test3"] == ["2024-03-25T00:00:00+00:00", "2024-05-20T00:00:00+00:00"]
 
