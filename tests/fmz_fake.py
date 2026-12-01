@@ -84,6 +84,8 @@ class FakeRuntime:
         """``sym``'s bars put into bars of ``period`` seconds that open where FMZ's do, and when each first shows."""
         if (sym, period) not in self.series:
             step, shift = period * 1000, D1_OPEN_MS if period == PERIODS["PERIOD_D1"] else 0
+            held = self.times[sym]  # coarser bars would come back under the finer period's name
+            assert len(held) < 2 or min(b - a for a, b in zip(held, held[1:])) <= step, (sym, period)
             shown: List[int] = []
             rows: List[Dict[str, float]] = []
             for b in self.bars[sym]:

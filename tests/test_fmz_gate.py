@@ -219,11 +219,14 @@ def test_fake_serves_d1_bars_from_16_utc_and_shorter_bars_on_utc_multiples() -> 
     assert len(h1) > 17 * 24 and h1 == rt.bars[sym][:len(h1)]  # the bars it holds, as they are
     assert {b["Time"] % H4 for b in rt.GetRecords(sym, 14400)} == {0}
     assert {b["Time"] % DAY for b in rt.GetRecords(sym, 86400)} == {16 * H1}
+    with pytest.raises(AssertionError):  # it holds 1h bars: it has no 15m bars to give
+        rt.GetRecords(sym, 900)
 
 
-def _replay(stop_mode: str, liq: float = 999.0, bar: int = H4, feed: int = H4) -> tuple:
+def _replay(stop_mode: str, liq: float = 999.0, bar: int = H4, feed: int = H4, late: int = 0) -> tuple:
     """18 flat signal bars of ``bar`` ms at 100 for BTC / AAA / BBB / CCC, opening at 00:00 UTC and held by the fake
-    as ``feed`` ms bars; inside signal bar 11, half way through, AAA dips 5% and recovers."""
+    as ``feed`` ms bars; inside signal bar 11, half way through, AAA dips 5% and recovers. The backtest starts
+    ``late`` ms after the first bar opens."""
     n = bar // feed
     t = [1_700_006_400_000 + i * bar for i in range(18)]
     flat = [{"Time": t[0] + i * feed, "Open": 100.0, "High": 100.0, "Low": 100.0, "Close": 100.0} for i in range(18 * n)]
@@ -243,16 +246,18 @@ def _replay(stop_mode: str, liq: float = 999.0, bar: int = H4, feed: int = H4) -
         "risk": {"daily_loss_limit": 0.06, "weekly_loss_limit": 0.08, "drawdown_safe_mode": 0.2, "leverage": 5,
                  "min_notional_usd": 10.0, "stop_mode": stop_mode},
     }
-    rt = FakeRuntime(bars, t[0], t[17], balance=10000.0)
+    rt = FakeRuntime(bars, t[0] + late, t[17], balance=10000.0)
     run_strategy(fmz_gate.build_source(pack), rt)
     orders = [((o["t"] - t[0]) // bar, o["sym"][:3], o["side"], o["qty"]) for o in rt.orders]
     return rt, t, orders, json.loads(rt.logs[-1][7][len("FINAL_STATS="):])
 
 
-# a daily pack opens its bars at 00:00 UTC and FMZ's own D1 bar at 16:00 UTC: the day is replayed from FMZ's 1h bars
-@pytest.mark.parametrize("bar, feed", [(H4, H4), (DAY, H1)], ids=["4h", "1d"])
-def test_strategy_follows_the_targets_on_a_fake_runtime(bar: int, feed: int) -> None:
-    rt, t, orders, stats = _replay("stateful", bar=bar, feed=feed)
+# a daily pack opens its bars at 00:00 UTC and FMZ's own D1 bar at 16:00 UTC: the day is replayed from FMZ's 1h bars.
+# Started at 01:00, the newest 1h bar is not the day's first: the loop clock has to floor it to the day
+@pytest.mark.parametrize("bar, feed, late", [(H4, H4, 0), (DAY, H1, 0), (DAY, H1, H1)],
+                         ids=["4h", "1d", "1d-from-01:00"])
+def test_strategy_follows_the_targets_on_a_fake_runtime(bar: int, feed: int, late: int) -> None:
+    rt, t, orders, stats = _replay("stateful", bar=bar, feed=feed, late=late)
     # a signal bar is traded when the next bar opens; at 100 a contract of 0.01 coin is worth 1 USD
     assert orders == [
         (2, "BBB", "sell", 2500.0), (2, "AAA", "buy", 5000.0),
@@ -263,7 +268,7 @@ def test_strategy_follows_the_targets_on_a_fake_runtime(bar: int, feed: int) -> 
         (12, "AAA", "closebuy", 2000.0),
         (16, "AAA", "buy", 3000.0),  # bar 15 is a rebalance bar: the stopped side is let back in
     ]
-    assert all((o["t"] - t[0]) % H4 == 30000 for o in rt.orders)
+    assert all((o["t"] - t[0]) % bar == 30000 for o in rt.orders)
     assert rt.pos == {"AAA_USDT.swap": 3000.0, "BBB_USDT.swap": 0.0, "CCC_USDT.swap": 3000.0}
     assert stats == {"bars": 16, "target_bars": 5, "trades": 4, "stop_exits": 1, "liquidations": 0, "missed_targets": 1,
                      "init_equity": 10000.0, "final_equity": 10000.0,
