@@ -113,7 +113,7 @@ python scripts/factor_lab.py deploy describe
    | 止损 | bar 收盘时模拟：这根 bar 相对其开盘的不利幅度 ≥ stop_pct，收盘后市价平仓（成交价不是止损价）。stop_pct 逐 bar 取值、下一个调仓 bar 才解除同向禁入，这两点与本地相同 | bar 内按止损价成交 |
    | 强平 | 这根 bar 相对其开盘的不利幅度 ≥ `rp_liq_distance` 就结束回放，gate 失败；FMZ 引擎自己的保证金强平照常生效 | 按强平距离记亏损并终止账单，之后照常按阈值判定 |
    | 滑点 | 并入手续费 | 单独一项 |
-   | 两次目标更新之间 | 持有固定合约张数 | 每根 bar 按权益比例重算仓位 |
+   | 两次权重变化之间 | 持有固定合约张数 | 每根 bar 按权益比例重算仓位 |
    | 运行条件 | 需要 `~/.config/fmz/mcp.json`（键 `mcp_url`、`secret_key`，只在调用时读取）和空闲回测槽（FMZ 一个账号同一时间只能跑一个回测，等不到就失败） | 无 |
 
    `rank-backtest` 和 `mine-lean-gate` 仍是独立子命令，`--legacy-loop` 的 `--lean-gate-every` 钩子不变；它们不再是 `mine` 默认流程的一部分，`--portfolio-gate` 选项已删除。

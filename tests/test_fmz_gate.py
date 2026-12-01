@@ -340,6 +340,8 @@ def test_gate_reads_the_key_file_itself_and_keeps_credentials_out_of_the_result(
     key_file.write_text(json.dumps({"mcp_url": "https://fmz.invalid/mcp?access=FAKE-ACCESS", "secret_key": "FAKE-SECRET"}))
     monkeypatch.setattr(backtest, "KEY_FILE", key_file)
 
+    real_urlopen = backtest.urllib.request.urlopen
+
     def refuse(req, timeout):
         raise urllib.error.HTTPError(req.full_url, 401, "denied", dict(req.header_items()), io.BytesIO())
 
@@ -358,3 +360,9 @@ def test_gate_reads_the_key_file_itself_and_keeps_credentials_out_of_the_result(
         gate = fmz_gate.run_gate(_cfg(), panel, SELECTED, out_dir=tmp_path)
         assert gate["status"] == "failed" and gate["violations"] == [f"RuntimeError: {error} on list_backtests"]
         assert not any(s in json.dumps(gate) for s in ("FAKE-SECRET", "FAKE-ACCESS", "fmz.invalid"))
+
+    monkeypatch.setattr(backtest.urllib.request, "urlopen", real_urlopen)  # file:// opens no socket
+    key_file.write_text(json.dumps({"mcp_url": "file:///fmz.invalid/mcp?access=FAKE-ACCESS", "secret_key": "FAKE-SECRET"}))
+    gate = fmz_gate.run_gate(_cfg(), panel, SELECTED, out_dir=tmp_path)  # urllib quotes the path and query it failed to open
+    assert gate["status"] == "failed" and gate["violations"] == ["RuntimeError: URLError on list_backtests"]
+    assert not any(s in json.dumps(gate) for s in ("FAKE-SECRET", "FAKE-ACCESS", "fmz.invalid"))

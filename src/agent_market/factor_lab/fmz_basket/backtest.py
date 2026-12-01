@@ -87,7 +87,7 @@ def call_tool(name: str, arguments: Mapping[str, Any]) -> Any:
                 time.sleep(int(e.headers.get("Retry-After") or 30))
                 continue
             raise RuntimeError(f"HTTP {e.code} on {name}") from None
-        except (ValueError, http.client.HTTPException) as e:  # a malformed URL is quoted in these messages
+        except (ValueError, OSError, http.client.HTTPException) as e:  # these messages quote the URL or a path taken from it
             raise RuntimeError(f"{type(e).__name__} on {name}") from None
     raise RuntimeError(f"HTTP 429 persisted on {name}")
 
