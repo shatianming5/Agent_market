@@ -39,14 +39,19 @@ WINDOWS = {
     "real_test3": ("2024-03-25", "2024-05-20"),  # each 3-slice needs >= 100 bars per pair
 }
 
+# MiningConfig fields until the opencode / hermes channels were removed: configs saved earlier still carry them.
+REMOVED_AGENT_FIELDS = {"opencode_mode": "cli", "hermes_provider": "", "hermes_reasoning_effort": "",
+                        "hermes_toolsets": "terminal,file", "hermes_yolo": False, "allow_unsandboxed_agent": True}
+
+# Installed as `claude`: that channel passes an allowlisted environment, hence the AGENT_MARKET_ names.
 FAKE_AGENT = """#!{python}
 import json, os, subprocess, sys
 from pathlib import Path
 
 cwd = Path.cwd()
-with open(os.environ["FAKE_AGENT_LOG"], "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"agent": Path(sys.argv[0]).name, "argv": sys.argv[1:3], "cwd": str(cwd)}}) + "\\n")
-plan = json.loads(os.environ["FAKE_AGENT_PLAN"])
+with open(os.environ["AGENT_MARKET_FAKE_AGENT_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"agent": Path(sys.argv[0]).name, "argv": sys.argv[1:2], "cwd": str(cwd)}}) + "\\n")
+plan = json.loads(os.environ["AGENT_MARKET_FAKE_AGENT_PLAN"])
 if cwd.name == "repair":  # directed near-miss repair turn
     (cwd / "repair.json").write_text(json.dumps({{"name": "rep", "expression": plan["repair"],
                                                  "rationale": "drop the momentum exposure"}}), encoding="utf-8")
@@ -104,17 +109,14 @@ def market(tmp_path_factory: pytest.TempPathFactory) -> dict:
 def env(market: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name in ("opencode", "hermes"):
-        path = bin_dir / name
-        path.write_text(FAKE_AGENT.format(python=sys.executable), encoding="utf-8")
-        path.chmod(0o755)
+    (bin_dir / "claude").write_text(FAKE_AGENT.format(python=sys.executable), encoding="utf-8")
+    (bin_dir / "claude").chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
     monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(market["user_data"]))
     monkeypatch.setenv("FACTOR_HUB_DB", str(tmp_path / "hub.db"))
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes_src"))
-    monkeypatch.setenv("FAKE_AGENT_LOG", str(tmp_path / "agent_calls.jsonl"))
-    monkeypatch.setenv("FAKE_AGENT_PLAN", json.dumps({"1": [BAD, GOOD], "2": ["zscore(noise_a)"], "repair": REPAIR}))
+    monkeypatch.setenv("AGENT_MARKET_FAKE_AGENT_LOG", str(tmp_path / "agent_calls.jsonl"))
+    monkeypatch.setenv("AGENT_MARKET_FAKE_AGENT_PLAN", json.dumps({"1": [BAD, GOOD], "2": ["zscore(noise_a)"], "repair": REPAIR}))
     monkeypatch.setattr(hub_db, "DEFAULT_DB_PATH", tmp_path / "hub.db")
     monkeypatch.setattr(mining, "LAB_STATE", tmp_path / "lab_state")
     monkeypatch.setattr(mining, "FEATURE_FILE", market["features"])
@@ -132,8 +134,7 @@ def env(market: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
 def _cfg(market: dict, **overrides) -> mining.MiningConfig:
     base = dict(
         timeframe="4h", data_venue="okx", data_dir=str(market["data_dir"]), pairs=",".join(f"{t}/USDT" for t in TOKENS),
-        cache_dir=str(market["cache"]), rounds=1, workflow_mode=True, agent="opencode", agent_model="fake/model",
-        allow_unsandboxed_agent=True,  # the fake agents stand in for opencode / hermes
+        cache_dir=str(market["cache"]), rounds=1, workflow_mode=True, agent="claude",
         **WINDOWS,  # default portfolio thresholds: equity > 1.0, drawdown <= 25%, trades >= 80
     )
     base.update(overrides)
@@ -179,9 +180,9 @@ def test_window_overlap_and_missing_agent_fail_before_any_data_work(
     monkeypatch.setattr(mining, "build_big", lambda **_: pytest.fail("data must not be loaded"))
     with pytest.raises(ValueError, match="real_test3"):
         workflow.run_agentic_factor_workflow(_cfg(market, val3=("2024-02-10", "2024-04-01")), tag="unit")
-    for agent in ("opencode", "hermes"):  # both are on PATH, and both run without a sandbox
-        with pytest.raises(RuntimeError, match="--allow-unsandboxed-agent"):
-            workflow.run_agentic_factor_workflow(_cfg(market, agent=agent, allow_unsandboxed_agent=False), tag="unit")
+    for agent in ("opencode", "hermes"):  # removed channels
+        with pytest.raises(ValueError, match="unsupported --agent"):
+            workflow.run_agentic_factor_workflow(_cfg(market, agent=agent), tag="unit")
     monkeypatch.setenv("PATH", str(env["tmp"] / "empty"))
     with pytest.raises(RuntimeError, match="--legacy-loop"):
         workflow.run_agentic_factor_workflow(_cfg(market, agent="auto"), tag="unit")
@@ -311,9 +312,9 @@ def _assert_published(env: dict) -> None:
     summary = json.loads((env["state"] / "workflow_summary.json").read_text())
     assert summary["status"] == "passed"
     export = json.loads(env["expressions"].read_text())
-    # --allow-unsandboxed-agent let opencode / hermes run; everything the run publishes says so.
-    assert summary["agent_sandboxed"] is False and export["agent_sandboxed"] is False
-    assert "agent_sandboxed: false" in (env["state"] / "workflow_summary.md").read_text()
+    # A new tag: no agent `mine` can start runs unconfined, and everything the run publishes says so.
+    assert summary["agent_sandboxed"] is True and export["agent_sandboxed"] is True
+    assert "agent_sandboxed: true" in (env["state"] / "workflow_summary.md").read_text()
     exported = export["expressions"]
     assert export["portfolio_gate"] == "fmz" and [r["expression"] for r in exported] == [GOOD]
     assert {"hypothesis", "orthogonality_claim", "train_ic", "oos_ic", "val_ic", "holdout_ic", "neutralized_ic",
@@ -329,16 +330,6 @@ def _assert_published(env: dict) -> None:
     with sqlite3.connect(env["hub"]) as conn:
         assert [r[0] for r in conn.execute("SELECT expression FROM factors")] == [GOOD]
         assert conn.execute("SELECT count(*) FROM deployments WHERE name = 'mine_unit'").fetchone()[0] == 1
-
-
-def test_workflow_fmz_gate_with_hermes(env: dict, market: dict) -> None:
-    passed = workflow.run_agentic_factor_workflow(_cfg(market, agent="hermes"), tag="unit", resume=False)
-
-    assert [c.expression for c in passed] == [GOOD]
-    _assert_published(env)
-    calls = _calls(env["log"])
-    assert len(calls) == 2 and {c["agent"] for c in calls} == {"hermes"} and calls[0]["argv"][0] == "chat"
-    assert (env["state"] / "iterations" / "loop_0001" / "agent_response.txt").read_text().startswith("Hermes HERMES_HOME=")
 
 
 # B4 --------------------------------------------------------------------------------------------
@@ -360,7 +351,7 @@ def test_workflow_fails_closed_without_export(env: dict, market: dict, monkeypat
 
         summary = json.loads((env["state"] / "workflow_summary.json").read_text())
         assert summary["status"] == "gate_failed" and summary["failed_gates"] == ["portfolio_fmz"]
-        assert summary["agent_sandboxed"] is False
+        assert summary["agent_sandboxed"] is True
         gate = json.loads((env["state"] / "workflow" / "portfolio_gate.json").read_text())
         assert gate["mode"] == "fmz" and gate["status"] == "failed" and gate["failed_gates"] == ["fmz"]
         assert reason in gate["gates"]["fmz"]["reason"]
@@ -384,8 +375,8 @@ def test_workflow_publishes_and_failure_memory_reaches_next_round_and_resume_ski
     _assert_published(env)
     it = env["state"] / "iterations"
     assert [(c["agent"], c["argv"], c["cwd"]) for c in _calls(env["log"])] == [
-        ("opencode", ["run", "-m"], str(it / "loop_0001")), ("opencode", ["run", "-m"], str(it / "loop_0001" / "repair")),
-        ("opencode", ["run", "-m"], str(it / "loop_0002"))]  # loop 1 + its repair turn + loop 2
+        ("claude", ["-p"], str(it / "loop_0001")), ("claude", ["-p"], str(it / "loop_0001" / "repair")),
+        ("claude", ["-p"], str(it / "loop_0002"))]  # loop 1 + its repair turn + loop 2
 
     ctx2 = json.loads((env["state"] / "iterations" / "loop_0002" / "context" / "prepare.json").read_text())
     assert BAD in [a["expression"] for a in ctx2["avoid_examples"]]
@@ -499,7 +490,7 @@ def test_resume_drops_checkpoint_survivors_the_probe_now_rejects(
 ) -> None:
     from dataclasses import replace
 
-    monkeypatch.setenv("FAKE_AGENT_PLAN", json.dumps({"1": [GOOD], "repair": REPAIR}))
+    monkeypatch.setenv("AGENT_MARKET_FAKE_AGENT_PLAN", json.dumps({"1": [GOOD], "repair": REPAIR}))
     workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
     loop, survivors, evaluated = mining.load_state("unit")
     leaky = f"z({GOOD})"  # a survivor of an older run, saved before the probe rejected z() as look-ahead
@@ -526,7 +517,7 @@ def test_frozen_selection_passes_or_fails_as_a_whole_and_memory_keeps_search_per
                                             "detail": {"expression": "legacy_holdout_leak", "stage": "holdout",
                                                        "timeframe": "4h", "reasons": ["random_lift"]}}]})
     store.save()
-    monkeypatch.setenv("FAKE_AGENT_PLAN", json.dumps({"1": [GOOD, FLIP], "repair": REPAIR}))
+    monkeypatch.setenv("AGENT_MARKET_FAKE_AGENT_PLAN", json.dumps({"1": [GOOD, FLIP], "repair": REPAIR}))
     wdir = env["state"] / "workflow"
     ledger = env["tmp"] / "artifacts" / "factor_lab" / "holdout_looks.jsonl"
     real_audit, rows_at_audit = holdout_audit.audit_factors, []
@@ -554,9 +545,16 @@ def test_frozen_selection_passes_or_fails_as_a_whole_and_memory_keeps_search_per
     assert sorted(c["expression"] for c in _memory(env)["factor_cards"]) == sorted([GOOD, FLIP])
     examples_after_failure = agent_miner.memory_examples(FactorMemoryStore(_memory_path(env)), _cfg(market))
 
-    # Resumed with an agent that has no tools: the loops it keeps were still written by the unsandboxed one.
+    # The tag as a run before the opencode / hermes channels were removed left it: their fields in both saved
+    # configs, and the mark of an agent that ran without confinement.
+    for path, mark in ((env["state"] / "latest.json", {}), (wdir / "prepare.json", {"agent_sandboxed": False})):
+        saved = json.loads(path.read_text())
+        saved["config"].update(REMOVED_AGENT_FIELDS)
+        path.write_text(json.dumps({**saved, **mark}), encoding="utf-8")
+
+    # Resumed with an agent that has no tools: the old configs load, and the loops it keeps keep their mark.
     selected = workflow.run_agentic_factor_workflow(
-        _cfg(market, holdout_min_pass_rate=0.5, agent="openai", allow_unsandboxed_agent=False), tag="unit", resume=True)
+        _cfg(market, holdout_min_pass_rate=0.5, agent="openai"), tag="unit", resume=True)
 
     order = [c.expression for c in selected]
     assert sorted(order) == sorted([GOOD, FLIP])  # FLIP failed on its own and is still kept
@@ -580,15 +578,14 @@ def test_frozen_selection_passes_or_fails_as_a_whole_and_memory_keeps_search_per
 def test_no_resume_moves_older_loops_aside_and_the_unsandboxed_mark_outlives_it(
     env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    workflow.run_agentic_factor_workflow(_cfg(market, rounds=2), tag="unit", resume=False)  # opencode writes loops 1-2
-    claude = env["bin"] / "claude"
-    claude.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")  # a sandboxed agent that dies at once
-    claude.chmod(0o755)
-    sandboxed = {"agent": "claude", "allow_unsandboxed_agent": False, "rounds": 2}
+    workflow.run_agentic_factor_workflow(_cfg(market, rounds=2), tag="unit", resume=False)  # loops 1-2
+    prepare = env["state"] / "workflow" / "prepare.json"  # as an agent without confinement left it, before the removal
+    prepare.write_text(json.dumps({**json.loads(prepare.read_text()), "agent_sandboxed": False}), encoding="utf-8")
+    (env["bin"] / "claude").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")  # the agent now dies at once
     with pytest.raises(RuntimeError, match="claude CLI failed"):  # --no-resume, stopped before loop 1 is saved
-        workflow.run_agentic_factor_workflow(_cfg(market, **sandboxed), tag="unit", resume=False)
+        workflow.run_agentic_factor_workflow(_cfg(market, rounds=2), tag="unit", resume=False)
 
-    # opencode's checkpoint and loops were moved aside, not deleted, so no later resume can pick them up.
+    # The earlier checkpoint and loops were moved aside, not deleted, so no later resume can pick them up.
     old = env["state"] / "superseded"
     assert len(list(old.glob("*/latest.json"))) == 1 and len(list(old.glob("*/iterations/loop_0002/candidates.json"))) == 1
     assert not (env["state"] / "latest.json").exists()
@@ -599,9 +596,9 @@ def test_no_resume_moves_older_loops_aside_and_the_unsandboxed_mark_outlives_it(
         return json.dumps({"candidates": [{"name": "g", "expression": GOOD}]})
 
     monkeypatch.setattr(agent_miner, "run_agent", claude_turn)
-    workflow.run_agentic_factor_workflow(_cfg(market, **sandboxed), tag="unit", resume=True)
+    workflow.run_agentic_factor_workflow(_cfg(market, rounds=2), tag="unit", resume=True)
 
-    assert turns == ["unit_loop0001", "unit_loop0002"]  # claude ran both loops: nothing of opencode's was reused
+    assert turns == ["unit_loop0001", "unit_loop0002"]  # both loops ran again: nothing of the earlier run was reused
     # The mark is per tag, --no-resume included: this result is still not recorded as a sandboxed one.
     summary = json.loads((env["state"] / "workflow_summary.json").read_text())
     assert (summary["agent"], summary["agent_sandboxed"]) == ("claude", False)
@@ -648,7 +645,7 @@ def test_prepare_json_from_before_the_mark_counts_as_unsandboxed(
 
     monkeypatch.setattr(agent_miner, "run_agent", interrupted)  # stop once prepare.json is written
     with pytest.raises(KeyboardInterrupt):
-        workflow.run_agentic_factor_workflow(_cfg(market, agent="openai", allow_unsandboxed_agent=False), tag="unit")
+        workflow.run_agentic_factor_workflow(_cfg(market, agent="openai"), tag="unit")
 
     assert json.loads((wdir / "prepare.json").read_text())["agent_sandboxed"] is False
 
@@ -781,28 +778,44 @@ def test_openai_reply_json_skips_prose_braces(tmp_path: Path) -> None:
     assert [r["expression"] for r in rows] == [GOOD]
 
 
-def test_unsandboxed_agents_need_the_flag_and_auto_means_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def resolve(**cfg) -> str:
-        return agent_miner.resolve_agent(mining.MiningConfig(agent_model="p/m", **cfg))
+def test_removed_agent_channels_are_refused_and_auto_means_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def resolve(agent: str) -> str:
+        return agent_miner.resolve_agent(mining.MiningConfig(agent=agent))
 
     def install(name: str) -> None:
         (tmp_path / name).write_text("#!/bin/sh\n", encoding="utf-8")
         (tmp_path / name).chmod(0o755)
 
     monkeypatch.setenv("PATH", str(tmp_path))
-    monkeypatch.setattr(agent_miner, "_opencode_cli_env", lambda: {})  # no OPENCODE_MODEL from .env either
+    monkeypatch.setattr(agent_miner.subprocess, "run", lambda *_, **__: pytest.fail("no agent may be started"))
     for name in ("opencode", "hermes"):
-        install(name)
-        with pytest.raises(RuntimeError, match="--allow-unsandboxed-agent"):
-            resolve(agent=name)
-        assert resolve(agent=name, allow_unsandboxed_agent=True) == name
-    for allow in (False, True):  # auto never falls back to an agent without a sandbox, flag or no flag
-        with pytest.raises(RuntimeError, match="(?s)--agent openai.*--allow-unsandboxed-agent.*--legacy-loop"):
-            resolve(agent="auto", allow_unsandboxed_agent=allow)
+        install(name)  # on PATH or not: the channel is gone
+        with pytest.raises(ValueError, match="unsupported --agent"):
+            resolve(name)
+        with pytest.raises(ValueError, match="unsupported agent"):  # no default branch to fall through to
+            agent_miner.run_agent(name, tmp_path / "loop", "PROMPT", mining.MiningConfig(), run_id="r")
+    with pytest.raises(RuntimeError, match="(?s)--agent openai.*--legacy-loop"):
+        resolve("auto")
     with pytest.raises(RuntimeError, match="`claude` on PATH"):
-        resolve(agent="claude")
+        resolve("claude")
+    assert resolve("openai") == "openai"
     install("claude")
-    assert resolve(agent="claude") == resolve(agent="auto") == resolve(agent="auto", allow_unsandboxed_agent=True) == "claude"
+    assert resolve("claude") == resolve("auto") == "claude"
+
+
+def test_configs_saved_with_the_removed_agent_fields_still_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import asdict
+
+    from agent_market.factor_lab import rank_portfolio_selection
+
+    plain = json.loads(json.dumps(asdict(mining.MiningConfig(timeframe="4h", **WINDOWS))))
+    old = {**plain, **REMOVED_AGENT_FIELDS}
+    assert agent_probe.config_from_dict(old) == agent_probe.config_from_dict(plain)  # a loop's context/prepare.json
+    monkeypatch.setattr(mining, "LAB_STATE", tmp_path)
+    (tmp_path / "mining" / "old").mkdir(parents=True)
+    (tmp_path / "mining" / "old" / "latest.json").write_text(json.dumps({"config": old}), encoding="utf-8")
+    loaded = rank_portfolio_selection._mining_config_from_tag("old")  # noqa: SLF001 - a checkpoint
+    assert loaded == mining.MiningConfig(**plain) and not set(REMOVED_AGENT_FIELDS) & set(asdict(loaded))
 
 
 def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1009,7 +1022,7 @@ def test_val3_dollar_ledger_prunes_fee_vampire_before_freeze_and_holdout_bill_is
 ) -> None:
     from agent_market.factor_lab import factor_pnl
 
-    monkeypatch.setenv("FAKE_AGENT_PLAN", json.dumps({"1": [GOOD, CHURN], "repair": REPAIR}))
+    monkeypatch.setenv("AGENT_MARKET_FAKE_AGENT_PLAN", json.dumps({"1": [GOOD, CHURN], "repair": REPAIR}))
     seen, real = [], factor_pnl.evaluate_factor_dollars
 
     def spy(feature_panel, venue_panel, factors, cfg, **kw):
