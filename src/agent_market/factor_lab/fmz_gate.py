@@ -31,7 +31,7 @@ ENGINE_PERIODS = {1: "1m", 5: "5m", 15: "15m", 60: "1h"}  # engine period: the s
 PACK_PLACEHOLDER = "__FMZ_GATE_PACK__"
 STRATEGY_FILE = Path(__file__).with_name("fmz_gate_strategy.py")
 FINAL_STATS = "FINAL_STATS="
-MAX_GAP_BARS = 1.5  # equity is logged on every signal bar; a wider gap, or a curve ending earlier, fails the run
+MAX_GAP_BARS = 1.5  # the equity curve must reach to within this many bars of the window end
 
 
 def _ms(value: Any) -> int:
@@ -122,9 +122,10 @@ def judge(run: Mapping[str, Any], pack: Mapping[str, Any], thresholds: Mapping[s
     init_eq, final_eq = float(stats["init_equity"]), float(stats["final_equity"])
 
     bar_sec, ts = int(pack["bar_sec"]), [p[0] // 1000 for p in pts]
-    gap = max((b - a for a, b in zip(ts, ts[1:])), default=0)
-    if not ts or gap > MAX_GAP_BARS * bar_sec:
-        violations.append(f"equity curve has a gap of {gap} s between points ({bar_sec} s bars)" if ts
+    # one point per signal bar. FMZ acts late in a bar where its own data has a gap, so the spacing is not fixed
+    breaks = sum(b // bar_sec - a // bar_sec != 1 for a, b in zip(ts, ts[1:]))
+    if not ts or breaks:
+        violations.append(f"equity curve skips or repeats a {bar_sec} s bar in {breaks} place(s)" if ts
                           else "the backtest recorded no equity curve")
     elif _ms(end) // 1000 - ts[-1] > MAX_GAP_BARS * bar_sec:
         violations.append("equity curve stops before the window end")
@@ -146,7 +147,8 @@ def judge(run: Mapping[str, Any], pack: Mapping[str, Any], thresholds: Mapping[s
         violations.append(f"max_drawdown_pct={max_dd:.4f} > {thresholds['max_drawdown_pct']}")
     if trades < thresholds["min_trades"]:
         violations.append(f"trades={trades} < {thresholds['min_trades']}")
-    return violations, {"final_equity_ratio": ratio, "max_drawdown_pct": max_dd, "trades": trades}, stats
+    return violations, {"final_equity_ratio": ratio, "max_drawdown_pct": max_dd, "trades": trades,
+                        "max_bar_lag_sec": max((t % bar_sec for t in ts), default=0)}, stats
 
 
 def _replay(cfg: MiningConfig, panel: pd.DataFrame, selected: Sequence[Any], thresholds: Mapping[str, Any],

@@ -37,6 +37,7 @@ class FakeRuntime:
         self.bars = bars
         self.times = {s: [b["Time"] for b in rows] for s, rows in bars.items()}
         self.now, self.end = int(begin_ms), int(end_ms)
+        self.asked: set = set()  # symbols whose bars were read since the last Sleep
         self.cash, self.fee = float(balance), float(fee_pct) / 100.0
         self.pos: Dict[str, float] = {}
         self.orders: List[Dict[str, Any]] = []
@@ -58,6 +59,7 @@ class FakeRuntime:
         self.profits.append([self.now, float(value)])
 
     def Sleep(self, ms: float) -> None:
+        self.asked.clear()
         self.now += int(ms)
         if self.now >= self.end:
             raise EOFError
@@ -76,6 +78,9 @@ class FakeRuntime:
         self.leverage[sym] = leverage
 
     def GetRecords(self, sym: str, _period: int) -> List[Dict[str, float]]:
+        if sym in self.asked:  # measured on FMZ: a second read of a symbol before the next Sleep waits for its next tick
+            self.now += 20 * 60_000
+        self.asked.add(sym)
         return self._seen(sym)[-4:]
 
     def GetTicker(self, sym: str) -> Dict[str, float]:
@@ -100,7 +105,8 @@ class FakeRuntime:
 def run_strategy(source: str, rt: FakeRuntime) -> None:
     """Execute a strategy source the way FMZ does: FMZ names as globals, then ``main()``."""
     ns: Dict[str, Any] = {"exchange": rt, "Log": rt.Log, "LogProfit": rt.LogProfit, "Sleep": rt.Sleep,
-                          "EnableLog": rt.EnableLog, "__name__": "fmz_strategy", **PERIODS}
+                          "EnableLog": rt.EnableLog, "UnixNano": lambda: rt.now * 1_000_000,
+                          "__name__": "fmz_strategy", **PERIODS}
     exec(compile(source, "fmz_strategy", "exec"), ns)  # noqa: S102 - the repo's own strategy file
     ns["main"]()
 

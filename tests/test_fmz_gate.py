@@ -236,6 +236,8 @@ def test_gate_passes_and_records_the_run(panel, tmp_path: Path) -> None:
     saved = json.loads((tmp_path / "portfolio_gate_fmz_curve.json").read_text())
     assert saved["final_stats"]["target_bars"] == result["target_bars"] and saved["final_stats"]["stop_exits"] >= 1
     assert len(saved["curve_pts"]) == saved["final_stats"]["bars"] > 150
+    # the strategy acts 30 s into each bar: one read per symbol and wake-up keeps FMZ's clock where it woke up
+    assert {p[0] % 14_400_000 for p in saved["curve_pts"]} == {30_000} and result["max_bar_lag_sec"] == 30
     # the strategy counts entries from flat, like the local ledger's `trades`
     local = factor_pnl.mining_window_dollars(panel, SELECTED, _cfg(), start=START, end=END)["portfolio"]
     assert result["trades"] == saved["final_stats"]["trades"] == local["trades"]
@@ -257,7 +259,7 @@ def _pts(reply: dict, pick) -> dict:
     (lambda r: {**r, "status": "error"}, "backtest status is 'error'"),
     (lambda r: {**r, "errors": 2, "error_lines": ["Traceback: boom"]}, "backtest reported 2 error(s): Traceback: boom"),
     (_full(lambda r: _logs(r, lambda row: not row[7].startswith("FINAL_STATS="))), "no FINAL_STATS"),
-    (_full(lambda r: _pts(r, lambda p: p[:60] + p[62:])), "equity curve has a gap of 43200 s"),
+    (_full(lambda r: _pts(r, lambda p: p[:60] + p[62:])), "equity curve skips or repeats a 14400 s bar in 1 place(s)"),
     (_full(lambda r: _pts(r, lambda p: p[:-2])), "equity curve stops before the window end"),
     (_full(lambda r: _pts(r, lambda p: [])), "recorded no equity curve"),
 ])
@@ -265,6 +267,12 @@ def test_gate_fails_on_an_incomplete_backtest(panel, tmp_path: Path, edit, expec
     gate, fmz = _run(panel, tmp_path, FakeFmz(bars_from_panel(panel), edit=edit))
     assert gate["status"] == "failed" and expect in gate["reason"] and gate["violations"]
     assert fmz.names()[-1] == "stop_backtest"
+
+
+def test_gate_accepts_a_point_that_fmz_logs_late_in_its_own_bar(panel, tmp_path: Path) -> None:
+    late = _full(lambda r: _pts(r, lambda p: p[:60] + [[p[60][0] + 9_000_000, p[60][1]]] + p[61:]))  # 2.5 h into a 4h bar
+    gate, _ = _run(panel, tmp_path, FakeFmz(bars_from_panel(panel), edit=late))
+    assert gate["status"] == "passed" and gate["result"]["max_bar_lag_sec"] == 9030
 
 
 @pytest.mark.parametrize("cfg, expect", [

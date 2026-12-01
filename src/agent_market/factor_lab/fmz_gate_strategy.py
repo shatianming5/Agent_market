@@ -66,7 +66,7 @@ def stop_hit(side, bar, pct):
     return ((o - float(bar["Low"])) / o if side > 0 else (float(bar["High"]) - o) / o) >= pct
 
 
-def main():  # FMZ runtime only: exchange, Log, LogProfit, Sleep, EnableLog, PERIOD_*
+def main():  # FMZ runtime only: exchange, Log, LogProfit, Sleep, UnixNano, EnableLog, PERIOD_*
     pack = load_pack(PACK_B64)
     bar_ms, risk, plan, rebalances = int(pack["bar_sec"]) * 1000, pack["risk"], pack["targets"], set(pack["rebalances"])
     period = eval(PERIODS[int(pack["bar_sec"])])
@@ -116,9 +116,12 @@ def main():  # FMZ runtime only: exchange, Log, LogProfit, Sleep, EnableLog, PER
 
     try:
         while True:
-            # every coin on every bar, from the first one: FMZ then has the closed bar ready when a coin is traded
-            recs = {c: exchange.GetRecords(c + ".swap", period) or [] for c in mk}
-            forming = exchange.GetRecords(CLOCK, period)[-1]["Time"]
+            # every coin on every bar, from the first one: FMZ then has the closed bar ready when a coin is traded.
+            # One market call per symbol and wake-up: a second one moves FMZ's clock on to that symbol's next tick,
+            # which can be more than an hour away
+            clock = exchange.GetRecords(CLOCK, period)
+            recs = {c: (clock if c + ".swap" == CLOCK else exchange.GetRecords(c + ".swap", period)) or [] for c in mk}
+            forming = clock[-1]["Time"]
             t0 = forming if t0 is None else t0
             sig = forming - bar_ms
             if sig >= t0 and sig != last_sig:  # a late wake-up must not process the same bar twice
@@ -157,7 +160,7 @@ def main():  # FMZ runtime only: exchange, Log, LogProfit, Sleep, EnableLog, PER
                     elif trade_to(c, w, float(bars[c]["Close"]), eq):
                         applied[c] = w
                 applied = {c: w for c, w in applied.items() if w}
-            Sleep(max(1000, forming + bar_ms + 30000 - exchange.GetTicker(CLOCK)["Time"]))
+            Sleep(max(1000, forming + bar_ms + 30000 - int(UnixNano() / 1000000)))
     except EOFError:
         pass
     Log("FINAL_STATS=" + json.dumps(dict(st, init_equity=init_eq, final_equity=eq,
