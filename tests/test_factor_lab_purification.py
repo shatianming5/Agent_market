@@ -131,6 +131,30 @@ def test_cached_eval_hit_skips_recompute(tmp_path, monkeypatch) -> None:
     assert calls["n"] == 1
 
 
+def test_error_eval_is_never_served_from_cache(tmp_path, monkeypatch) -> None:
+    panel = _panel(n_dates=20)
+    cfg = mining.MiningConfig(cache_dir=str(tmp_path / "cache"))
+    calls = {"n": 0}
+
+    def flaky_eval(_big, _expr, _cfg, _return_oos_series):  # noqa: ANN001
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise MemoryError("transient")
+        return {"status": "ok", "train_ic": 0.1, "oos_ic": 0.2, "sign_agree": 3, "passes": True}
+
+    monkeypatch.setattr(mining, "_eval_legacy", flaky_eval)
+    failed = mining.eval_ic(panel, "alpha", cfg)
+    assert failed["status"] == "error"
+    entry = mining._cache_for_cfg(cfg).root / "eval" / f"{failed['cache_key']}.json"
+    assert not entry.exists()  # the failure was not saved
+
+    # an entry left by a run that still cached failures is a miss, not a hit
+    entry.write_text(json.dumps({"metrics": {"status": "error", "error": "transient"}}), encoding="utf-8")
+    retried = mining.eval_ic(panel, "alpha", cfg)
+    assert (retried["status"], retried["cache_hit"], calls["n"]) == ("ok", False, 2)
+    assert mining.eval_ic(panel, "alpha", cfg)["cache_hit"] is True and calls["n"] == 2
+
+
 def test_panel_and_exposure_cache_keys_invalidate(tmp_path, monkeypatch) -> None:
     dates = pd.date_range("2025-01-01", periods=80, freq="1h", tz="UTC")
     for pair, close in {
