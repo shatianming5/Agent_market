@@ -1561,6 +1561,17 @@ def export_top(
     no_cache: bool = False,
 ) -> Path:
     """Export survivors from checkpoint to user_data/freqai_expressions_<tag>.json."""
+    out_name = out_name or f"freqai_expressions_{tag}{'_diverse' if diverse else ''}.json"
+    sd = state_dir(tag)
+    if out_name == f"freqai_expressions_{tag}.json" and (sd / "workflow").is_dir():
+        # Agentic tag: this path is the gated export. Checkpoint survivors never went through the gates.
+        summary = sd / "workflow_summary.json"
+        status = (json.loads(summary.read_text(encoding="utf-8")).get("status") if summary.exists()
+                  else "unfinished (no workflow_summary.json)")
+        raise RuntimeError(
+            f"tag `{tag}` was mined by the agentic workflow (status: {status}); user_data/{out_name} is "
+            "written only by `mine` itself, after every gate passes, so mine-export does not write it"
+        )
     default_cache_dir = str(DEFAULT_CACHE_DIR)
     cache_dir_str = str(cache_dir) if cache_dir is not None else ""
     state = load_state(tag)
@@ -1673,12 +1684,10 @@ def export_top(
             "eval_errors": eval_errors[:100],
             "timestamp": time.time(),
         })
-        out_name = out_name or f"freqai_expressions_{tag}_diverse.json"
         report_path = USER_DATA / f"factor_diversity_report_{tag}.json"
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     else:
         top = sorted(survivors, key=lambda c: _portfolio_key(c, score_mode), reverse=True)[:n]
-        out_name = out_name or f"freqai_expressions_{tag}.json"
 
     out = USER_DATA / out_name
     manifest = mining_lane_manifest(export_cfg)

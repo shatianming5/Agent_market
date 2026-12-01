@@ -686,3 +686,37 @@ def test_val3_dollar_ledger_prunes_fee_vampire_before_freeze_and_holdout_bill_is
     assert [r["expression"] for r in exported] == order
     assert [r["pnl_verdict"] for r in exported] == [bill[e] for e in order]
     assert "_usd" not in json.dumps(_memory(env))
+
+
+# Gate fixes: mine-export on an agentic tag, empty random baseline ------------------------------------
+
+def test_mine_export_refuses_the_gated_path_for_an_agentic_tag(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_market.factor_lab import paths as factor_paths
+
+    class Stop(Exception):
+        pass
+
+    def stop(**_):
+        raise Stop
+
+    monkeypatch.setattr(factor_paths, "USER_DATA", env["tmp"])
+    survivors = [mining.CandidateRecord(expression="close", origin="seed", oos_ic=0.1)]
+    mining.save_state("legacy", 1, survivors, set())
+    assert mining.export_top("legacy") == env["tmp"] / "freqai_expressions_legacy.json"  # legacy-loop tag: as before
+
+    # A real stage-1 start that stops before any gate: from here on the tag is an agentic one.
+    monkeypatch.setattr(mining, "build_big", stop)
+    with pytest.raises(Stop):
+        workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
+    mining.save_state("unit", 1, survivors, set())
+    for status in ("unfinished", "gate_failed", "passed"):
+        if status != "unfinished":
+            (env["state"] / "workflow_summary.json").write_text(json.dumps({"status": status}), encoding="utf-8")
+        with pytest.raises(RuntimeError, match=f"status: {status}.*written only by `mine`"):
+            mining.export_top("unit")
+    assert not (env["tmp"] / "freqai_expressions_unit.json").exists()
+    with pytest.raises(Stop):  # --diverse writes another file: not refused, it goes on to load data
+        mining.export_top("unit", diverse=True)
+
