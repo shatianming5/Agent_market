@@ -16,6 +16,7 @@
 | 找 CLI 子命令 | [`src/agent_market/factor_lab/cli/`](src/agent_market/factor_lab/cli/)（入口 [`scripts/factor_lab.py`](scripts/factor_lab.py)） |
 | 看功能说明 | [`docs/features/factor_lab/README.md`](docs/features/factor_lab/README.md) |
 | 改 FMZ 554997 篮子策略 / 数据包 / FMZ 回测 | [`src/agent_market/factor_lab/fmz_basket/`](src/agent_market/factor_lab/fmz_basket/)（说明 [`docs/features/factor_lab/fmz_basket.md`](docs/features/factor_lab/fmz_basket.md)；`strategy_source.py` 必须逐字节不变，数据包和带数据包的源码不提交） |
+| 改 `mine` 的 REAL_TEST3 组合 gate（FMZ 云回测） | [`src/agent_market/factor_lab/fmz_gate.py`](src/agent_market/factor_lab/fmz_gate.py)（数据包 / 请求 / 判定）和 [`fmz_gate_strategy.py`](src/agent_market/factor_lab/fmz_gate_strategy.py)（发给 FMZ 的策略模板）；离线测试用 [`tests/fmz_fake.py`](tests/fmz_fake.py) 的假 FMZ |
 | 人类入口 | [`README.md`](README.md) |
 
 **仅因运行时依赖保留的子包**（不是维护对象；后续解耦再拆分，改动前先扫 import）：`src/agent_market/freqai/`、`factor_hub/`、`strategy_miner/`（仅 `__init__` / `_benchmark` / `agent_adapter` / `dtypes` / `knowledge_base` / `sandbox`）、`factor_compiler/`（仅 `api_models` + `prompts/`）、`microstructure/`（9 个文件：OHLCV 与 LOB / 成交特征模块，供 `scripts/micro_features.py` 使用）、`agents/`，以及 `src/runner_fsm/`。依赖闭包来自 `factor_lab/strategy_loop/` 在函数内 import `strategy_miner._benchmark` / `strategy_miner.dtypes` / `strategy_miner.agent_adapter`，`freqai/llm.py` → `agents.executor` / `factor_compiler.api_models`，`agents.executor` → `runner_fsm`（`runner_fsm/opencode/client.py` 以子进程启动同目录的 `llm_proxy.py`），`scripts/micro_features.py` → `microstructure` → `config.py`。闭包外的文件已删除，完整版在 `main`。
@@ -27,7 +28,7 @@
 ```bash
 pip install -c constraints.txt -r requirements-dev.txt && pip install --no-deps -e .   # 或 make install
 python scripts/factor_lab.py <subcommand>   # data | features | mine | validate | backtest | rank-export | rank-backtest | factor-pnl | shadow-step | shadow-reconcile | lsr-collect | lsr-ranking | consensus-brake | fmz-basket | lean-* | strategy-loop* | rl | combo | deploy | hub
-make test       # 21 个测试文件（factor_lab + factor_hub，303 个用例）
+make test       # 22 个测试文件（factor_lab + factor_hub，324 个用例）
 make compile    # AST 编译检查
 make cli-help   # factor_lab CLI --help
 ```

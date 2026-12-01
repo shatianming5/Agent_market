@@ -6,7 +6,7 @@
                directed repair; rejections become FactorMemory failure cards for the next loop.
 4. holdout   - diverse export (TRAIN3 + VAL3 only), then VAL3 dollar-ledger pruning of fee_vampire / loser
                factors on the pre-holdout panel, freezes ``selected``; the whole selection then passes
-               or fails the REAL_TEST3 factor audit and portfolio gate (rank / LEAN / both). A REAL_TEST3
+               or fails the REAL_TEST3 factor audit and portfolio gate (FMZ backtest). A REAL_TEST3
                dollar bill (holdout_factor_pnl) is exported for reading only.
 5. publish   - only when every gate passes, all of ``selected``: freqai_expressions_<tag>.json, factor
                cards, FactorHub. Otherwise run-local diagnostics, status gate_failed, RuntimeError.
@@ -271,11 +271,11 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         failed_gates.append("mining_no_survivors")
     elif audit["status"] != holdout_audit.STATUS_PASSED:
         failed_gates.append("factor_audit")
-    gate: Dict[str, Any] = {"mode": cfg.portfolio_gate, "status": "skipped", "failed_gates": []}
+    gate: Dict[str, Any] = {"mode": "fmz", "status": "skipped", "failed_gates": []}
     if not failed_gates:
         cand_state = wdir / "holdout_candidates.json"
         _write_json(cand_state, {"config": asdict(cfg), "survivors": [asdict(c) for c in selected]})
-        gate = holdout_audit.run_portfolio_gate(cfg, tag=tag, candidate_state=cand_state, pairs=pairs, out_dir=wdir)
+        gate = holdout_audit.run_portfolio_gate(cfg, big, selected, candidate_state=cand_state, out_dir=wdir)
         failed_gates += [f"portfolio_{g}" for g in gate["failed_gates"]]
     else:
         _write_json(wdir / "portfolio_gate.json", {**gate, "reason": f"skipped after {', '.join(failed_gates)}"})
@@ -285,7 +285,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         "tag": tag, "agent": agent, "status": "passed" if not failed_gates else "gate_failed",
         "real_test3": list(cfg.real_test3), "pre_holdout_cut": cut, "loops": int(cfg.rounds),
         "n_survivors": len(survivors), "n_selected": len(selected), "n_audit_passed": audit["n_passed"],
-        "portfolio_gate_mode": cfg.portfolio_gate, "portfolio_gate_status": gate["status"],
+        "portfolio_gate_mode": gate["mode"], "portfolio_gate_status": gate["status"],
         "failed_gates": failed_gates, "workflow_dir": str(wdir), "expressions_file": "",
         "val_pruned": val_pnl.get("pruned", []), "val_factor_pnl": _bill(val_pnl),
         "holdout_factor_pnl": _bill(holdout_pnl),
@@ -311,7 +311,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         })
     out = repo_paths.user_data_root() / f"freqai_expressions_{tag}.json"
     manifest = mining.mining_lane_manifest(cfg)
-    _write_json(out, {"version": f"lab-{tag}-agentic", "workflow": "agentic", "portfolio_gate": cfg.portfolio_gate,
+    _write_json(out, {"version": f"lab-{tag}-agentic", "workflow": "agentic", "portfolio_gate": gate["mode"],
                       "real_test3": list(cfg.real_test3), **manifest, "intraday": manifest, "expressions": rows})
     store.merge_payload({"factor_cards": [
         {"card_id": f"{tag}:{row['name']}", "name": row["name"], "expression": row["expression"],
@@ -325,7 +325,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     from .deploy import sync_to_hub
 
     hub = sync_to_hub(name=str(out), activate=False, deployment_name=f"mine_{tag}",
-                      notes=f"agentic workflow {tag} ({cfg.portfolio_gate} gate passed on REAL_TEST3)")
+                      notes=f"agentic workflow {tag} ({gate['mode']} gate passed on REAL_TEST3)")
     summary.update(expressions_file=str(out), n_exported=len(rows), factor_hub=hub)
     _write_json(root / "workflow_summary.json", summary)
     (root / "workflow_summary.md").write_text(_summary_md(summary), encoding="utf-8")

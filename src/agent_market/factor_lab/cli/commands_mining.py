@@ -148,7 +148,6 @@ def cmd_mine(args):
         hermes_yolo=args.hermes_yolo,
         max_turns=args.max_turns,
         stale_timeout=args.stale_timeout,
-        portfolio_gate=args.portfolio_gate,
         export_n=args.export_n,
         export_corr_gate=args.export_corr_gate,
         holdout_min_pass_rate=args.holdout_min_pass_rate,

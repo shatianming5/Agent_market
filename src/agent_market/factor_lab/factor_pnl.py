@@ -266,6 +266,47 @@ STANDALONE_KEYS = ("gross_pnl_usd", "net_pnl_usd", "fee_usd", "slippage_usd", "f
                    "total_friction_usd", "max_drawdown_usd", "trades", "min_notional_skips")
 
 
+def _weighted_scores(panel: pd.DataFrame, factors: Sequence[SelectedFactor]
+                     ) -> Tuple[List[pd.Series], List[Dict[str, str]]]:
+    zs: List[pd.Series] = []
+    errors: List[Dict[str, str]] = []
+    for f in factors:  # an unevaluable factor contributes zero, as in compute_ensemble_scores
+        try:
+            raw = _eval_expression_by_pair(panel, f.expression) * float(f.direction)
+            zs.append(_xs_z(raw, panel["date"]) * float(f.weight))
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"name": f.name, "expression": f.expression, "error": str(exc)[:240]})
+            zs.append(pd.Series(0.0, index=panel.index))
+    return zs, errors
+
+
+def _score_signals(panel: pd.DataFrame, venue: pd.DataFrame, score: pd.Series, cfg: RiskConfig,
+                   trading_start: Optional[Any]) -> pd.DataFrame:
+    frame = panel[["date", "__pair__"]].copy()
+    frame["rp_score"] = score.replace([np.inf, -np.inf], np.nan)
+    frame["rp_score_z"] = _xs_z(frame["rp_score"], frame["date"])
+    return build_rank_signals(frame, venue, cfg, trading_start=trading_start)[0]
+
+
+def portfolio_signals(
+    feature_panel: pd.DataFrame,
+    venue_panel: pd.DataFrame,
+    factors: Sequence[SelectedFactor],
+    cfg: RiskConfig,
+    *,
+    trading_start: Optional[Any] = None,
+) -> Tuple[pd.DataFrame, List[Dict[str, str]]]:
+    """Rank signals of the composite score, as priced by ``evaluate_factor_dollars``' portfolio ledger,
+    and the factors that failed to evaluate."""
+    if not factors:
+        raise ValueError("portfolio_signals needs at least one factor")
+    panel = feature_panel.copy()
+    panel["date"] = pd.to_datetime(panel["date"], utc=True)
+    venue = add_risk_columns(venue_panel, timeframe=cfg.timeframe)
+    zs, errors = _weighted_scores(panel, factors)
+    return _score_signals(panel, venue, sum(zs[1:], zs[0]), cfg, trading_start), errors
+
+
 def evaluate_factor_dollars(
     feature_panel: pd.DataFrame,
     venue_panel: pd.DataFrame,
@@ -283,21 +324,10 @@ def evaluate_factor_dollars(
     panel["date"] = pd.to_datetime(panel["date"], utc=True)
     venue = add_risk_columns(venue_panel, timeframe=cfg.timeframe)  # once; build_rank_signals then reuses it
     funding = funding_panel if funding_panel is not None else _load_funding_panel(venue["__pair__"].unique())
-    zs: List[pd.Series] = []
-    errors: List[Dict[str, str]] = []
-    for f in factors:  # an unevaluable factor contributes zero, as in compute_ensemble_scores
-        try:
-            raw = _eval_expression_by_pair(panel, f.expression) * float(f.direction)
-            zs.append(_xs_z(raw, panel["date"]) * float(f.weight))
-        except Exception as exc:  # noqa: BLE001
-            errors.append({"name": f.name, "expression": f.expression, "error": str(exc)[:240]})
-            zs.append(pd.Series(0.0, index=panel.index))
+    zs, errors = _weighted_scores(panel, factors)
 
     def run(score: pd.Series) -> Dict[str, Any]:
-        frame = panel[["date", "__pair__"]].copy()
-        frame["rp_score"] = score.replace([np.inf, -np.inf], np.nan)
-        frame["rp_score_z"] = _xs_z(frame["rp_score"], frame["date"])
-        signals, _ = build_rank_signals(frame, venue, cfg, trading_start=trading_start)
+        signals = _score_signals(panel, venue, score, cfg, trading_start)
         return simulate_dollar_ledger(signals, cfg, capital_usd=capital_usd, min_notional_usd=min_notional_usd,
                                       funding_panel=funding)
 
@@ -378,22 +408,35 @@ def write_factor_pnl(report: Mapping[str, Any], out_dir: Path, *, stem: str = "f
     return path
 
 
-def mining_window_dollars(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
-                          ) -> Dict[str, Any]:
-    """Ledger for mine's frozen selection on rows of ``panel`` strictly before ``end``, trading from ``start``.
-
-    Risk settings and the warm-up history are the REAL_TEST3 rank gate's (``_lean_gate_rank_kwargs``, rank-export
-    load window), so the bill prices the same book.
-    """
+def _mining_window_inputs(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
+                          ) -> Tuple[pd.DataFrame, pd.DataFrame, List[SelectedFactor], RiskConfig]:
+    """Rows of ``panel`` strictly before ``end`` with the rank-export warm-up before ``start``, and mine's
+    portfolio risk settings (``_lean_gate_rank_kwargs``)."""
     kwargs = {k: v for k, v in _lean_gate_rank_kwargs(cfg).items() if k != "recompute_corr"}
     risk_cfg = RiskConfig.from_profile(RISK_PROFILE_AGGRESSIVE, timeframe=cfg.timeframe, **kwargs)
     load_start, _ = _warmup_start_for_rank_signals(str(start), risk_cfg)
     dates = pd.to_datetime(panel["date"], utc=True)
     sub = panel.loc[(dates >= _coerce_utc_timestamp(load_start)) & (dates < _coerce_utc_timestamp(end))]
     venue = sub[["date", "__pair__", "open", "high", "low", "close", "volume"]]
-    return evaluate_factor_dollars(sub, venue, factors_from_candidates(candidates), risk_cfg,
+    return sub, venue, factors_from_candidates(candidates), risk_cfg
+
+
+def mining_window_dollars(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
+                          ) -> Dict[str, Any]:
+    """Ledger for mine's frozen selection on rows of ``panel`` strictly before ``end``, trading from ``start``."""
+    sub, venue, factors, risk_cfg = _mining_window_inputs(panel, candidates, cfg, start=start, end=end)
+    return evaluate_factor_dollars(sub, venue, factors, risk_cfg,
                                    capital_usd=float(cfg.capital_usd), min_notional_usd=float(cfg.min_notional_usd),
                                    trading_start=start)
+
+
+def mining_window_signals(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
+                          ) -> Tuple[pd.DataFrame, List[Dict[str, str]], RiskConfig]:
+    """The target weights behind ``mining_window_dollars``' portfolio row (the FMZ gate replays them), the
+    factors that failed to evaluate and the risk settings."""
+    sub, venue, factors, risk_cfg = _mining_window_inputs(panel, candidates, cfg, start=start, end=end)
+    signals, errors = portfolio_signals(sub, venue, factors, risk_cfg, trading_start=start)
+    return signals, errors, risk_cfg
 
 
 def run_factor_pnl(
