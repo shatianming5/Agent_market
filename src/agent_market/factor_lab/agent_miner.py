@@ -31,6 +31,8 @@ from .strategy_loop.config import (
 )
 
 AGENT_CHOICES = ("auto", "opencode", "hermes", "claude", "openai")
+# These run with their own terminal and file tools and no sandbox: nothing stops them reading REAL_TEST3 from disk.
+UNSANDBOXED_AGENTS = ("opencode", "hermes")
 PROBE_PREFIX = f"{sys.executable} -m agent_market.factor_lab.agent_probe"
 # Factor Lab evaluates expressions per-pair and performs cross-sectional ranking/neutralization downstream;
 # exclude panel-grouped ops (constant/NaN on single-pair slices) and full-slice 1-arg `z` (non-rolling).
@@ -50,17 +52,20 @@ def resolve_agent(cfg: MiningConfig) -> str:
     if agent not in AGENT_CHOICES:
         raise ValueError(f"unsupported --agent {agent!r}; choose from {', '.join(AGENT_CHOICES)}")
     if agent == "auto":
-        found = [name for name in ("opencode", "hermes") if shutil.which(name)]
-        if not found:
+        if not shutil.which("claude"):
             raise RuntimeError(
-                "agentic `mine` needs an external agent CLI but neither `opencode` nor `hermes` is on PATH. "
-                "Install one of them, pass `--agent claude` (Claude Code CLI) or `--agent openai` (OpenAI-compatible API), "
-                "or pass `--legacy-loop` for the previous batch miner."
+                "agentic `mine` with `--agent auto` needs the `claude` CLI on PATH. Install it, or choose: "
+                "`--agent openai` (OpenAI-compatible API, no tools); `--agent opencode` or `--agent hermes` together "
+                "with `--allow-unsandboxed-agent` (they run without a sandbox); or `--legacy-loop` for the previous "
+                "batch miner."
             )
-        agent = found[0]
-        # An opencode without a configured model falls through to hermes when hermes exists.
-        if agent == "opencode" and "hermes" in found and not (cfg.agent_model or _opencode_cli_env().get("OPENCODE_MODEL")):
-            agent = "hermes"
+        agent = "claude"
+    if agent in UNSANDBOXED_AGENTS and not cfg.allow_unsandboxed_agent:
+        raise RuntimeError(
+            f"`--agent {agent}` runs without a sandbox: its terminal and file tools can read any file this user can, "
+            "REAL_TEST3 data included. Pass `--allow-unsandboxed-agent` to run it anyway (the run is then recorded "
+            "with `agent_sandboxed: false`), or use `--agent claude` or `--agent openai`."
+        )
     if agent == "opencode":
         env = _opencode_cli_env()
         if not (cfg.agent_model or env.get("OPENCODE_MODEL")):

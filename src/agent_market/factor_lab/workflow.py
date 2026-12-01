@@ -241,7 +241,8 @@ def _retire_previous_result(tag: str, root: Path) -> None:
 
 def _summary_md(summary: Mapping[str, Any]) -> str:
     lines = [f"# Agentic factor workflow `{summary['tag']}`", "", f"- status: **{summary['status']}**",
-             f"- agent: {summary['agent']}", f"- holdout (REAL_TEST3): {summary['real_test3']}",
+             f"- agent: {summary['agent']} (agent_sandboxed: {str(summary['agent_sandboxed']).lower()})",
+             f"- holdout (REAL_TEST3): {summary['real_test3']}",
              f"- pre-holdout cut: {summary['pre_holdout_cut']}", f"- survivors: {summary['n_survivors']}",
              f"- selected for audit: {summary['n_selected']}, passed factor audit: {summary['n_audit_passed']}",
              f"- portfolio gate ({summary['portfolio_gate_mode']}): {summary['portfolio_gate_status']}"]
@@ -292,8 +293,12 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         "allowed_columns": sorted(set(base_cols) | {"open", "high", "low", "close", "volume"}),
         "feature_stats": feature_stats, "usable_features": usable,
     }
-    _write_json(wdir / "prepare.json", {"tag": tag, "agent": agent, "pairs": pairs, "rows": int(len(panel)),
-                                        "config": asdict(cfg), **prepared})
+    # A resumed run keeps the loops an earlier agent wrote, so one unsandboxed agent marks the whole result.
+    earlier = json.loads((wdir / "prepare.json").read_text(encoding="utf-8")) if resume and (wdir / "prepare.json").exists() else {}
+    sandboxed = (agent not in agent_miner.UNSANDBOXED_AGENTS and earlier.get("agent") not in agent_miner.UNSANDBOXED_AGENTS
+                 and earlier.get("agent_sandboxed", True))
+    _write_json(wdir / "prepare.json", {"tag": tag, "agent": agent, "agent_sandboxed": sandboxed, "pairs": pairs,
+                                        "rows": int(len(panel)), "config": asdict(cfg), **prepared})
     store = FactorMemoryStore(repo_paths.global_factor_memory_path())
 
     # Stages 2-3: agent generation + deterministic re-evaluation, checkpointed per loop.
@@ -359,7 +364,8 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
 
     # Stage 5: publish or fail closed.
     summary: Dict[str, Any] = {
-        "tag": tag, "agent": agent, "status": "passed" if not failed_gates else "gate_failed",
+        "tag": tag, "agent": agent, "agent_sandboxed": sandboxed,
+        "status": "passed" if not failed_gates else "gate_failed",
         "real_test3": list(cfg.real_test3), "pre_holdout_cut": cut, "loops": int(cfg.rounds),
         "n_survivors": len(survivors), "n_selected": len(selected), "n_audit_passed": audit["n_passed"],
         "portfolio_gate_mode": gate["mode"], "portfolio_gate_status": gate["status"],
@@ -389,7 +395,8 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     out = repo_paths.user_data_root() / f"freqai_expressions_{tag}.json"
     manifest = mining.mining_lane_manifest(cfg)
     _write_json(out, {"version": f"lab-{tag}-agentic", "workflow": "agentic", "portfolio_gate": gate["mode"],
-                      "real_test3": list(cfg.real_test3), "holdout_look": look, **manifest, "intraday": manifest,
+                      "agent_sandboxed": sandboxed, "real_test3": list(cfg.real_test3), "holdout_look": look,
+                      **manifest, "intraday": manifest,
                       "expressions": rows})
     from .deploy import sync_to_hub
 

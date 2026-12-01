@@ -94,3 +94,16 @@ def test_mine_cli_rejects_reversed_split_window() -> None:
     args = parser.parse_args(["mine", "--train", "2025-12-01:2025-10-01"])
     with pytest.raises(SystemExit, match="--train start must be before end"):
         args.func(args)
+
+
+def test_mine_cli_passes_the_unsandboxed_agent_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts import factor_lab
+
+    captured: list = []
+    monkeypatch.setattr(factor_lab.mining, "mine", lambda cfg, *, tag, resume: captured.append(cfg) or [])
+    parser = factor_lab.build_parser()
+    for flag in ([], ["--allow-unsandboxed-agent"]):
+        args = parser.parse_args(["mine", "--agent", "hermes", *flag])
+        args.func(args)
+
+    assert [(cfg.agent, cfg.allow_unsandboxed_agent) for cfg in captured] == [("hermes", False), ("hermes", True)]
