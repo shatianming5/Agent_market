@@ -251,8 +251,8 @@ def _assert_published(env: dict) -> None:
     assert exported[0]["origin"].startswith("agent:") and exported[0]["holdout_ic"] > 0.1
 
     memory = _memory(env)
-    assert [c["expression"] for c in memory["factor_cards"] if c["gate_pass"]] == [GOOD]
-    assert "holdout_ic" not in memory["factor_cards"][0]["metrics"]
+    assert [c["expression"] for c in memory["factor_cards"]] == [GOOD] and "gate_pass" not in memory["factor_cards"][0]
+    assert set(memory["factor_cards"][0]["metrics"]) == {"weighted_score", "oos_ic", "neutralized_ic", "exposure_r2"}
     assert BAD in [c["detail"]["expression"] for c in memory["failure_cards"]]
     with sqlite3.connect(env["hub"]) as conn:
         assert [r[0] for r in conn.execute("SELECT expression FROM factors")] == [GOOD]
@@ -404,6 +404,9 @@ def test_frozen_selection_passes_or_fails_as_a_whole_and_memory_keeps_search_per
     assert report["pass_rate"] == 0.5 and report["status"] == "failed"  # 1/2 < 0.7: the whole batch is rejected
     assert not (wdir / "holdout_candidates.json").exists() and not env["expressions"].exists()
     assert [c["detail"]["expression"] for c in _memory(env)["failure_cards"]] == ["legacy_holdout_leak"]
+    # The frozen selection is in memory although REAL_TEST3 rejected it: a card never says what the holdout said.
+    assert sorted(c["expression"] for c in _memory(env)["factor_cards"]) == sorted([GOOD, FLIP])
+    examples_after_failure = agent_miner.memory_examples(FactorMemoryStore(_memory_path(env)), _cfg(market))
 
     selected = workflow.run_agentic_factor_workflow(_cfg(market, holdout_min_pass_rate=0.5), tag="unit", resume=True)
 
@@ -418,8 +421,9 @@ def test_frozen_selection_passes_or_fails_as_a_whole_and_memory_keeps_search_per
     assert export["holdout_look"] == summary["holdout_look"] != failed_look
     assert "set #2 tried on this window, 2 holdout run(s)" in (env["state"] / "workflow_summary.md").read_text()
     memory = _memory(env)
-    assert sorted(c["expression"] for c in memory["factor_cards"] if c["gate_pass"]) == sorted(order)
-    assert all("holdout_ic" not in c["metrics"] for c in memory["factor_cards"])
+    assert sorted(c["expression"] for c in memory["factor_cards"]) == sorted(order)
+    assert all("gate_pass" not in c and "holdout_ic" not in c["metrics"] for c in memory["factor_cards"])
+    assert agent_miner.memory_examples(FactorMemoryStore(_memory_path(env)), _cfg(market)) == examples_after_failure
     assert [c["detail"]["expression"] for c in memory["failure_cards"]] == ["legacy_holdout_leak"]
 
 
@@ -463,6 +467,39 @@ def test_avoid_examples_are_the_most_recent_failures(tmp_path: Path) -> None:
     avoid = agent_miner.memory_examples(store, mining.MiningConfig(timeframe="4h"))["avoid_examples"]
 
     assert [a["expression"] for a in avoid] == ["e0", *(f"e{i}" for i in range(11, 2, -1))]  # e1 and e2 are the oldest
+
+
+def test_prompt_is_the_same_whatever_real_test3_wrote_on_the_cards(tmp_path: Path) -> None:
+    from agent_market.factor_memory import FactorMemoryStore
+
+    cfg = mining.MiningConfig(timeframe="4h")
+
+    def prompt(holdout: dict) -> tuple:
+        """Three 4h cards with TRAIN3 + VAL3 scores 0.3 / 0.2 / 0.1, plus whatever REAL_TEST3 left on each."""
+        store = FactorMemoryStore(tmp_path / "memory.json")  # never saved: each call starts empty
+        store.merge_payload({"factor_cards": [
+            {"card_id": f"t:{i}", "name": f"f{i}", "expression": f"e{i}", "hypothesis": "h", "timeframe": tf,
+             "universe": ["BTC/USDT:USDT"], "target_col": "y", "run_id": "t", "category_tags": ["momentum"],
+             **holdout.get(i, {}), "metrics": {"weighted_score": 0.3 - i / 10, "oos_ic": 0.03, "neutralized_ic": 0.02,
+                                               "exposure_r2": 0.1, **holdout.get(i, {}).get("metrics", {})}}
+            for i, tf in enumerate(["4h", "4h", "4h", "1h"])]})
+        ctx = agent_miner.write_context(
+            tmp_path / "loop", tag="t", loop=1, cfg=cfg, panel_path=tmp_path / "panel.feather", panel_max_date="2024-03-01",
+            cut="2024-03-20", allowed_columns=[], feature_stats={}, usable_features=[], survivors=[],
+            memory=agent_miner.memory_examples(store, cfg), rejection_stats={})
+        return (ctx["factor_cards"], (tmp_path / "loop" / "prompt.md").read_text(),
+                (tmp_path / "loop" / "context" / "prepare.json").read_text())
+
+    passed_first = prompt({0: {"gate_pass": True, "pareto": True, "metrics": {"holdout_ic": 0.4, "blind_ic": 0.4}}})
+    passed_last = prompt({1: {"gate_pass": True, "holdout_turnover": 0.2},
+                          2: {"gate_pass": True, "metrics": {"holdout_ic": 0.9, "holdout_exposure_r2": 0.0}}})
+
+    assert passed_first == passed_last == prompt({})
+    cards = passed_first[0]
+    assert [c["expression"] for c in cards] == ["e0", "e1", "e2"]  # best TRAIN3 + VAL3 score first; the 1h card is out
+    assert {k for c in cards for k in [*c, *c["metrics"]]} == {
+        "card_id", "name", "expression", "hypothesis", "timeframe", "universe", "category_tags", "metrics",
+        "weighted_score", "oos_ic", "neutralized_ic", "exposure_r2"}
 
 
 def test_openai_reply_json_skips_prose_braces(tmp_path: Path) -> None:

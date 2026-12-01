@@ -8,9 +8,12 @@
                factors on the pre-holdout panel, freezes ``selected``; the whole selection then passes
                or fails the REAL_TEST3 factor audit and portfolio gate (FMZ backtest). A REAL_TEST3
                dollar bill (holdout_factor_pnl) is exported for reading only.
-5. publish   - only when every gate passes, all of ``selected``: freqai_expressions_<tag>.json, factor
-               cards, FactorHub. Otherwise run-local diagnostics, status gate_failed, RuntimeError.
-               FactorMemory only ever receives search-period (Stage 2/3) information.
+5. publish   - only when every gate passes, all of ``selected``: freqai_expressions_<tag>.json and
+               FactorHub. Otherwise run-local diagnostics, status gate_failed, RuntimeError.
+
+FactorMemory only ever receives search-period (TRAIN3 + VAL3) information: Stage 3 failure cards, and the
+factor cards of the frozen ``selected``, written before REAL_TEST3 is read and the same whether the
+holdout then passes or fails.
 """
 from __future__ import annotations
 
@@ -324,6 +327,17 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     holdout_pnl: Dict[str, Any] = {}
     look: Dict[str, Any] = {}
     if selected:
+        # The frozen selection goes to memory before REAL_TEST3 is read, whatever the holdout then says: a card
+        # that existed only after a pass would carry the REAL_TEST3 verdict into the next run's prompt.
+        store.merge_payload({"factor_cards": [
+            {"card_id": f"{tag}:{row['name']}", "name": row["name"], "expression": cand.expression,
+             "hypothesis": cand.hypothesis, "timeframe": cfg.timeframe, "universe": pairs, "target_col": TARGET_COL,
+             "metrics": {"weighted_score": row["fitness"], "oos_ic": row["oos_ic"],  # TRAIN3 + VAL3 metrics only
+                         "neutralized_ic": row["neutralized_ic"], "exposure_r2": row["exposure_r2"]},
+             "run_id": tag, "category_tags": list(row["family_tags"])}
+            for cand, row in ((c, mining._candidate_export_row(c, i)) for i, c in enumerate(selected))  # noqa: SLF001
+        ]})
+        store.save()
         look = _record_holdout_look(tag, cfg, selected)
         audit = holdout_audit.audit_factors(big, selected, cfg, out_dir=wdir, base_feats=usable or base_cols)
         # Read-only REAL_TEST3 bill: exported, never used to filter or reorder `selected`, never sent to memory.
@@ -377,15 +391,6 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     _write_json(out, {"version": f"lab-{tag}-agentic", "workflow": "agentic", "portfolio_gate": gate["mode"],
                       "real_test3": list(cfg.real_test3), "holdout_look": look, **manifest, "intraday": manifest,
                       "expressions": rows})
-    store.merge_payload({"factor_cards": [
-        {"card_id": f"{tag}:{row['name']}", "name": row["name"], "expression": row["expression"],
-         "hypothesis": row["hypothesis"], "timeframe": cfg.timeframe, "universe": pairs, "target_col": TARGET_COL,
-         "metrics": {"weighted_score": row["fitness"], "oos_ic": row["oos_ic"],  # TRAIN3 + VAL3 metrics only
-                     "neutralized_ic": row["neutralized_ic"], "exposure_r2": row["exposure_r2"]},
-         "gate_pass": True, "run_id": tag, "category_tags": list(row["family_tags"])}
-        for row in rows
-    ]})
-    store.save()
     from .deploy import sync_to_hub
 
     hub = sync_to_hub(name=str(out), activate=False, deployment_name=f"mine_{tag}",

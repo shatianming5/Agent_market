@@ -82,8 +82,24 @@ def probe_command(context_path: Path) -> str:
     return f'{PROBE_PREFIX} --context {context_path} --expr="<EXPR>"'
 
 
+# Everything a factor card may show an agent. All of it is TRAIN3 + VAL3: `gate_pass` (written by older runs only
+# after REAL_TEST3 passed), `metrics.holdout_ic` and anything else a card carries never selects, orders or
+# appears in a prompt.
+PROMPT_CARD_FIELDS = ("card_id", "name", "expression", "hypothesis", "timeframe", "universe", "category_tags")
+PROMPT_CARD_METRICS = ("weighted_score", "oos_ic", "neutralized_ic", "exposure_r2")
+
+
 def memory_examples(store: FactorMemoryStore, cfg: MiningConfig) -> Dict[str, List[Dict[str, Any]]]:
-    factor_cards = store.query_factor_cards(top_n=5, timeframe=cfg.timeframe, require_gate_pass=True)
+    def score(card: Mapping[str, Any]) -> float:  # TRAIN3 + VAL3 fitness
+        value = (card.get("metrics") or {}).get("weighted_score")
+        return float(value) if isinstance(value, (int, float)) else 0.0
+
+    cards = [c for c in store.factor_cards if str(c.get("timeframe") or "").strip() == str(cfg.timeframe).strip()]
+    factor_cards = [
+        {**{k: card.get(k) for k in PROMPT_CARD_FIELDS},
+         "metrics": {k: v for k, v in (card.get("metrics") or {}).items() if k in PROMPT_CARD_METRICS}}
+        for card in sorted(cards, key=score, reverse=True)[:5]
+    ]
     avoid = []
     cards = store.query_failure_cards(top_n=len(store.failure_cards), timeframe=cfg.timeframe)
     # Older runs wrote REAL_TEST3 (stage "holdout") failure cards; they must never reach the agent.
