@@ -5,21 +5,20 @@
   past that cut are masked (so the label horizon cannot leak either).
 * ``audit_factors``: pass/fail audit of the frozen selection as a whole, evaluated
   only on rows in ``[real_test3[0], real_test3[1])`` (pre-holdout history is only warm-up).
-* ``run_portfolio_gate``: mandatory, fail-closed rank-backtest and/or
-  mine-lean-gate on the same frozen window.
+* ``run_portfolio_gate``: mandatory, fail-closed FMZ backtest of the frozen
+  selection's target weights on the same window (``fmz_gate``).
 """
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Sequence
+from typing import Any, Dict, List, Sequence
 
 import numpy as np
 import pandas as pd
 
 from . import fitness as F
-from . import mine_lean_gate, mining, rank_portfolio, validation
+from . import fmz_gate, mining, validation
 from .mining_state import CandidateRecord, MiningConfig
 from .purification import residual_exposure_r2
 from .timeframes import timeframe_minutes
@@ -198,100 +197,19 @@ def audit_factors(
     return summary
 
 
-def _rank_gate(cfg: MiningConfig, *, tag: str, candidate_state: Path, pairs: Sequence[str]) -> Dict[str, Any]:
-    thresholds = {
-        "min_final_equity": float(cfg.lean_gate_min_final_equity),
-        "max_drawdown_pct": float(cfg.lean_gate_max_drawdown_pct),
-        "min_trades": int(cfg.lean_gate_min_trades),
-    }
-    try:
-        result = rank_portfolio.rank_backtest(
-            tag=f"{tag}_holdout_rank",
-            venue=mining._effective_lean_gate_venue(cfg),  # noqa: SLF001
-            timeframe=cfg.timeframe,
-            data_venue=mining._effective_lean_gate_data_venue(cfg),  # noqa: SLF001
-            pairs=list(pairs),
-            n=int(cfg.export_n),
-            start=cfg.real_test3[0],
-            end=cfg.real_test3[1],
-            candidate_state=candidate_state,
-            **mining._lean_gate_rank_kwargs(cfg),  # noqa: SLF001
-        )
-    except Exception as exc:  # noqa: BLE001 - any backtest error fails the gate closed
-        return {"status": STATUS_FAILED, "reason": f"rank backtest failed: {exc}", "violations": [str(exc)[:300]],
-                "thresholds": thresholds}
-    violations = []
-    if float(result.get("end_equity", 0.0)) <= thresholds["min_final_equity"]:
-        violations.append(f"end_equity={result.get('end_equity')} <= {thresholds['min_final_equity']}")
-    if float(result.get("max_drawdown_pct", 1e9)) > thresholds["max_drawdown_pct"]:
-        violations.append(f"max_drawdown_pct={result.get('max_drawdown_pct')} > {thresholds['max_drawdown_pct']}")
-    if int(result.get("trades", 0)) < thresholds["min_trades"]:
-        violations.append(f"trades={result.get('trades')} < {thresholds['min_trades']}")
-    return {
-        "status": STATUS_FAILED if violations else STATUS_PASSED,
-        "reason": "; ".join(violations) or "rank backtest gate passed",
-        "violations": violations,
-        "thresholds": thresholds,
-        "result": result,
-    }
-
-
-def _lean_gate(cfg: MiningConfig, *, tag: str, candidate_state: Path, pairs: Sequence[str], out_dir: Path) -> Dict[str, Any]:
-    lean_bin = str(cfg.lean_gate_bin or "lean")
-    if not (shutil.which(lean_bin) or Path(lean_bin).expanduser().exists()):
-        return {"status": STATUS_FAILED, "reason": f"LEAN binary not found: {lean_bin}",
-                "violations": [f"LEAN binary not found: {lean_bin}"]}
-    result = mine_lean_gate.run_mine_lean_gate(
-        tag=tag,
-        n=int(cfg.export_n),
-        candidate_state=candidate_state,
-        run_id="holdout",
-        output=out_dir / "lean_gate",
-        rank_tag=f"{tag}_holdout_lean",
-        venue=mining._effective_lean_gate_venue(cfg),  # noqa: SLF001
-        timeframe=cfg.timeframe,
-        data_venue=mining._effective_lean_gate_data_venue(cfg),  # noqa: SLF001
-        pairs=list(pairs),
-        start=cfg.real_test3[0],
-        end=cfg.real_test3[1],
-        lean_bin=lean_bin,
-        lean_timeout=int(cfg.lean_gate_timeout) if int(cfg.lean_gate_timeout or 0) > 0 else None,
-        lean_data_root=str(cfg.lean_gate_data_root or "") or None,
-        lean_required_status=str(cfg.lean_gate_required_status or "ok"),
-        min_final_equity=float(cfg.lean_gate_min_final_equity),
-        max_drawdown_pct=float(cfg.lean_gate_max_drawdown_pct),
-        min_trades=int(cfg.lean_gate_min_trades),
-        force=True,
-        rank_kwargs=mining._lean_gate_rank_kwargs(cfg),  # noqa: SLF001
-    )
-    return {
-        "status": STATUS_PASSED if result.get("status") == mine_lean_gate.STATUS_PASSED else STATUS_FAILED,
-        "reason": str(result.get("reason") or ""),
-        "violations": list(result.get("violations") or []),
-        "summary": str(out_dir / "lean_gate" / "mine_lean_gate.json"),
-    }
-
-
 def run_portfolio_gate(
     cfg: MiningConfig,
+    panel: pd.DataFrame,
+    selected: Sequence[CandidateRecord],
     *,
-    tag: str,
     candidate_state: Path,
-    pairs: Sequence[str],
     out_dir: Path,
 ) -> Dict[str, Any]:
-    """Run the mandatory portfolio gate(s) on REAL_TEST3 and write portfolio_gate.json."""
-    mode = str(cfg.portfolio_gate or "both")
-    if mode not in {"both", "rank", "lean"}:
-        raise ValueError(f"portfolio_gate must be both, rank or lean, got {mode!r}")
-    gates: Dict[str, Mapping[str, Any]] = {}
-    if mode in {"rank", "both"}:
-        gates["rank"] = _rank_gate(cfg, tag=tag, candidate_state=candidate_state, pairs=pairs)
-    if mode in {"lean", "both"}:
-        gates["lean"] = _lean_gate(cfg, tag=tag, candidate_state=candidate_state, pairs=pairs, out_dir=out_dir)
+    """Run the mandatory FMZ portfolio gate on REAL_TEST3 and write portfolio_gate.json."""
+    gates = {"fmz": fmz_gate.run_gate(cfg, panel, selected, out_dir=out_dir)}
     failed = [name for name, gate in gates.items() if gate.get("status") != STATUS_PASSED]
     payload = {
-        "mode": mode,
+        "mode": "fmz",
         "window": list(cfg.real_test3),
         "candidate_state": str(candidate_state),
         "status": STATUS_FAILED if failed else STATUS_PASSED,

@@ -75,12 +75,12 @@ python scripts/factor_lab.py shadow-step --shadow-id okx_4h_shadow --refresh-ohl
 python scripts/factor_lab.py shadow-reconcile --shadow-id okx_4h_shadow --fail-on-drift  # 影子盘虚拟净值 vs factor-pnl 预期对账
 ```
 
-`mine` 默认走 Agentic workflow，需要本机装有 `opencode` 或 `hermes`（或 `--agent openai`；`--agent claude` 用无头 `claude -p`，`auto` 不会选 claude，须显式指定，权限仅限循环目录内文件读写和 probe 命令），否则在加载数据前报错；REAL_TEST3 gate 不过时不导出、不同步 Factor Hub，退出码非 0。冻结前在 VAL3 上按美元账单剔除 `fee_vampire` / `loser` 因子（`--no-prune-vampires` 关闭），REAL_TEST3 美元账单（`workflow/holdout_factor_pnl.md`）只导出、不参与筛选。详见 [Factor Lab 说明](docs/features/factor_lab/README.md#agentic-mine-workflow)。
+`mine` 默认走 Agentic workflow，需要本机装有 `opencode` 或 `hermes`（或 `--agent openai`；`--agent claude` 用无头 `claude -p`，`auto` 不会选 claude，须显式指定，权限仅限循环目录内文件读写和 probe 命令），否则在加载数据前报错；REAL_TEST3 的组合 gate 是 FMZ 云回测（本地算目标权重，FMZ 撮合记账；需要 `~/.config/fmz/mcp.json` 和空闲回测槽，缺任何一个都按失败处理）；REAL_TEST3 gate 不过时不导出、不同步 Factor Hub，退出码非 0。冻结前在 VAL3 上按美元账单剔除 `fee_vampire` / `loser` 因子（`--no-prune-vampires` 关闭），REAL_TEST3 美元账单（`workflow/holdout_factor_pnl.md`）只导出、不参与筛选。详见 [Factor Lab 说明](docs/features/factor_lab/README.md#agentic-mine-workflow)。
 
 ## 测试
 
 ```bash
-make test        # tests/ 下 21 个测试文件（factor_lab + factor_hub，共 303 个用例）
+make test        # tests/ 下 22 个测试文件（factor_lab + factor_hub，共 328 个用例）
 make compile     # AST 编译检查
 make cli-help    # factor_lab CLI --help
 ```

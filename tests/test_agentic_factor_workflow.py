@@ -13,9 +13,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from fmz_fake import FakeFmz, bars_from_panel
+
 from agent_market.factor_hub import db as hub_db
-from agent_market.factor_lab import agent_miner, agent_probe, holdout_audit, mine_lean_gate, mining, workflow
-from agent_market.factor_lab.lean_bridge import research_metrics_from_artifact
+from agent_market.factor_lab import agent_miner, agent_probe, holdout_audit, mining, workflow
+from agent_market.factor_lab.fmz_basket import backtest as fmz_backtest
 
 # 24 pairs: the per-date exposure regression has 11 regressors, so 12 pairs would leave ~1 dof and
 # strip most of any factor's IC (residual_ic_ratio < the rank portfolio's 0.8 selection gate).
@@ -63,15 +65,6 @@ rows = [
 print("wrote", len(rows), "candidates")
 """
 
-FAKE_LEAN = """#!{python}
-import json, sys
-from pathlib import Path
-project = Path(sys.argv[2])
-(project / "backtests").mkdir(exist_ok=True)
-(project / "backtests" / "fake-summary.json").write_text(json.dumps({{"statistics": {{}}}}), encoding="utf-8")
-"""
-
-
 def _write_market(root: Path) -> Path:
     rng = np.random.default_rng(7)
     dates = pd.date_range("2023-12-01", "2024-05-22", freq="4h", tz="UTC", inclusive="left")
@@ -98,8 +91,11 @@ def market(tmp_path_factory: pytest.TempPathFactory) -> dict:
     root = tmp_path_factory.mktemp("agentic_market")
     feature_file = root / "features.json"
     feature_file.write_text('{"features": []}', encoding="utf-8")
-    return {"user_data": root / "user_data", "data_dir": _write_market(root / "user_data"),
-            "cache": root / "cache", "features": feature_file}
+    data_dir = _write_market(root / "user_data")
+    ohlc = pd.concat([pd.read_feather(data_dir / f"{t}_USDT_USDT-4h-futures.feather").assign(__pair__=f"{t}/USDT")
+                      for t in TOKENS])
+    return {"user_data": root / "user_data", "data_dir": data_dir, "cache": root / "cache", "features": feature_file,
+            "fmz_bars": bars_from_panel(ohlc)}  # what the fake FMZ backtester trades on
 
 
 @pytest.fixture
@@ -121,18 +117,19 @@ def env(market: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
     monkeypatch.setattr(mining, "LAB_STATE", tmp_path / "lab_state")
     monkeypatch.setattr(mining, "FEATURE_FILE", market["features"])
     monkeypatch.setattr(holdout_audit, "RANDOM_BASELINE_N", 4)  # production uses 20; keeps the suite fast
+    fmz = FakeFmz(market["fmz_bars"])  # the portfolio gate's FMZ account: no network, no key file
+    monkeypatch.setattr(fmz_backtest, "call_tool", fmz)
     out_file = market["user_data"] / "freqai_expressions_unit.json"
     out_file.unlink(missing_ok=True)
     return {"tmp": tmp_path, "bin": bin_dir, "log": tmp_path / "agent_calls.jsonl", "expressions": out_file,
-            "state": tmp_path / "lab_state" / "mining" / "unit", "hub": tmp_path / "hub.db"}
+            "state": tmp_path / "lab_state" / "mining" / "unit", "hub": tmp_path / "hub.db", "fmz": fmz}
 
 
 def _cfg(market: dict, **overrides) -> mining.MiningConfig:
     base = dict(
         timeframe="4h", data_venue="okx", data_dir=str(market["data_dir"]), pairs=",".join(f"{t}/USDT" for t in TOKENS),
         cache_dir=str(market["cache"]), rounds=1, workflow_mode=True, agent="opencode", agent_model="fake/model",
-        portfolio_gate="rank",  # default portfolio thresholds: equity > 1.0, drawdown <= 25%, trades >= 80
-        **WINDOWS,
+        **WINDOWS,  # default portfolio thresholds: equity > 1.0, drawdown <= 25%, trades >= 80
     )
     base.update(overrides)
     return mining.MiningConfig(**base)
@@ -214,7 +211,7 @@ def test_agent_probe_cli_scores_on_pre_holdout_panel_only(env: dict, market: dic
 
 # B3 --------------------------------------------------------------------------------------------
 
-def _assert_published(env: dict, *, gate_mode: str) -> None:
+def _assert_published(env: dict) -> None:
     loop = env["state"] / "iterations" / "loop_0001"
     for rel in ("context/prepare.json", "prompt.md", "agent_response.txt", "candidates.json", "probe_output.json",
                 "evaluation.json"):
@@ -238,13 +235,17 @@ def _assert_published(env: dict, *, gate_mode: str) -> None:
     assert row["passes"] and row["holdout_ic"] > 0.1 and row["long_short_mean"] > 0
     assert {"turnover", "autocorr_lag_1", "autocorr_lag_24", "exposure_r2", "ic_lift_vs_random"} <= set(row)
     gate = json.loads((wdir / "portfolio_gate.json").read_text())
-    assert gate["mode"] == gate_mode and gate["status"] == "passed"
-    assert set(gate["gates"]) == ({"rank", "lean"} if gate_mode == "both" else {gate_mode})
+    assert gate["mode"] == "fmz" and gate["status"] == "passed" and set(gate["gates"]) == {"fmz"}
+    result = gate["gates"]["fmz"]["result"]
+    assert result["exchange"] == "Futures_OKX" and result["trades"] >= 80 and result["final_equity_ratio"] > 1.0
+    assert json.loads(Path(result["curve"]).read_text())["final_stats"]["missed_targets"] == 0
+    assert env["fmz"].names() == ["list_backtests", "run_backtest", "get_backtest", "get_backtest", "stop_backtest"]
 
     summary = json.loads((env["state"] / "workflow_summary.json").read_text())
     assert summary["status"] == "passed" and (env["state"] / "workflow_summary.md").exists()
-    exported = json.loads(env["expressions"].read_text())["expressions"]
-    assert [r["expression"] for r in exported] == [GOOD]
+    export = json.loads(env["expressions"].read_text())
+    exported = export["expressions"]
+    assert export["portfolio_gate"] == "fmz" and [r["expression"] for r in exported] == [GOOD]
     assert {"hypothesis", "orthogonality_claim", "train_ic", "oos_ic", "val_ic", "holdout_ic", "neutralized_ic",
             "exposure_r2", "turnover", "primary_family", "sign_agree", "origin"} <= set(exported[0])
     assert exported[0]["origin"].startswith("agent:") and exported[0]["holdout_ic"] > 0.1
@@ -258,34 +259,11 @@ def _assert_published(env: dict, *, gate_mode: str) -> None:
         assert conn.execute("SELECT count(*) FROM deployments WHERE name = 'mine_unit'").fetchone()[0] == 1
 
 
-def _install_lean(env: dict, monkeypatch: pytest.MonkeyPatch, *, status: str = "ok") -> None:
-    lean = env["bin"] / "lean"
-    lean.write_text(FAKE_LEAN.format(python=sys.executable), encoding="utf-8")
-    lean.chmod(0o755)
-
-    def compare(*, rank_artifact, lean_result, output=None, timeframe=None):
-        research, _ = research_metrics_from_artifact(rank_artifact, timeframe=timeframe)
-        lean_metrics = {**research, "ending_open_positions": 0.0}
-        report = {
-            "status": status, "lean": lean_metrics, "research": research,
-            "metrics": {f: {"status": "ok", "research": research.get(f), "lean": research.get(f)}
-                        for f in ("final_equity", "max_drawdown", "trades", "orders", "turnover")},
-        }
-        if output:
-            Path(output).write_text(json.dumps(report, default=str), encoding="utf-8")
-        return report
-
-    monkeypatch.setattr(mine_lean_gate.lean_bridge, "compare_results", compare)
-
-
-def test_workflow_both_gates_with_hermes_and_lean(env: dict, market: dict, monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_lean(env, monkeypatch)
-
-    passed = workflow.run_agentic_factor_workflow(_cfg(market, agent="hermes", portfolio_gate="both"), tag="unit",
-                                                  resume=False)
+def test_workflow_fmz_gate_with_hermes(env: dict, market: dict) -> None:
+    passed = workflow.run_agentic_factor_workflow(_cfg(market, agent="hermes"), tag="unit", resume=False)
 
     assert [c.expression for c in passed] == [GOOD]
-    _assert_published(env, gate_mode="both")
+    _assert_published(env)
     calls = _calls(env["log"])
     assert len(calls) == 2 and {c["agent"] for c in calls} == {"hermes"} and calls[0]["argv"][0] == "chat"
     assert (env["state"] / "iterations" / "loop_0001" / "agent_response.txt").read_text().startswith("Hermes HERMES_HOME=")
@@ -294,42 +272,43 @@ def test_workflow_both_gates_with_hermes_and_lean(env: dict, market: dict, monke
 # B4 --------------------------------------------------------------------------------------------
 
 def test_workflow_fails_closed_without_export(env: dict, market: dict, monkeypatch: pytest.MonkeyPatch) -> None:
-    # One agent round, then resume=True re-runs only the holdout stages for each failing portfolio gate.
+    def refuse(name, arguments):
+        raise RuntimeError(f"HTTP 503 on {name}")
+
+    # One agent round, then resume=True re-runs only the holdout stages for each way the FMZ gate fails.
     cases = [
-        ("rank", {"lean_gate_min_final_equity": 10.0}, "portfolio_rank"),  # 10x in eight weeks: unreachable
-        ("both", {}, "portfolio_lean"),  # rank passes, LEAN binary missing
-        ("lean", {}, "portfolio_lean"),  # LEAN runs but its comparison fails
+        ({"lean_gate_min_final_equity": 10.0}, env["fmz"], "final_equity_ratio="),  # 10x in eight weeks: unreachable
+        ({}, refuse, "HTTP 503 on list_backtests"),  # FMZ cannot be reached
+        ({}, FakeFmz(market["fmz_bars"], edit=lambda r: {**r, "errors": 1, "error_lines": ["boom"]}), "1 error(s)"),
     ]
-    for i, (gate_mode, overrides, failed) in enumerate(cases):
-        if i == 2:
-            _install_lean(env, monkeypatch, status="failed")
-        with pytest.raises(RuntimeError, match=failed):
-            workflow.run_agentic_factor_workflow(_cfg(market, portfolio_gate=gate_mode, **overrides), tag="unit",
-                                                 resume=i > 0)
+    for i, (overrides, call, reason) in enumerate(cases):
+        monkeypatch.setattr(fmz_backtest, "call_tool", call)
+        with pytest.raises(RuntimeError, match="portfolio_fmz"):
+            workflow.run_agentic_factor_workflow(_cfg(market, **overrides), tag="unit", resume=i > 0)
 
         summary = json.loads((env["state"] / "workflow_summary.json").read_text())
-        assert summary["status"] == "gate_failed" and failed in summary["failed_gates"]
+        assert summary["status"] == "gate_failed" and summary["failed_gates"] == ["portfolio_fmz"]
         gate = json.loads((env["state"] / "workflow" / "portfolio_gate.json").read_text())
-        assert gate["mode"] == gate_mode and gate["status"] == "failed"
-        assert failed.split("_", 1)[1] in gate["failed_gates"]
+        assert gate["mode"] == "fmz" and gate["status"] == "failed" and gate["failed_gates"] == ["fmz"]
+        assert reason in gate["gates"]["fmz"]["reason"]
         assert not env["expressions"].exists()
         assert not env["hub"].exists() or sqlite3.connect(env["hub"]).execute(
             "SELECT count(*) FROM sqlite_master WHERE name = 'factors'").fetchone()[0] == 0
     assert len(_calls(env["log"])) == 2  # loop 1 + repair, only in the first run
-    # Holdout and tool (LEAN) failures stay in the run directory; memory keeps only Stage 2/3 rejections.
+    # Holdout and tool (FMZ) failures stay in the run directory; memory keeps only Stage 2/3 rejections.
     cards = _memory(env)["failure_cards"]
     assert {c["detail"]["stage"] for c in cards} == {"mining"} and GOOD not in [c["detail"]["expression"] for c in cards]
 
 
 # B5 --------------------------------------------------------------------------------------------
 
-def test_rank_gate_publishes_and_failure_memory_reaches_next_round_and_resume_skips_agent(
+def test_workflow_publishes_and_failure_memory_reaches_next_round_and_resume_skips_agent(
     env: dict, market: dict,
 ) -> None:
     passed = workflow.run_agentic_factor_workflow(_cfg(market, rounds=2), tag="unit", resume=False)
 
     assert [c.expression for c in passed] == [GOOD]
-    _assert_published(env, gate_mode="rank")
+    _assert_published(env)
     it = env["state"] / "iterations"
     assert [(c["agent"], c["argv"], c["cwd"]) for c in _calls(env["log"])] == [
         ("opencode", ["run", "-m"], str(it / "loop_0001")), ("opencode", ["run", "-m"], str(it / "loop_0001" / "repair")),

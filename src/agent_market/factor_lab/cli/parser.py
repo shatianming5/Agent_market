@@ -266,7 +266,8 @@ def build_parser():
     m.add_argument("--lean-gate-n", type=int, default=30,
                     help="[lean gate] number of mined factors selected for rank portfolio")
     m.add_argument("--lean-gate-venue", default="auto", choices=["auto", *FUTURES_VENUE_CHOICES],
-                    help="[lean gate] execution venue; auto follows futures --data-venue")
+                    help="[lean/FMZ gate] execution venue; auto follows futures --data-venue; the agentic FMZ gate "
+                         "runs on okx or binance only")
     m.add_argument("--lean-gate-data-venue", default="auto", choices=DATA_VENUE_CHOICES,
                     help="[lean gate] feature data venue; auto follows mining --data-venue")
     m.add_argument("--lean-gate-start", default="2025-12-01",
@@ -281,9 +282,12 @@ def build_parser():
                     help="[lean gate] override futures feather root for LEAN export")
     m.add_argument("--lean-gate-required-status", default="ok",
                     help="[lean gate] required lean-compare status")
-    m.add_argument("--lean-gate-min-final-equity", type=float, default=mine_lean_gate.DEFAULT_MIN_FINAL_EQUITY)
-    m.add_argument("--lean-gate-max-drawdown-pct", type=float, default=mine_lean_gate.DEFAULT_MAX_DRAWDOWN_PCT)
-    m.add_argument("--lean-gate-min-trades", type=int, default=mine_lean_gate.DEFAULT_MIN_TRADES)
+    m.add_argument("--lean-gate-min-final-equity", type=float, default=mine_lean_gate.DEFAULT_MIN_FINAL_EQUITY,
+                    help="[lean/FMZ gate] final equity / initial equity must be above this")
+    m.add_argument("--lean-gate-max-drawdown-pct", type=float, default=mine_lean_gate.DEFAULT_MAX_DRAWDOWN_PCT,
+                    help="[lean/FMZ gate] maximum drawdown percent")
+    m.add_argument("--lean-gate-min-trades", type=int, default=mine_lean_gate.DEFAULT_MIN_TRADES,
+                    help="[lean/FMZ gate] minimum trade count; the agentic FMZ gate counts entries from flat")
     m.add_argument("--lean-gate-rank-top-k", type=int, default=2,
                     help="[lean gate] rank portfolio active factor count")
     m.add_argument("--lean-gate-gross-cap", type=float, default=2.0)
@@ -292,11 +296,11 @@ def build_parser():
     m.add_argument("--lean-gate-side-mode", default="short", choices=["both", "long", "short"])
     m.add_argument("--lean-gate-score-threshold", type=float, default=1.5)
     m.add_argument("--lean-gate-hold-score-threshold", type=float, default=None,
-                    help="[lean/rank gate] minimum same-side score z to retain an already-held pair")
+                    help="[lean/FMZ gate] minimum same-side score z to retain an already-held pair")
     m.add_argument("--lean-gate-hold-buffer-k", type=int, default=0,
-                    help="[lean/rank gate] rank buffer beyond top-k within which held pairs are retained")
+                    help="[lean/FMZ gate] rank buffer beyond top-k within which held pairs are retained")
     m.add_argument("--lean-gate-stop-mode", default="stateful", choices=["stateful", "none"],
-                    help="[lean/rank gate] stateful (flat until next rebalance after stop) or none (FMZ rebalance-only)")
+                    help="[lean/FMZ gate] stateful (flat until next rebalance after stop) or none (rebalance-only)")
     m.add_argument("--lean-gate-rebalance-hours", type=int, default=8)
     m.add_argument("--lean-gate-rebalance-minutes", type=int, default=0,
                     help="[lean gate] wall-clock rebalance minutes; 0 uses hours")
@@ -319,8 +323,6 @@ def build_parser():
     m.add_argument("--hermes-yolo", action="store_true")
     m.add_argument("--max-turns", type=int, default=16)
     m.add_argument("--stale-timeout", type=float, default=300.0)
-    m.add_argument("--portfolio-gate", choices=["both", "lean", "rank"], default="both",
-                    help="[agentic] mandatory REAL_TEST3 portfolio gate before export")
     m.add_argument("--export-n", type=int, default=30, help="[agentic] max factors sent to the holdout audit/export")
     m.add_argument("--export-corr-gate", type=float, default=0.65,
                     help="[agentic] |rank corr| clustering gate for the diverse export")

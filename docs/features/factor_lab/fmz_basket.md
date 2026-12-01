@@ -15,7 +15,7 @@ FMZ 策略 554997（Coinglass + 多空比的山寨永续多空篮子，当前 v1
 | `src/agent_market/factor_lab/fmz_basket/strategy_source.py` | FMZ 上运行的策略代码，数据包处是占位符。不被 import，只作为文本；必须逐字节不变（测试钉住了它的 sha256） |
 | `src/agent_market/factor_lab/fmz_basket/pack.py` | 原始数据 → 数据包（`build_pack`）；数据包 + 每次回测的参数 → FMZ 源码（`build_source`） |
 | `src/agent_market/factor_lab/fmz_basket/raw_pull.py` | 按时间窗口重拉原始数据（Coinglass 网关 + Binance 4h K 线） |
-| `src/agent_market/factor_lab/fmz_basket/backtest.py` | FMZ MCP 客户端、等回测槽位、4 组回测、完整性检查、指标 |
+| `src/agent_market/factor_lab/fmz_basket/backtest.py` | FMZ MCP 客户端、等回测槽位、单次回测（`run_backtest`，`mine` 的 FMZ 组合 gate 也用它）、4 组回测、完整性检查、指标 |
 | `src/agent_market/factor_lab/cli/commands_fmz_basket.py` | `fmz-basket` 子命令组 |
 | `tests/test_fmz_basket.py` | 离线测试 |
 

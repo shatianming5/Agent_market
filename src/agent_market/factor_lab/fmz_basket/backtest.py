@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import calendar
 import datetime as dt
+import http.client
 import json
 import math
 import statistics as st
@@ -77,8 +78,8 @@ def call_tool(name: str, arguments: Mapping[str, Any]) -> Any:
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                "Authorization": f"Bearer {tok['secret_key']}"}
     for attempt in range(3):
-        req = urllib.request.Request(tok["mcp_url"], data=body, headers=headers, method="POST")
         try:
+            req = urllib.request.Request(tok["mcp_url"], data=body, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=90) as r:
                 return parse_reply(r.read().decode())
         except urllib.error.HTTPError as e:  # never echo the request: its URL and headers carry the credentials
@@ -86,6 +87,8 @@ def call_tool(name: str, arguments: Mapping[str, Any]) -> Any:
                 time.sleep(int(e.headers.get("Retry-After") or 30))
                 continue
             raise RuntimeError(f"HTTP {e.code} on {name}") from None
+        except (ValueError, OSError, http.client.HTTPException) as e:  # these messages quote the URL or a path taken from it
+            raise RuntimeError(f"{type(e).__name__} on {name}") from None
     raise RuntimeError(f"HTTP 429 persisted on {name}")
 
 
@@ -267,15 +270,9 @@ def compute_daily_spread(pts: Sequence[Sequence[float]], begin_sec: int, end_sec
     }
 
 
-def run_group(pack_b64: str, group: str, begin: str, end: str, call: Call = call_tool,
-              sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
-    """One backtest of one group over [begin, end] (ISO UTC, e.g. 2026-09-01T00:00:00Z) -> result record."""
-    overrides, fee_taker, slippage = GROUPS[group]
-    request = {"begin": begin, "end": end, "period": "15m",
-               "exchanges": [{"exchange": "Futures_Binance", "pair": "BTC_USDT", "balance": 10000,
-                              "fee_maker": 0.02, "fee_taker": fee_taker}],
-               "slippage": slippage, "net_delay": 200, "args": {},
-               "source": build_source(pack_b64, {**DEFAULT_PARAMS, **overrides}), "language": "python"}
+def run_backtest(request: Mapping[str, Any], call: Call = call_tool,
+                 sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
+    """Wait for the slot, run one backtest to its end, read it in full and free the slot."""
     wait_for_free_slot(call, sleep)
     t0 = time.time()
     tid = call("run_backtest", request)["task_id"]
@@ -295,9 +292,23 @@ def run_group(pack_b64: str, group: str, begin: str, end: str, call: Call = call
     r = full.get("result") or {}
     pts = [[int(p[0]), float(p[1])] for p in sorted(r.get("ProfitLogs") or [], key=lambda x: x[0])]
     logs = [str(x[7]) for x in (r.get("RuntimeLogs") or []) if len(x) > 7]
+    return {"task_id": tid, "wall_sec": round(time.time() - t0, 1), "summary": res, "curve_pts": pts, "logs": logs}
+
+
+def run_group(pack_b64: str, group: str, begin: str, end: str, call: Call = call_tool,
+              sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
+    """One backtest of one group over [begin, end] (ISO UTC, e.g. 2026-09-01T00:00:00Z) -> result record."""
+    overrides, fee_taker, slippage = GROUPS[group]
+    request = {"begin": begin, "end": end, "period": "15m",
+               "exchanges": [{"exchange": "Futures_Binance", "pair": "BTC_USDT", "balance": 10000,
+                              "fee_maker": 0.02, "fee_taker": fee_taker}],
+               "slippage": slippage, "net_delay": 200, "args": {},
+               "source": build_source(pack_b64, {**DEFAULT_PARAMS, **overrides}), "language": "python"}
+    run = run_backtest(request, call, sleep)
+    res, pts, logs = run["summary"], run["curve_pts"], run["logs"]
     begin_sec, end_sec = iso_to_sec(begin), iso_to_sec(end)
     return {
-        "group": group, "begin": begin, "end": end, "task_id": tid, "wall_sec": round(time.time() - t0, 1),
+        "group": group, "begin": begin, "end": end, "task_id": run["task_id"], "wall_sec": run["wall_sec"],
         "profit": res.get("profit"), "max_drawdown": res.get("max_drawdown"), "orders": res.get("orders"),
         "errors": res.get("errors"), "error_lines": (res.get("error_lines") or [])[:5],
         "integrity": check_integrity(pts, logs, end_sec),

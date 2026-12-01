@@ -151,7 +151,6 @@ class MiningConfig:
     hermes_yolo: bool = False
     max_turns: int = 16
     stale_timeout: float = 300.0
-    portfolio_gate: str = "both"
     export_n: int = 30
     export_corr_gate: float = 0.65
     holdout_min_lift: float = 1.5
