@@ -126,6 +126,7 @@ def test_warmup_reaches_back_over_the_longest_expression_window(panel, tmp_path)
     ("roll_mean(ts_z(sig, 100), 50)", 150),  # nested windows add up
     ("shift(pct_change(close, 6), 2) * diff(sig)", 8), ("ema(sig, 20)", 60), ("impact_proxy(30)", 30),
     ("roll_mean(sig, int_window)", 0), ("roll_mean(sig,", 0),
+    ("roll_mean(sig, 24*7)", 168), ("roll_mean(ts_z(sig, 2 * (6 + 6)), 24*7)", 192),  # constant arithmetic
 ])
 def test_expression_lookback_bars(expression: str, bars: int) -> None:
     assert expression_lookback_bars(expression) == bars

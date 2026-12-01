@@ -597,10 +597,13 @@ def expression_lookback_bars(expression: str) -> int:
         name, idx = node.func.id, _WINDOW_ARG[node.func.id]
         if idx >= len(node.args):
             return inner + (name == "diff")  # diff(x) is one bar; zscore(x) has no window
-        try:
-            window = abs(int(ast.literal_eval(node.args[idx])))
-        except (ValueError, TypeError):
-            # shortcut: a window that is not a literal counts as 0, upgrade when the DSL gains computed windows
+        arg = node.args[idx]
+        if not all(isinstance(n, (ast.Constant, ast.BinOp, ast.UnaryOp, ast.operator, ast.unaryop))
+                   for n in ast.walk(arg)):
+            return inner  # shortcut: a window that reads a column counts as 0, upgrade if the DSL ever allows one
+        try:  # a number or constant arithmetic such as 24*7, as the engine evaluates it
+            window = abs(int(eval(compile(ast.Expression(arg), "<window>", "eval"), {"__builtins__": {}})))
+        except (ArithmeticError, TypeError, ValueError):
             return inner
         return inner + window * (EMA_SPANS if name == "ema" else 1)
 
