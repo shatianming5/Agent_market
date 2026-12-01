@@ -227,6 +227,8 @@ def test_probe_rejects_lookahead_functions_without_scoring_them(expr: str, monke
 
 def test_causal_forms_pass_the_lookahead_check() -> None:
     assert agent_probe.lookahead_detail("zscore(x, 20) + ts_z(x, 20) - pct_change(close, 3) + clip(x, -3, 3)") == ""
+    assert agent_probe.lookahead_detail("pct_change(close, 3.0)") == ""  # the engine reads a whole float as int
+    assert agent_probe.lookahead_detail("pct_change(close, 2.5)")
 
 
 # B3 --------------------------------------------------------------------------------------------

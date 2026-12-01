@@ -102,7 +102,7 @@ def lookahead_detail(expr: str) -> str:
 
     ``z(x)``, one-argument ``zscore(x)`` and ``winsorize(x, p)`` take their mean / std / quantiles over the whole
     series, and so do ``rank_xs`` / ``zscore_xs`` / ``corr_xs`` / ``neutralize`` on the one-pair series a candidate
-    is scored on, whatever their arguments. ``pct_change(x, n)`` reads forward unless ``n`` is a positive integer
+    is scored on, whatever their arguments. ``pct_change(x, n)`` reads forward unless ``n`` is a positive whole
     constant. The expression engine still evaluates all of them for saved libraries; a new candidate of the
     agentic ``mine`` may not.
     """
@@ -122,8 +122,8 @@ def lookahead_detail(expr: str) -> str:
                 n = ast.literal_eval(node.args[1])
             except ValueError:
                 n = None
-            if not (isinstance(n, int) and n > 0):
-                return "pct_change(x, n) needs an integer constant n > 0: n <= 0 reads later bars (look-ahead)"
+            if not (isinstance(n, (int, float)) and n > 0 and float(n).is_integer()):  # the engine takes int(n)
+                return "pct_change(x, n) needs a whole constant n > 0: n <= 0 reads later bars (look-ahead)"
     return ""
 
 
