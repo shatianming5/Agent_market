@@ -89,14 +89,11 @@ def _failure_card(tag: str, cfg: MiningConfig, pairs: Sequence[str], *, expressi
     }
 
 
-def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig, resume: bool, panel, prepared: Dict[str, Any],
+def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig, panel, prepared: Dict[str, Any],
               pairs: Sequence[str], survivors: List[CandidateRecord], evaluated: set, store: FactorMemoryStore,
               rejection_stats: Mapping[str, int]) -> Counter:
     ldir = agent_miner.loop_dir(root, loop)
     cpath = ldir / "candidates.json"
-    if not resume:
-        for stale in (cpath, ldir / "repair" / "repair.json"):
-            stale.unlink(missing_ok=True)
     ctx = agent_miner.write_context(
         ldir, tag=tag, loop=loop, cfg=cfg, survivors=survivors,
         memory=agent_miner.memory_examples(store, cfg), rejection_stats=rejection_stats, **prepared,
@@ -231,15 +228,45 @@ def _record_holdout_look(tag: str, cfg: MiningConfig, selected: Sequence[Candida
             "ledger": str(path)}
 
 
-def _retire_previous_result(tag: str, root: Path) -> None:
-    """Once a re-run starts, the earlier run's export, summary and Hub deployment stop being the tag's result.
+# What decides which rows the search sees and how they are scored: a resume reuses loops and survivors only
+# when they were produced under the same values.
+RESUME_FIELDS = ("train3", "val3", "val_windows", "real_test3", "embargo_bars", "label_period", "timeframe", "pairs",
+                 "data_venue")
+
+
+def _check_resume(tag: str, root: Path, cfg: MiningConfig) -> None:
+    """Refuse to resume a checkpoint or loops written under other windows or data than this run's (or unrecorded).
+
+    Their survivors were scored on another panel, which may reach into this run's REAL_TEST3.
+    """
+    stored = [mining.load_state_config(tag)] if (root / "latest.json").exists() else []
+    if (root / "iterations").exists():  # the loops were written by the run that last wrote prepare.json
+        prepare = root / "workflow" / "prepare.json"
+        stored.append(json.loads(prepare.read_text(encoding="utf-8")).get("config") or {} if prepare.exists() else {})
+    now = json.loads(json.dumps(asdict(cfg), default=str))
+    changed = sorted({k for old in stored for k in RESUME_FIELDS if old.get(k) != now[k]})
+    if changed:
+        raise ValueError(
+            f"cannot resume `{tag}`: its checkpoint or loops in {root} were written with other or unrecorded "
+            f"{', '.join(changed)} than this run. Pass --no-resume (they move to {root / 'superseded'}) or use a new "
+            "--tag.")
+
+
+def _retire_previous_result(tag: str, root: Path, *, resume: bool) -> None:
+    """Once a re-run starts, the earlier run's export, summary and Hub deployment stop being the tag's result,
+    and on --no-resume also its checkpoint and loops, so that no later resume picks them up.
 
     Nothing is deleted: the files move to ``<root>/superseded/<UTC>/`` (out of user_data, where
-    ``freqai_expressions*.json`` globs would still list them) and the Hub rows are renamed.
+    ``freqai_expressions*.json`` globs would still list them, and out of ``<root>/iterations``, where the probe
+    would serve them the live panel) and the Hub rows are renamed. ``workflow/`` stays: its prepare.json carries the
+    tag's ``agent_sandboxed`` mark.
     """
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    for path in (repo_paths.user_data_root() / f"freqai_expressions_{tag}.json",
-                 root / "workflow_summary.json", root / "workflow_summary.md"):
+    paths = [repo_paths.user_data_root() / f"freqai_expressions_{tag}.json",
+             root / "workflow_summary.json", root / "workflow_summary.md"]
+    if not resume:
+        paths += [root / "latest.json", *sorted(root.glob("state_*.json")), root / "iterations"]
+    for path in paths:
         if path.exists():
             dest = root / "superseded" / stamp
             dest.mkdir(parents=True, exist_ok=True)
@@ -287,7 +314,10 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         raise ValueError(f"holdout_min_pass_rate must be in (0, 1], got {cfg.holdout_min_pass_rate}")
     agent = agent_miner.resolve_agent(cfg)
     root = mining.state_dir(tag)
-    _retire_previous_result(tag, root)  # before any work: a failed or interrupted run must not leave it in place
+    if resume:
+        _check_resume(tag, root, cfg)
+    # Before any work: a failed or interrupted run must not leave the earlier result in place.
+    _retire_previous_result(tag, root, resume=resume)
     wdir = root / "workflow"
     wdir.mkdir(parents=True, exist_ok=True)
     big, base_cols = mining.build_big(
@@ -307,8 +337,8 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         "allowed_columns": sorted(set(base_cols) | {"open", "high", "low", "close", "volume"}),
         "feature_stats": feature_stats, "usable_features": usable,
     }
-    # Loops an earlier agent wrote stay in the run directory and a later resume reuses them, also after a
-    # --no-resume run that stopped early, so one unsandboxed agent marks every later result of this tag. A prepare.json
+    # Loops an earlier agent wrote stay in the run directory and a later resume reuses them. The mark is kept per tag,
+    # --no-resume included: one unsandboxed agent marks every later result of this tag. A prepare.json
     # written before the mark existed names only the last agent, not every one that wrote loops: unsandboxed.
     earlier = json.loads((wdir / "prepare.json").read_text(encoding="utf-8")) if (wdir / "prepare.json").exists() else {}
     sandboxed = agent not in agent_miner.UNSANDBOXED_AGENTS and earlier.get("agent_sandboxed", not earlier)
@@ -326,7 +356,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         print(f"[workflow] resumed after loop {start - 1}: {len(survivors)} survivors", flush=True)
     stats: Mapping[str, int] = {}
     for loop in range(start, int(cfg.rounds) + 1):
-        stats = _run_loop(loop, root=root, agent=agent, tag=tag, cfg=cfg, resume=resume, panel=panel,
+        stats = _run_loop(loop, root=root, agent=agent, tag=tag, cfg=cfg, panel=panel,
                           prepared=prepared, pairs=pairs, survivors=survivors, evaluated=evaluated,
                           store=store, rejection_stats=stats)
 

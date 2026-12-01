@@ -480,22 +480,48 @@ def test_frozen_selection_passes_or_fails_as_a_whole_and_memory_keeps_search_per
     assert [c["detail"]["expression"] for c in memory["failure_cards"]] == ["legacy_holdout_leak"]
 
 
-def test_unsandboxed_mark_outlives_no_resume(env: dict, market: dict) -> None:
-    workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)  # opencode writes loop 1
+def test_no_resume_moves_older_loops_aside_and_the_unsandboxed_mark_outlives_it(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workflow.run_agentic_factor_workflow(_cfg(market, rounds=2), tag="unit", resume=False)  # opencode writes loops 1-2
     claude = env["bin"] / "claude"
     claude.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")  # a sandboxed agent that dies at once
     claude.chmod(0o755)
-    sandboxed = {"agent": "claude", "allow_unsandboxed_agent": False}
+    sandboxed = {"agent": "claude", "allow_unsandboxed_agent": False, "rounds": 2}
     with pytest.raises(RuntimeError, match="claude CLI failed"):  # --no-resume, stopped before loop 1 is saved
         workflow.run_agentic_factor_workflow(_cfg(market, **sandboxed), tag="unit", resume=False)
-    before = len(_calls(env["log"]))
+
+    # opencode's checkpoint and loops were moved aside, not deleted, so no later resume can pick them up.
+    old = env["state"] / "superseded"
+    assert len(list(old.glob("*/latest.json"))) == 1 and len(list(old.glob("*/iterations/loop_0002/candidates.json"))) == 1
+    assert not (env["state"] / "latest.json").exists()
+    turns = []
+
+    def claude_turn(agent, ldir, prompt, cfg, *, run_id):
+        turns.append(run_id)
+        return json.dumps({"candidates": [{"name": "g", "expression": GOOD}]})
+
+    monkeypatch.setattr(agent_miner, "run_agent", claude_turn)
     workflow.run_agentic_factor_workflow(_cfg(market, **sandboxed), tag="unit", resume=True)
 
-    # The resume picked up opencode's checkpoint and called no agent, so its result is not a sandboxed one.
-    assert len(_calls(env["log"])) == before
+    assert turns == ["unit_loop0001", "unit_loop0002"]  # claude ran both loops: nothing of opencode's was reused
+    # The mark is per tag, --no-resume included: this result is still not recorded as a sandboxed one.
     summary = json.loads((env["state"] / "workflow_summary.json").read_text())
     assert (summary["agent"], summary["agent_sandboxed"]) == ("claude", False)
     assert json.loads(env["expressions"].read_text())["agent_sandboxed"] is False
+
+
+def test_resume_refuses_a_checkpoint_written_under_other_windows(env: dict, market: dict) -> None:
+    workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
+    calls = len(_calls(env["log"]))
+    # Every window moved earlier: the first run's VAL3 now lies inside this run's REAL_TEST3.
+    earlier = {"train3": ("2023-12-01", "2024-01-10"), "val3": ("2024-01-10", "2024-02-20"),
+               "val_windows": (("2024-01-10", "2024-02-20"),), "real_test3": ("2024-02-20", "2024-05-20")}
+
+    with pytest.raises(ValueError, match=r"real_test3, train3, val3, val_windows .*--no-resume"):
+        workflow.run_agentic_factor_workflow(_cfg(market, rounds=2, **earlier), tag="unit", resume=True)
+
+    assert len(_calls(env["log"])) == calls and env["expressions"].exists()  # refused before any work
 
 
 def test_prepare_json_from_before_the_mark_counts_as_unsandboxed(
