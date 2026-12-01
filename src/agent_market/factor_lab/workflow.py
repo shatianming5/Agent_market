@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import time
 from collections import Counter
 from dataclasses import asdict
@@ -180,6 +181,28 @@ def _prune_vampires(panel: Any, selected: List[CandidateRecord], cfg: MiningConf
     return kept, report
 
 
+def _retire_previous_result(tag: str, root: Path) -> None:
+    """Once a re-run starts, the earlier run's export, summary and Hub deployment stop being the tag's result.
+
+    Nothing is deleted: the files move to ``<root>/superseded/<UTC>/`` (out of user_data, where
+    ``freqai_expressions*.json`` globs would still list them) and the Hub rows are renamed.
+    """
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    for path in (repo_paths.user_data_root() / f"freqai_expressions_{tag}.json",
+                 root / "workflow_summary.json", root / "workflow_summary.md"):
+        if path.exists():
+            dest = root / "superseded" / stamp
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(dest / path.name))
+            print(f"[workflow] re-run of `{tag}`: moved {path} to {dest}", flush=True)
+    from agent_market.factor_hub import db as hub_db
+
+    if hub_db.DEFAULT_DB_PATH.exists():  # never create a Hub database just to retire nothing
+        hub_db.init_schema()
+        with hub_db.connect() as conn:
+            hub_db.retire_deployments(conn, f"mine_{tag}", f".superseded_{stamp}")
+
+
 def _summary_md(summary: Mapping[str, Any]) -> str:
     lines = [f"# Agentic factor workflow `{summary['tag']}`", "", f"- status: **{summary['status']}**",
              f"- agent: {summary['agent']}", f"- holdout (REAL_TEST3): {summary['real_test3']}",
@@ -209,6 +232,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         raise ValueError(f"holdout_min_pass_rate must be in (0, 1], got {cfg.holdout_min_pass_rate}")
     agent = agent_miner.resolve_agent(cfg)
     root = mining.state_dir(tag)
+    _retire_previous_result(tag, root)  # before any work: a failed or interrupted run must not leave it in place
     wdir = root / "workflow"
     wdir.mkdir(parents=True, exist_ok=True)
     big, base_cols = mining.build_big(

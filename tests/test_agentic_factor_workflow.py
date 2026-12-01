@@ -319,12 +319,44 @@ def test_workflow_publishes_and_failure_memory_reaches_next_round_and_resume_ski
     assert GOOD in [p["expression"] for p in ctx2["pool"]]
     assert BAD in (env["state"] / "iterations" / "loop_0002" / "prompt.md").read_text()
 
-    env["expressions"].unlink()
     passed = workflow.run_agentic_factor_workflow(_cfg(market, rounds=2), tag="unit", resume=True)
 
     assert [c.expression for c in passed] == [GOOD]
     assert len(_calls(env["log"])) == 3  # both loops were checkpointed; no new agent turns
-    assert env["expressions"].exists()
+    # The re-run moved the first export aside and, having passed, wrote its own export and Hub deployment.
+    assert env["expressions"].exists() and len(list((env["state"] / "superseded").glob("*/freqai_expressions_unit.json"))) == 1
+    with sqlite3.connect(env["hub"]) as conn:
+        assert conn.execute("SELECT count(*) FROM deployments WHERE name = 'mine_unit'").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM deployments").fetchone()[0] == 2
+
+
+def test_rerun_retires_the_earlier_export_and_hub_deployment_before_any_work(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_market.factor_lab.live_evaluator import load_live_selected_factors
+
+    workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
+    first = env["expressions"].read_text()
+    with sqlite3.connect(env["hub"]) as conn:
+        conn.execute("UPDATE deployments SET is_active = 1")  # as if someone activated it in the Hub UI
+    assert load_live_selected_factors(tag="unit")[1]["source"] == str(env["expressions"])
+
+    def interrupted(**_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mining, "build_big", interrupted)  # the re-run dies before it reaches any gate
+    with pytest.raises(KeyboardInterrupt):
+        workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=True)
+
+    assert not env["expressions"].exists() and not (env["state"] / "workflow_summary.json").exists()
+    kept = list((env["state"] / "superseded").glob("*/freqai_expressions_unit.json"))
+    assert len(kept) == 1 and kept[0].read_text() == first  # moved aside, not deleted
+    assert (kept[0].parent / "workflow_summary.json").exists()
+    with sqlite3.connect(env["hub"]) as conn:
+        rows = conn.execute("SELECT name, is_active FROM deployments").fetchall()
+    assert len(rows) == 1 and rows[0][0].startswith("mine_unit.superseded_") and rows[0][1] == 0
+    with pytest.raises(FileNotFoundError, match="no gated export"):  # not the checkpoint survivors either
+        load_live_selected_factors(tag="unit")
 
 
 def test_legacy_checkpoint_without_new_fields_still_loads(env: dict) -> None:

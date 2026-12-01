@@ -29,6 +29,7 @@ from .consensus_overlay import (
     apply_consensus_brake_to_signals,
     compute_macro_risk_brake,
 )
+from . import mining
 from .features import FUND_COLS
 from .lsr_collector import LSR_COLS, _LSR_SOURCE_MAP, apply_lsr_crowding_filter
 from .paths import EXPRESSIONS_FILE, FEATURE_FILE, FUNDING_DIR, USER_DATA, resolve_feature_file
@@ -171,6 +172,11 @@ def load_live_selected_factors(
                 expr_path = cand
                 break
         if expr_path is None:
+            if (mining.LAB_STATE / "mining" / str(tag) / "workflow").is_dir():
+                # Agentic tag: only its gated export is servable. Checkpoint survivors never passed a gate.
+                raise FileNotFoundError(
+                    f"tag `{tag}` was mined by the agentic workflow and has no gated export: its latest `mine` run "
+                    "failed a gate, was interrupted, or is still running")
             cands, src = load_candidates(str(tag))
             selected, sel_rep = select_factor_records(cands, config=SelectionConfig(n=int(max_factors)))
             if selected:
