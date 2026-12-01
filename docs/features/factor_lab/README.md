@@ -26,7 +26,7 @@ Factor Lab 是 crypto / Freqtrade 研究方向的统一 CLI，覆盖数据下载
 | `consensus-brake` | 计算 KOL 大周期共识净敞口风控刹车（`RiskBrakeDecision`）及跨所资金费率套利扫描 |
 | `fmz-basket pull` / `build` / `backtest` | FMZ 策略 554997（山寨永续篮子）：按窗口拉原始数据、构建数据包和 FMZ 源码、跑 4 组 FMZ 云回测并算指标（见 [fmz_basket.md](fmz_basket.md)） |
 | `mine` | 默认：5 阶段 Agentic 因子挖掘 workflow（见下文）；`--legacy-loop`：旧的 IC / 组合 / LLM / LEAN gate 迭代循环 |
-| `mine-export` | 导出挖掘结果 Top-N；Agentic workflow 挖过的 tag（`mining/<tag>/workflow/` 存在）不写 `freqai_expressions_<tag>.json`，直接报错（该文件只由 `mine` 在 gate 全过后写），`--diverse` 不受影响 |
+| `mine-export` | 导出挖掘结果 Top-N；Agentic workflow 挖过的 tag（`mining/<tag>/workflow/` 存在）不写 `freqai_expressions_<tag>.json`，直接报错（该文件只由 `mine` 在 gate 全过后写），`--diverse` 写自己的 `_diverse` 文件，除非该文件名正好是另一个 Agentic tag 的 gated 导出 |
 | `mine-lean-gate` | 对挖掘候选做 LEAN gate |
 | `factor-report` | 生成 IC / turnover / decay 诊断 |
 | `exposure-report` | 因子收益 exposure attribution |

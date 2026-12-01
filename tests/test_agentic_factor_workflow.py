@@ -721,7 +721,7 @@ def test_mine_export_refuses_the_gated_path_for_an_agentic_tag(
         mining.export_top("unit", diverse=True)
     # ... unless that other file is the gated export of an agentic tag named `unit_diverse`.
     (mining.state_dir("unit_diverse") / "workflow").mkdir()
-    with pytest.raises(RuntimeError, match="tag `unit_diverse` was mined by the agentic workflow"):
+    with pytest.raises(RuntimeError, match="tag `unit_diverse` was mined by the agentic workflow.*tag `unit` collides"):
         mining.export_top("unit", diverse=True)
 
 

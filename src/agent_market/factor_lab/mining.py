@@ -1576,8 +1576,10 @@ def export_top(
                   else "unfinished (no workflow_summary.json)")
         raise RuntimeError(
             f"tag `{owner.name}` was mined by the agentic workflow (status: {status}); user_data/{out_name} is "
-            "written only by `mine` itself, after every gate passes, so mine-export does not write it "
-            "(re-run `mine` for a gated export; `--diverse` writes ungated survivors to a file of its own)"
+            "written only by `mine` itself, after every gate passes, so mine-export does not write it ("
+            + ("re-run `mine` for a gated export; `--diverse` writes ungated survivors to a file of its own"
+               if owner.name == tag else f"the export name of tag `{tag}` collides with that tag's gated file")
+            + ")"
         )
     default_cache_dir = str(DEFAULT_CACHE_DIR)
     cache_dir_str = str(cache_dir) if cache_dir is not None else ""
