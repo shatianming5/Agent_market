@@ -26,6 +26,7 @@ from agent_market import paths as repo_paths
 from agent_market.factor_memory import FactorMemoryStore, _factor_signature
 
 from . import agent_miner, agent_probe, factor_pnl, holdout_audit, mining
+from .cache import stable_hash
 from .mining_state import CandidateRecord, MiningConfig
 
 TARGET_COL = "__fwd_ret__"
@@ -181,6 +182,38 @@ def _prune_vampires(panel: Any, selected: List[CandidateRecord], cfg: MiningConf
     return kept, report
 
 
+LOOK_THRESHOLDS = ("holdout_min_pass_rate", "holdout_min_lift", "pure_residual_exposure_r2_gate",
+                   "lean_gate_min_final_equity", "lean_gate_max_drawdown_pct", "lean_gate_min_trades")
+
+
+def _record_holdout_look(tag: str, cfg: MiningConfig, selected: Sequence[CandidateRecord]) -> Dict[str, Any]:
+    """Append this run's look at REAL_TEST3 to the cross-tag ledger. Call it before any REAL_TEST3 row is read.
+
+    ``look`` is how many distinct selection + threshold fingerprints are recorded for this window, this run
+    included; ``rows`` is every recorded holdout run on it. It only counts: nothing is refused.
+    """
+    def sign(x: float) -> int:
+        return (x > 0) - (x < 0)
+
+    path = repo_paths.artifacts_root() / "factor_lab" / "holdout_looks.jsonl"
+    row = {
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "tag": tag,
+        "real_test3": [holdout_audit._ts(x).isoformat() for x in cfg.real_test3],  # noqa: SLF001
+        "fingerprint": stable_hash({
+            # The three search-period IC signs fix every direction rule the audit and the gate apply.
+            "selection": [[c.expression, sign(c.raw_ic), sign(c.neutralized_ic), sign(c.oos_ic)] for c in selected],
+            "thresholds": {k: getattr(cfg, k) for k in LOOK_THRESHOLDS},
+        }),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row) + "\n")
+    seen = [r for r in map(json.loads, path.read_text(encoding="utf-8").splitlines())
+            if r["real_test3"] == row["real_test3"]]
+    return {"look": len({r["fingerprint"] for r in seen}), "rows": len(seen), "fingerprint": row["fingerprint"],
+            "ledger": str(path)}
+
+
 def _retire_previous_result(tag: str, root: Path) -> None:
     """Once a re-run starts, the earlier run's export, summary and Hub deployment stop being the tag's result.
 
@@ -209,6 +242,10 @@ def _summary_md(summary: Mapping[str, Any]) -> str:
              f"- pre-holdout cut: {summary['pre_holdout_cut']}", f"- survivors: {summary['n_survivors']}",
              f"- selected for audit: {summary['n_selected']}, passed factor audit: {summary['n_audit_passed']}",
              f"- portfolio gate ({summary['portfolio_gate_mode']}): {summary['portfolio_gate_status']}"]
+    if summary.get("holdout_look"):
+        look = summary["holdout_look"]
+        lines.append(f"- REAL_TEST3 look: selection + threshold set #{look['look']} tried on this window, "
+                     f"{look['rows']} holdout run(s) recorded in `{look['ledger']}`")
     if summary.get("failed_gates"):
         lines.append(f"- failed gates: {', '.join(summary['failed_gates'])}")
     if summary.get("expressions_file"):
@@ -285,7 +322,9 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     failed_gates: List[str] = []
     audit: Dict[str, Any] = {"status": holdout_audit.STATUS_FAILED, "n_passed": 0, "factors": []}
     holdout_pnl: Dict[str, Any] = {}
+    look: Dict[str, Any] = {}
     if selected:
+        look = _record_holdout_look(tag, cfg, selected)
         audit = holdout_audit.audit_factors(big, selected, cfg, out_dir=wdir, base_feats=usable or base_cols)
         # Read-only REAL_TEST3 bill: exported, never used to filter or reorder `selected`, never sent to memory.
         holdout_pnl = factor_pnl.mining_window_dollars(big, selected, cfg, start=cfg.real_test3[0],
@@ -312,7 +351,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         "portfolio_gate_mode": gate["mode"], "portfolio_gate_status": gate["status"],
         "failed_gates": failed_gates, "workflow_dir": str(wdir), "expressions_file": "",
         "val_pruned": val_pnl.get("pruned", []), "val_factor_pnl": _bill(val_pnl),
-        "holdout_factor_pnl": _bill(holdout_pnl),
+        "holdout_factor_pnl": _bill(holdout_pnl), "holdout_look": look,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     if failed_gates:
@@ -336,7 +375,8 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     out = repo_paths.user_data_root() / f"freqai_expressions_{tag}.json"
     manifest = mining.mining_lane_manifest(cfg)
     _write_json(out, {"version": f"lab-{tag}-agentic", "workflow": "agentic", "portfolio_gate": gate["mode"],
-                      "real_test3": list(cfg.real_test3), **manifest, "intraday": manifest, "expressions": rows})
+                      "real_test3": list(cfg.real_test3), "holdout_look": look, **manifest, "intraday": manifest,
+                      "expressions": rows})
     store.merge_payload({"factor_cards": [
         {"card_id": f"{tag}:{row['name']}", "name": row["name"], "expression": row["expression"],
          "hypothesis": row["hypothesis"], "timeframe": cfg.timeframe, "universe": pairs, "target_col": TARGET_COL,

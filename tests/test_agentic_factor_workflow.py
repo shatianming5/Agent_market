@@ -382,9 +382,19 @@ def test_frozen_selection_passes_or_fails_as_a_whole_and_memory_keeps_search_per
     store.save()
     monkeypatch.setenv("FAKE_AGENT_PLAN", json.dumps({"1": [GOOD, FLIP], "repair": REPAIR}))
     wdir = env["state"] / "workflow"
+    ledger = env["tmp"] / "artifacts" / "factor_lab" / "holdout_looks.jsonl"
+    real_audit, rows_at_audit = holdout_audit.audit_factors, []
+
+    def audit(*args, **kwargs):  # the look is on record before the first REAL_TEST3 row is read
+        rows_at_audit.append(len(ledger.read_text().splitlines()))
+        return real_audit(*args, **kwargs)
+
+    monkeypatch.setattr(holdout_audit, "audit_factors", audit)
 
     with pytest.raises(RuntimeError, match="factor_audit"):
         workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
+    failed_look = json.loads((env["state"] / "workflow_summary.json").read_text())["holdout_look"]
+    assert (failed_look["look"], failed_look["rows"]) == (1, 1)
 
     ctx = json.loads((env["state"] / "iterations" / "loop_0001" / "context" / "prepare.json").read_text())
     assert "legacy_holdout_leak" not in [a["expression"] for a in ctx["avoid_examples"]]
@@ -400,11 +410,43 @@ def test_frozen_selection_passes_or_fails_as_a_whole_and_memory_keeps_search_per
     order = [c.expression for c in selected]
     assert sorted(order) == sorted([GOOD, FLIP])  # FLIP failed on its own and is still kept
     assert [c["expression"] for c in json.loads((wdir / "holdout_candidates.json").read_text())["survivors"]] == order
-    assert [r["expression"] for r in json.loads(env["expressions"].read_text())["expressions"]] == order
+    export = json.loads(env["expressions"].read_text())
+    assert [r["expression"] for r in export["expressions"]] == order
+    # Same window, same frozen selection, a looser pass rate: a second distinct look, and it is on the record.
+    summary = json.loads((env["state"] / "workflow_summary.json").read_text())
+    assert rows_at_audit == [1, 2] and (summary["holdout_look"]["look"], summary["holdout_look"]["rows"]) == (2, 2)
+    assert export["holdout_look"] == summary["holdout_look"] != failed_look
+    assert "set #2 tried on this window, 2 holdout run(s)" in (env["state"] / "workflow_summary.md").read_text()
     memory = _memory(env)
     assert sorted(c["expression"] for c in memory["factor_cards"] if c["gate_pass"]) == sorted(order)
     assert all("holdout_ic" not in c["metrics"] for c in memory["factor_cards"])
     assert [c["detail"]["expression"] for c in memory["failure_cards"]] == ["legacy_holdout_leak"]
+
+
+def test_holdout_look_ledger_counts_distinct_fingerprints_per_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path))
+    up = mining.CandidateRecord(expression="close", origin="t", raw_ic=0.1, neutralized_ic=0.1, oos_ic=0.1)
+    down = mining.CandidateRecord(expression="close", origin="t", raw_ic=-0.1, neutralized_ic=-0.1, oos_ic=-0.1)
+    cfg = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"))
+
+    def look(tag, cfg, selected):
+        out = workflow._record_holdout_look(tag, cfg, selected)  # noqa: SLF001
+        return out["look"], out["rows"]
+
+    assert look("a", cfg, [up]) == (1, 1)
+    assert look("a", cfg, [up]) == (1, 2)  # the same look again: one more row, no new fingerprint
+    assert look("b", cfg, [up]) == (1, 3)  # a new tag does not reset the count for the window
+    assert look("b", cfg, [down]) == (2, 4)  # same expression, opposite direction
+    loose = mining.MiningConfig(real_test3=("2024-03-25 00:00", "2024-05-20"), lean_gate_min_trades=1)
+    assert look("b", loose, [down]) == (3, 5)  # a changed gate threshold; the window is the same instant
+    assert look("c", mining.MiningConfig(real_test3=("2024-06-01", "2024-07-01")), [up]) == (1, 1)  # another window
+
+    rows = [json.loads(line) for line in (tmp_path / "factor_lab" / "holdout_looks.jsonl").read_text().splitlines()]
+    assert [r["tag"] for r in rows] == ["a", "a", "b", "b", "b", "c"]  # append-only, in order
+    assert all(set(r) == {"at", "tag", "real_test3", "fingerprint"} and r["at"].endswith("Z") for r in rows)
+    assert rows[0]["real_test3"] == rows[4]["real_test3"] == ["2024-03-25T00:00:00+00:00", "2024-05-20T00:00:00+00:00"]
 
 
 def test_openai_reply_json_skips_prose_braces(tmp_path: Path) -> None:
