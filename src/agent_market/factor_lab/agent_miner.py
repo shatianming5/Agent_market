@@ -228,7 +228,7 @@ def _run(cmd: List[str], cwd: Path, env: Mapping[str, str], cfg: MiningConfig) -
     )
 
 
-def run_agent(agent: str, workdir: Path, prompt: str, cfg: MiningConfig, *, run_id: str) -> str:
+def run_agent(agent: str, workdir: Path, prompt: str, cfg: MiningConfig) -> str:
     """Run one agent turn in ``workdir``; returns the agent's text and saves agent_response.txt."""
     workdir.mkdir(parents=True, exist_ok=True)
     response = workdir / "agent_response.txt"
@@ -305,8 +305,6 @@ def repair_near_miss(
     candidate: Mapping[str, str],
     ctx: Mapping[str, Any],
     cfg: MiningConfig,
-    *,
-    run_id: str,
 ) -> Optional[Dict[str, str]]:
     """One directed residual repair of the best near-miss via build_refinement_prompt."""
     rdir = ldir / "repair"
@@ -335,7 +333,7 @@ def repair_near_miss(
     funcs = ", ".join(ctx.get("allowed_functions") or [])
     prompt += f"\n\nAllowed DSL functions (case-sensitive): {funcs}\nProbe with: {ctx['probe_command']}\nWrite the JSON object to {out_path}.\n"
     if not out_path.exists():
-        text = run_agent(agent, rdir, prompt, cfg, run_id=run_id)
+        text = run_agent(agent, rdir, prompt, cfg)
         data = _json_object(text) if not out_path.exists() else None
     else:
         data = None

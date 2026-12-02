@@ -600,14 +600,14 @@ def test_no_resume_moves_older_loops_aside_and_the_unsandboxed_mark_outlives_it(
     assert not (env["state"] / "latest.json").exists()
     turns = []
 
-    def claude_turn(agent, ldir, prompt, cfg, *, run_id):
-        turns.append(run_id)
+    def claude_turn(agent, ldir, prompt, cfg):
+        turns.append(ldir.name)
         return json.dumps({"candidates": [{"name": "g", "expression": GOOD}]})
 
     monkeypatch.setattr(agent_miner, "run_agent", claude_turn)
     workflow.run_agentic_factor_workflow(_cfg(market, rounds=2), tag="unit", resume=True)
 
-    assert turns == ["unit_loop0001", "unit_loop0002"]  # both loops ran again: nothing of the earlier run was reused
+    assert turns == ["loop_0001", "loop_0002"]  # both loops ran again: nothing of the earlier run was reused
     # The mark is per tag, --no-resume included: this result is still not recorded as a sandboxed one.
     summary = json.loads((env["state"] / "workflow_summary.json").read_text())
     assert (summary["agent"], summary["agent_sandboxed"]) == ("claude", False)
@@ -802,7 +802,7 @@ def test_removed_agent_channels_are_refused_and_auto_means_claude(tmp_path: Path
         with pytest.raises(ValueError, match="unsupported --agent"):
             resolve(name)
         with pytest.raises(ValueError, match="unsupported agent"):  # no default branch to fall through to
-            agent_miner.run_agent(name, tmp_path / "loop", "PROMPT", mining.MiningConfig(), run_id="r")
+            agent_miner.run_agent(name, tmp_path / "loop", "PROMPT", mining.MiningConfig())
     with pytest.raises(RuntimeError, match="(?s)--agent openai.*--legacy-loop"):
         resolve("auto")
     with pytest.raises(RuntimeError, match="`claude` on PATH"):
@@ -876,7 +876,7 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
     monkeypatch.setenv("OPENAI_API_KEY", "x")
     monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(tmp_path))
     cfg = mining.MiningConfig(agent="claude", max_turns=7)
-    assert agent_miner.run_agent("claude", tmp_path, "PROMPT", cfg, run_id="r") == "turn 1"
+    assert agent_miner.run_agent("claude", tmp_path, "PROMPT", cfg) == "turn 1"
     cmd, kwargs = calls[0]
     assert cmd[:3] == ["claude", "-p", "PROMPT"] and kwargs["cwd"] == str(tmp_path)
     assert "HOME" in kwargs["env"] and kwargs["env"]["AGENT_MARKET_USER_DATA_ROOT"] == str(tmp_path)
@@ -893,7 +893,7 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
     assert (tmp_path / "agent_response.txt").read_text(encoding="utf-8") == "turn 1"
 
     with pytest.raises(RuntimeError, match="exit code 1"):
-        agent_miner.run_agent("claude", tmp_path, "PROMPT", mining.MiningConfig(agent_model="sonnet"), run_id="r")
+        agent_miner.run_agent("claude", tmp_path, "PROMPT", mining.MiningConfig(agent_model="sonnet"))
     cmd = calls[1][0]
     assert cmd[cmd.index("--model") + 1] == "sonnet"
     assert (tmp_path / "agent_response.txt").read_text(encoding="utf-8") == "turn 2"
@@ -906,7 +906,7 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
             c, 1, stdout='{"results": [{"passes": false}]}\nError: Reached max turns (20)\n'
         ),
     )
-    max_out = agent_miner.run_agent("claude", tmp_path, "PROMPT", cfg, run_id="r_max")
+    max_out = agent_miner.run_agent("claude", tmp_path, "PROMPT", cfg)
     assert "Reached max turns" in max_out
     monkeypatch.setattr(mining, "LAB_STATE", tmp_path / "lab_state_max")
     p_df = pd.DataFrame({

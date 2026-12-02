@@ -107,9 +107,7 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
     resumed = cpath.exists()  # the agent's turn is not run again: keep the page it left
     if not resumed:
         kpath.write_text(seed, encoding="utf-8")
-    run_id = f"{tag}_loop{loop:04d}"
-    text = "" if resumed else agent_miner.run_agent(agent, ldir, (ldir / "prompt.md").read_text(encoding="utf-8"),
-                                                           cfg, run_id=run_id)
+    text = "" if resumed else agent_miner.run_agent(agent, ldir, (ldir / "prompt.md").read_text(encoding="utf-8"), cfg)
     try:
         rows = agent_miner.read_candidates(cpath, response_text=text)
     except (RuntimeError, ValueError, json.JSONDecodeError):
@@ -125,7 +123,7 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
     near = [p for p in pending if p[1].get("near_miss")]
     if near:
         row, res = max(near, key=lambda p: abs(float(p[1].get("raw_ic", 0.0))))
-        repaired = agent_miner.repair_near_miss(agent, ldir, res, row, ctx, cfg, run_id=f"{run_id}_repair")
+        repaired = agent_miner.repair_near_miss(agent, ldir, res, row, ctx, cfg)
         if repaired and repaired["expression"] not in evaluated:
             evaluated.add(repaired["expression"])
             pending.append((repaired, prober.probe(repaired["expression"])))

@@ -160,11 +160,11 @@ def test_page_reaches_the_next_loop_and_never_a_run_with_an_earlier_cut(
 ) -> None:
     harness_agent = agent_miner.run_agent
 
-    def agent_that_updates_the_page(agent, workdir, prompt, cfg, *, run_id):
-        text = harness_agent(agent, workdir, prompt, cfg, run_id=run_id)  # writes candidates.json
+    def agent_that_updates_the_page(agent, workdir, prompt, cfg):
+        text = harness_agent(agent, workdir, prompt, cfg)  # writes candidates.json
         page = workdir / "knowledge.md"
         if page.exists():  # the repair turn works in loop_XXXX/repair, which holds no page
-            page.write_text(page.read_text() + f"- lesson of {run_id}\n")
+            page.write_text(page.read_text() + f"- lesson of {workdir.name}\n")
         return text
 
     monkeypatch.setattr(agent_miner, "run_agent", agent_that_updates_the_page)
@@ -173,14 +173,14 @@ def test_page_reaches_the_next_loop_and_never_a_run_with_an_earlier_cut(
 
     loops = env["state"] / "iterations"
     assert "lesson of" not in (loops / "loop_0001" / "prompt.md").read_text()
-    assert "\n- lesson of unit_loop0001\n" in (loops / "loop_0002" / "prompt.md").read_text()
-    one, two = "- lesson of unit_loop0001\n", "- lesson of unit_loop0001\n- lesson of unit_loop0002\n"
+    assert "\n- lesson of loop_0001\n" in (loops / "loop_0002" / "prompt.md").read_text()
+    one, two = "- lesson of loop_0001\n", "- lesson of loop_0001\n- lesson of loop_0002\n"
     assert (loops / "loop_0002" / "knowledge.md").read_text() == two
     # After the holdout stage the store still holds the two agent turns' text and nothing else.
     assert _pages(store) == [one, two]
     assert all(p.name.startswith("20240324T160000Z__") for p in (store / "4h").iterdir())  # 2024-03-25 minus 2 bars
 
-    def agent_without_candidates(agent, workdir, prompt, cfg, *, run_id):
+    def agent_without_candidates(agent, workdir, prompt, cfg):
         (workdir / "candidates.json").write_text('{"candidates": []}')
         (workdir / "knowledge.md").write_text("- lesson of the earlier-cut run\n")
         return ""
@@ -201,7 +201,7 @@ def test_page_reaches_the_next_loop_and_never_a_run_with_an_earlier_cut(
 def test_raising_agent_files_nothing_and_resume_keeps_the_page_it_left(
     env: dict, market: dict, store: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
 ) -> None:
-    def agent_that_dies(agent, workdir, prompt, cfg, *, run_id):
+    def agent_that_dies(agent, workdir, prompt, cfg):
         (workdir / "candidates.json").write_text('{"candidates": []}')
         (workdir / "knowledge.md").write_text("- written before the crash\n")
         raise RuntimeError("agent died")
