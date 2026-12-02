@@ -326,6 +326,48 @@ def test_probe_does_not_call_same_sign_zero_or_unmeasured_ic_a_flip(
     assert res["passes"] and res["rejection_reasons"] == []
 
 
+@pytest.mark.parametrize("train_ic, oos_ic, reasons", [
+    (0.03, 0.05, []), (-0.03, -0.05, []),  # same sign, strong enough on both sides
+    (-0.03, 0.05, ["train_oos_sign_flip"]), (0.03, -0.05, ["train_oos_sign_flip"]),
+    (0.01, 0.05, ["low_train_ic"]), (0.0, 0.05, ["low_train_ic"]),  # |train_ic| < 0.6 * ic_gate, or zero
+    (float("nan"), 0.05, ["low_train_ic"]), (None, 0.05, ["low_train_ic"]),
+    (0.03, float("nan"), ["low_neutralized_ic"]), (0.03, 0.0, ["low_neutralized_ic"]), (0.03, None, ["low_neutralized_ic"]),
+])
+def test_probe_requires_a_train_ic_of_the_validation_sign(
+    train_ic, oos_ic, reasons: list, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    res = _probe_with_metrics(monkeypatch, train_ic=train_ic, oos_ic=oos_ic)
+
+    assert res["passes"] == (not reasons) and res["rejection_reasons"] == reasons
+    assert res["near_miss"] is False  # an edge only the validation window shows is not worth a repair turn
+    json.dumps(res, allow_nan=False)  # NaN never reaches the JSON
+    if reasons in (["train_oos_sign_flip"], ["low_train_ic"]):
+        assert f"train_ic={res['train_ic']:+.4f}" in res["repair_hints"]["mutation_hints"][-1]
+
+
+def test_probe_sanitizes_nan_metrics_for_json_and_near_miss(monkeypatch: pytest.MonkeyPatch) -> None:
+    near = _probe_with_metrics(monkeypatch, raw_ic=float("nan"), oos_ic=0.05, fitness=float("nan"))
+
+    assert near["rejection_reasons"] == ["nonpositive_fitness"] and near["near_miss"] is True
+    json.dumps(near, allow_nan=False)
+
+
+def test_val3_filter_drops_a_survivor_whose_train3_and_val3_ic_disagree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metrics = {"status": "ok", "train_ic": -0.03, "oos_ic": 0.05, "sign_agree": 10, "fitness": 0.1,
+               "residual_ic_ratio": 1.0, "exposure_r2": 0.1, "max_exposure_corr": 0.1}
+    monkeypatch.setattr(mining, "eval_ic", lambda *a, **k: dict(metrics))
+
+    kept = workflow._val3_filter(  # noqa: SLF001
+        [mining.CandidateRecord(expression="x", origin="t")], panel=pd.DataFrame({"__pair__": ["A/USDT"]}),
+        cfg=mining.MiningConfig(), prepared={"allowed_columns": ["x"], "feature_stats": {}}, wdir=tmp_path)
+
+    report = json.loads((tmp_path / "val3_filter.json").read_text())["factors"]
+    assert kept == [] and report == [{"expression": "x", "kept": False, "reasons": ["train_oos_sign_flip"],
+                                      "train_ic": -0.03, "val3_ic": 0.05}]
+
+
 def test_near_miss_repair_prompt_tells_the_agent_about_the_sign_flip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

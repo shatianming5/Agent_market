@@ -7,11 +7,12 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from agent_market.factor_lab import agent_miner, agent_probe, factor_pnl, holdout_audit, mining, workflow
 from test_agentic_factor_workflow import (  # noqa: F401 - fixtures
-    GOOD, REPAIR, WINDOWS, _cfg, _memory_path, env, market,
+    GOOD, REPAIR, WINDOWS, _cfg, _memory_path, _probe_run, env, market,
 )
 
 CHURN = "alpha_sig + 8 * noise_a"
@@ -209,6 +210,36 @@ def test_tensor_mode_loop_gates_variants_and_stops_before_holdout(
     _assert_stopped(env)
     state = mining.load_state("unit")
     assert state and state[1][0].expression == selected[0].expression
+
+
+LATE_FILE = '''"""signal only from bar k on"""
+def late(raw, ops, k, s):
+    w = np.where(np.arange(len(raw["dates"])) < k, s, 1.0)
+    return raw["alpha_sig"] * w[:, None]
+
+CANDIDATES = [
+    {"fn": late, "name": "late", "family": "flow", "hypothesis": "h", "orthogonality_claim": "o",
+     "params": [{"k": K, "s": 1.0}, {"k": K, "s": 0.0}, {"k": K, "s": -1.0}]},
+]
+'''
+
+
+def test_tensor_probe_rejects_a_signal_only_the_last_third_of_train3_shows(env: dict, market: dict) -> None:
+    from agent_market.factor_lab import tensor_factor
+
+    cfg, _, _, context = _probe_run(env, market)
+    panel, view = agent_probe.search_view(agent_probe.load_panel(agent_probe.run_panel_path(env["tmp"] / "run")), cfg)
+    dates = panel["date"].drop_duplicates().sort_values()
+    k = int((dates < pd.Timestamp(view.val3[0], tz="UTC")).sum())  # first bar of the inner validation window
+    path = env["tmp"] / "late.py"
+    path.write_text(LATE_FILE.replace("K", str(k)), encoding="utf-8")
+
+    res = agent_probe.Prober(context, panel=panel, cfg=view).probe_tensor(tensor_factor.load_candidates(path))
+
+    full, silent, flipped = res
+    assert full["passes"] and full["val_ic"] > 0.1
+    assert silent["rejection_reasons"] == ["low_train_ic"] and silent["val_ic"] > 0.1
+    assert flipped["rejection_reasons"] == ["train_oos_sign_flip"] and flipped["train_ic"] < 0 < flipped["val_ic"]
 
 
 def test_tensor_run_goes_through_holdout_audit_fmz_gate_look_ledger_and_knowledge(

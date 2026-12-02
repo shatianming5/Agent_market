@@ -262,15 +262,11 @@ def _record_holdout_look(tag: str, cfg: MiningConfig, selected: Sequence[Candida
             "ledger": str(path)}
 
 
-def _sign(x: float) -> int:
-    return (x > 0) - (x < 0)
-
-
 def _val3_filter(survivors: Sequence[CandidateRecord], *, panel, cfg: MiningConfig, prepared: Mapping[str, Any],
                  wdir: Path) -> List[CandidateRecord]:
-    """Re-score the search survivors once on TRAIN3 + VAL3; keep those that pass the composite gates with the same
-    IC sign on both. The records it returns carry TRAIN3 + VAL3 metrics and stay in this process (and in
-    ``workflow/val3_filter.json``, outside every agent directory)."""
+    """Re-score the search survivors once on TRAIN3 + VAL3; keep those that pass the probe gates (including
+    ``low_train_ic`` and ``train_oos_sign_flip``). The records it returns carry TRAIN3 + VAL3 metrics and stay in
+    this process (and in ``workflow/val3_filter.json``, outside every agent directory)."""
     if not survivors:
         return []
     prober = agent_probe.Prober({"allowed_columns": prepared["allowed_columns"], "pool": [],
@@ -283,11 +279,9 @@ def _val3_filter(survivors: Sequence[CandidateRecord], *, panel, cfg: MiningConf
     for cand, row, res in zip(survivors, rows, results):
         reasons = list(res.get("rejection_reasons") or [])
         train_ic, val_ic = float(res.get("train_ic", 0.0) or 0.0), float(res.get("oos_ic", 0.0) or 0.0)
-        if res.get("passes") and _sign(train_ic) * _sign(val_ic) != 1:
-            reasons.append("val3_sign_flip")
-        if res.get("passes") and not reasons:
+        if res.get("passes"):
             kept.append(_record(row, res, cand.origin, cand.loop_found))
-        report.append({"expression": cand.expression, "kept": bool(res.get("passes")) and not reasons,
+        report.append({"expression": cand.expression, "kept": bool(res.get("passes")),
                        "reasons": reasons, "train_ic": train_ic, "val3_ic": val_ic})
     _write_json(wdir / "val3_filter.json", {"n_survivors": len(survivors), "n_kept": len(kept), "factors": report})
     print(f"[workflow] VAL3 filter: {len(kept)}/{len(survivors)} survivors kept", flush=True)
