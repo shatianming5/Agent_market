@@ -278,6 +278,11 @@ without inf; prefix invariance (the output before a cut must not change when row
 tested at three cuts including one at 90% of the rows, so no centred windows, negative shifts, full-sample normalisation or `np.roll` forward)
 -> `lookahead_violation`; then the same IC / sign / fitness / exposure / pool-correlation gates as DSL factors.
 
+Keep the lookback short: at most 360 bars in total, nested windows added up, so warm-up does not eat TRAIN3
+rows. An ewm counts its whole decay tail (about 14 x span bars, so span <= 25; event_ewm about 40 x halflife,
+so halflife <= 9). Avoid the slow recursive or cumulative columns feat_kama_pct_*, feat_psar_ratio and
+feat_obv_delta_*: live, they need thousands of warm-up bars, more than an exchange returns in one candle fetch.
+
 ## Candidate file
 Write `candidates.py` in this directory in exactly this form (top-level defs plus one CANDIDATES literal;
 `params` is one dict or a list of dicts, each dict is a variant named `<name>_<i>`):

@@ -9,8 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from agent_market.factor_lab import agent_miner, factor_pnl, holdout_audit, mining, workflow
-from test_agentic_factor_workflow import GOOD, REPAIR, WINDOWS, _cfg, env, market  # noqa: F401 - fixtures
+from agent_market.factor_lab import agent_miner, agent_probe, factor_pnl, holdout_audit, mining, workflow
+from test_agentic_factor_workflow import (  # noqa: F401 - fixtures
+    GOOD, REPAIR, WINDOWS, _cfg, _memory_path, env, market,
+)
 
 CHURN = "alpha_sig + 8 * noise_a"
 TENSOR_FILE = '''"""fake agent candidates"""
@@ -81,6 +83,76 @@ def test_stop_before_holdout_freezes_after_val_pruning(env: dict, market: dict, 
     assert len(calls) == 1 and (env["state"] / "workflow" / "val_factor_pnl.json").exists()
     frozen = _assert_stopped(env)
     assert frozen["val_pruned"] == [CHURN] and [r["expression"] for r in frozen["selected"]] == [GOOD]
+    # The kept selection is re-billed on VAL3 (positive), and that bill is the one frozen_selection reports.
+    report = json.loads((env["state"] / "workflow" / "val_factor_pnl.json").read_text())
+    kept_net = report["kept_portfolio"]["net_pnl_usd"]
+    assert kept_net > 0 and frozen["val_factor_pnl"]["net_pnl_usd"] == kept_net and "val_net_pnl_failed" not in report
+    panel = agent_probe.load_panel(agent_probe.run_panel_path(env["state"]))
+    direct = factor_pnl.mining_window_dollars(panel, selected, _cfg(market), start=WINDOWS["val3"][0],
+                                              end=WINDOWS["val3"][1])
+    assert direct["portfolio"]["net_pnl_usd"] == pytest.approx(kept_net)
+
+
+def _no_look(env: dict, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(workflow, "_record_holdout_look", lambda *a, **k: pytest.fail("holdout look recorded"))
+    return env["tmp"] / "artifacts" / "factor_lab" / "holdout_looks.jsonl"
+
+
+@pytest.mark.parametrize("stop", [True, False])
+def test_solo_val3_vampire_is_pruned_to_nothing_before_any_holdout_read(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch, stop: bool,
+) -> None:
+    monkeypatch.setenv("AGENT_MARKET_FAKE_AGENT_PLAN", json.dumps({"1": [CHURN], "repair": REPAIR}))
+    calls, looks = _no_holdout(monkeypatch), _no_look(env, monkeypatch)
+    cfg = _cfg(market, stop_before_holdout=stop)
+    wdir = env["state"] / "workflow"
+
+    if stop:
+        assert workflow.run_agentic_factor_workflow(cfg, tag="unit", resume=False) == []
+        out = _assert_stopped(env)
+        assert out["selected"] == []
+    else:
+        with pytest.raises(RuntimeError, match="val3_net_pnl"):
+            workflow.run_agentic_factor_workflow(cfg, tag="unit", resume=False)
+        out = json.loads((env["state"] / "workflow_summary.json").read_text())
+        assert out["failed_gates"] == ["val3_net_pnl"] and out["n_selected"] == 0 and out["holdout_factor_pnl"] == {}
+        assert not any(p.name.startswith("holdout_") for p in wdir.iterdir()) and not env["expressions"].exists()
+
+    assert len(calls) == 1 and not looks.exists()  # the one VAL3 ledger; no REAL_TEST3 bill, audit, FMZ or look
+    report = json.loads((wdir / "val_factor_pnl.json").read_text())
+    assert report["factors"][0]["pnl_verdict"] in factor_pnl.VAMPIRE_VERDICTS and report["val_net_pnl_failed"]
+    assert out["val_pruned"] == [CHURN] and out["val_factor_pnl"]["net_pnl_usd"] == report["portfolio"]["net_pnl_usd"]
+    memory = _memory_path(env)
+    assert not memory.exists() or not json.loads(memory.read_text()).get("factor_cards")
+
+
+def test_kept_ensemble_with_non_positive_val3_net_is_emptied(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENT_MARKET_FAKE_AGENT_PLAN", json.dumps({"1": [GOOD, CHURN], "repair": REPAIR}))
+    calls, looks = _no_holdout(monkeypatch), _no_look(env, monkeypatch)
+    rebilled: list = []
+    real_signals, real_ledger = factor_pnl.mining_window_signals, factor_pnl.simulate_dollar_ledger
+
+    def signals(*a, **k):
+        rebilled.append(1)
+        return real_signals(*a, **k)
+
+    def ledger(*a, **k):  # only the kept-selection re-bill loses; the pruning ledger is untouched
+        out = real_ledger(*a, **k)
+        return {**out, "net_pnl_usd": 0.0} if rebilled else out
+
+    monkeypatch.setattr(factor_pnl, "mining_window_signals", signals)
+    monkeypatch.setattr(factor_pnl, "simulate_dollar_ledger", ledger)
+
+    assert workflow.run_agentic_factor_workflow(_cfg(market, stop_before_holdout=True), tag="unit", resume=False) == []
+
+    assert len(calls) == 1 and len(rebilled) == 1 and not looks.exists()
+    frozen = _assert_stopped(env)
+    report = json.loads((env["state"] / "workflow" / "val_factor_pnl.json").read_text())
+    assert report["val_net_pnl_failed"] and report["kept_portfolio"]["net_pnl_usd"] == 0.0
+    assert frozen["selected"] == [] and sorted(frozen["val_pruned"]) == sorted([GOOD, CHURN])
+    assert frozen["val_factor_pnl"]["net_pnl_usd"] == 0.0
 
 
 def test_tensor_mode_loop_gates_variants_and_stops_before_holdout(
@@ -97,6 +169,7 @@ def test_tensor_mode_loop_gates_variants_and_stops_before_holdout(
     ctx = json.loads((loop / "context" / "prepare.json").read_text())
     assert "--tensor-file candidates.py" in ctx["probe_command"] and "ops.xs_rank(x)" in prompt
     assert "lookahead_violation" in prompt and "--expr" not in prompt
+    assert "at most 360 bars" in prompt and "feat_kama_pct_*, feat_psar_ratio and" in prompt
     # The agent-side batch probe printed one compact row per variant.
     table = json.loads((loop / "probe_output.json").read_text())["results"]
     assert [r["name"] for r in table] == ["sig_0", "sig_1", "peek"]

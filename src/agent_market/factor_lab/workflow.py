@@ -7,8 +7,8 @@
                one directed repair; rejections become FactorMemory failure cards for the next loop.
 4. holdout   - one in-process VAL3 look: survivors re-scored on TRAIN3 + VAL3 must pass the same gates with the
                same IC sign on both; diverse export and VAL3 dollar-ledger pruning of fee_vampire / loser
-               factors freeze ``selected``; the whole selection then passes
-               or fails the REAL_TEST3 factor audit and portfolio gate (FMZ backtest). A REAL_TEST3
+               factors freeze ``selected``, which is emptied unless what is kept nets positive USD on VAL3
+               (gate val3_net_pnl); a non-empty selection then passes or fails the REAL_TEST3 factor audit and portfolio gate (FMZ backtest). A REAL_TEST3
                dollar bill (holdout_factor_pnl) is exported for reading only.
 5. publish   - only when every gate passes, all of ``selected``: freqai_expressions_<tag>.json and
                FactorHub. Otherwise run-local diagnostics, status gate_failed, RuntimeError.
@@ -186,21 +186,28 @@ def _holdout_dollars(row: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def _bill(report: Mapping[str, Any]) -> Dict[str, Any]:
-    return {k: report["portfolio"][k] for k in BILL_KEYS} if report else {}
+    return {k: (report.get("kept_portfolio") or report["portfolio"])[k] for k in BILL_KEYS} if report else {}
 
 
 def _prune_vampires(panel: Any, selected: List[CandidateRecord], cfg: MiningConfig, wdir: Path, tag: str
                     ) -> tuple[List[CandidateRecord], Dict[str, Any]]:
-    """Drop VAL3 fee_vampire / loser factors, keeping at least the best by marginal dollars.
+    """Drop VAL3 fee_vampire / loser factors, then keep the rest only if their ensemble nets positive USD on VAL3.
 
     ``panel`` is the pre-holdout panel (rows < pre_holdout_cut), so no REAL_TEST3 row is ever read.
     """
     report = factor_pnl.mining_window_dollars(panel, selected, cfg, start=cfg.val3[0], end=cfg.val3[1])
     verdict = {r["expression"]: r["pnl_verdict"] for r in report["factors"]}
     kept = [c for c in selected if verdict[c.expression] not in factor_pnl.VAMPIRE_VERDICTS]
-    if not kept:
-        best = report["factors"][0]["expression"]
-        kept = [next(c for c in selected if c.expression == best)]
+    kept_portfolio = report["portfolio"]
+    if kept and kept != selected:
+        signals, _, risk_cfg, _ = factor_pnl.mining_window_signals(panel, kept, cfg, start=cfg.val3[0],
+                                                                   end=cfg.val3[1])
+        kept_portfolio = factor_pnl.simulate_dollar_ledger(signals, risk_cfg, capital_usd=float(cfg.capital_usd),
+                                                           min_notional_usd=float(cfg.min_notional_usd))
+        report["kept_portfolio"] = kept_portfolio
+    if not kept or float(kept_portfolio["net_pnl_usd"]) <= 0.0:
+        kept = []
+        report["val_net_pnl_failed"] = True
     report["pruned"] = [c.expression for c in selected if c not in kept]
     factor_pnl.write_factor_pnl(report, wdir, stem="val_factor_pnl", title=f"{tag} VAL3")
     return kept, report
@@ -469,7 +476,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         )
         holdout_audit.freeze_directions(selected)  # the VAL3 pruning ledger below already trades it
     val_pnl: Dict[str, Any] = {}
-    if cfg.prune_vampire_factors and len(selected) > 1:
+    if cfg.prune_vampire_factors and selected:
         selected, val_pnl = _prune_vampires(panel, selected, cfg, wdir, tag)
     if cfg.stop_before_holdout:
         _write_json(wdir / "frozen_selection.json", {
@@ -509,6 +516,10 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         factor_pnl.write_factor_pnl(holdout_pnl, wdir, stem="holdout_factor_pnl", title=f"{tag} REAL_TEST3")
     if not survivors:
         failed_gates.append("mining_no_survivors")
+    elif not validated:
+        failed_gates.append("val3_filter")
+    elif not selected:
+        failed_gates.append("val3_net_pnl")
     elif audit["status"] != holdout_audit.STATUS_PASSED:
         failed_gates.append("factor_audit")
     gate: Dict[str, Any] = {"mode": "fmz", "status": "skipped", "failed_gates": []}
