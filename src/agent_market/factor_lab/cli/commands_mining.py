@@ -137,6 +137,8 @@ def cmd_mine(args):
         capital_usd=args.capital_usd,
         min_notional_usd=args.min_notional_usd,
         prune_vampire_factors=not args.no_prune_vampires,
+        factor_kind=args.factor_kind,
+        stop_before_holdout=args.stop_before_holdout,
     )
     survivors = mining.mine(cfg, tag=args.tag, resume=args.resume)
     print(f"\n[mining] final: {len(survivors)} survivors")

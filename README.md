@@ -23,6 +23,7 @@ git checkout archive/full-repo-f2fc12c
 | `src/agent_market/factor_lab/` | 维护对象 |
 | `scripts/factor_lab.py` | 统一 CLI |
 | `scripts/freqtrade_cli.py`、`scripts/train_pipeline.py`、`scripts/micro_features.py`、`scripts/_lib.py` | factor_lab 以子进程调用或 CLI 引用 |
+| `scripts/experiments/` | tensor / pre-holdout 研究实验脚本（只读保存的 pre-holdout 面板） |
 | `src/agent_market/` 顶层 7 个模块（`__init__`、`backtest_results`、`config`、`factor_memory`、`freqtrade_preflight`、`paths`、`utils`） | factor_lab 运行时 import 闭包 |
 | `user_data/`（tracked 的 config / strategy / expression JSON） | factor_lab 运行时输入 |
 | `benchmark_pack/` | `strategy-loop` 的 `--benchmark-suite` 基准包，`tests/test_strategy_loop_final_gates.py` 使用 |
@@ -60,6 +61,7 @@ python scripts/factor_lab.py --help
 python scripts/factor_lab.py data okx-futures
 python scripts/factor_lab.py data coinglass --timeframe 1h --exchange Binance   # Coinglass OI / funding / liquidation history
 python scripts/factor_lab.py data coinglass --timeframe 4h --exchange Binance
+python scripts/factor_lab.py data coinglass-pro --timeframe 4h                  # Coinglass Pro 历史（taker / 大户多空 / 聚合 OI 与爆仓 / 盘口）+ Coinbase premium
 python scripts/factor_lab.py lsr-collect --mode trader                          # LSR 聪明钱/巨鲸自选池快照落盘
 python scripts/factor_lab.py features all
 python scripts/factor_lab.py features cg lsr                                    # 严格无前视合并 Coinglass (含4h MTF) 与 LSR 特征

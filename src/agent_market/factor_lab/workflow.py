@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Mapping, Sequence
 from agent_market import paths as repo_paths
 from agent_market.factor_memory import FactorMemoryStore, _factor_signature
 
-from . import agent_miner, agent_probe, factor_pnl, holdout_audit, knowledge, mining
+from . import agent_miner, agent_probe, factor_pnl, holdout_audit, knowledge, mining, tensor_factor
 from .cache import stable_hash
 from .mining_state import CandidateRecord, MiningConfig
 from .paths import USER_DATA
@@ -97,7 +97,8 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
               pairs: Sequence[str], survivors: List[CandidateRecord], evaluated: set, store: FactorMemoryStore,
               rejection_stats: Mapping[str, int]) -> Counter:
     ldir = agent_miner.loop_dir(root, loop)
-    cpath = ldir / "candidates.json"
+    tensor = cfg.factor_kind == "tensor"
+    cpath = ldir / ("candidates.py" if tensor else "candidates.json")
     kpath = ldir / "knowledge.md"
     seed = knowledge.seed(agent_miner.loop_dir(root, loop - 1) / "knowledge.md", cfg)
     ctx = agent_miner.write_context(
@@ -109,8 +110,9 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
         kpath.write_text(seed, encoding="utf-8")
     text = "" if resumed else agent_miner.run_agent(agent, ldir, (ldir / "prompt.md").read_text(encoding="utf-8"), cfg)
     try:
-        rows = agent_miner.read_candidates(cpath, response_text=text)
-    except (RuntimeError, ValueError, json.JSONDecodeError):
+        rows = (tensor_factor.load_candidates(cpath) if tensor
+                else agent_miner.read_candidates(cpath, response_text=text))
+    except (RuntimeError, ValueError, json.JSONDecodeError, OSError, SyntaxError):
         if "Reached max turns" not in text:
             raise
         cpath.unlink(missing_ok=True)
@@ -118,7 +120,11 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
               flush=True)
         rows = []
     prober = agent_probe.Prober(ctx, panel=panel, cfg=cfg)
-    pending = [(row, prober.probe(row["expression"])) for row in rows if row["expression"] not in evaluated]
+    fresh = [row for row in rows if row["expression"] not in evaluated]
+    if tensor:  # one batch: AST + prefix gate per variant, then the kernel; no directed repair (near_miss is False)
+        pending = list(zip(fresh, prober.probe_tensor(fresh)))
+    else:
+        pending = [(row, prober.probe(row["expression"])) for row in fresh]
     evaluated.update(r["expression"] for r, _ in pending)
     near = [p for p in pending if p[1].get("near_miss")]
     if near:
@@ -409,6 +415,15 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     val_pnl: Dict[str, Any] = {}
     if cfg.prune_vampire_factors and len(selected) > 1:
         selected, val_pnl = _prune_vampires(panel, selected, cfg, wdir, tag)
+    if cfg.stop_before_holdout:
+        _write_json(wdir / "frozen_selection.json", {
+            "tag": tag, "stopped_before_holdout": True, "pre_holdout_cut": cut, "n_survivors": len(survivors),
+            "selected": [asdict(c) for c in selected], "val_pruned": val_pnl.get("pruned", []),
+            "val_factor_pnl": _bill(val_pnl),
+        })
+        print(f"[workflow] stopped before holdout: {len(selected)} frozen -> {wdir / 'frozen_selection.json'}",
+              flush=True)
+        return selected
     failed_gates: List[str] = []
     audit: Dict[str, Any] = {"status": holdout_audit.STATUS_FAILED, "n_passed": 0, "factors": []}
     holdout_pnl: Dict[str, Any] = {}

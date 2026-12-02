@@ -86,7 +86,7 @@ def build_parser():
 
     # data
     d = sub.add_parser("data", help="download raw data")
-    d.add_argument("source", choices=["kucoin", "okx-futures", "bybit-futures", "binance-futures", "okx-universe", "funding", "coinglass"])
+    d.add_argument("source", choices=["kucoin", "okx-futures", "bybit-futures", "binance-futures", "okx-universe", "funding", "coinglass", "coinglass-pro"])
     d.add_argument("--timeframe", choices=["1m", "5m", "15m", "1h", "4h", "1d"], default="1h")
     d.add_argument("--exchange", default="Binance", help="[coinglass] futures exchange name (default: Binance)")
     d.add_argument("--pairs", default=None,
@@ -302,6 +302,11 @@ def build_parser():
                     help="[agentic] ledger skips orders below this notional; 0 disables")
     m.add_argument("--no-prune-vampires", action="store_true",
                     help="[agentic] keep VAL3 fee_vampire / loser factors in the frozen selection")
+    m.add_argument("--factor-kind", choices=["dsl", "tensor"], default="dsl",
+                    help="[agentic] tensor: the agent writes candidates.py with restricted-Python (T, N) functions "
+                         "probed in batch (AST whitelist, prefix-invariance gate, batch kernel)")
+    m.add_argument("--stop-before-holdout", action="store_true",
+                    help="[agentic] stop after VAL3 pruning and write the frozen selection; REAL_TEST3 is not touched")
     m.set_defaults(func=cmd_mine)
 
     me = sub.add_parser("mine-export", help="export top-N from a mining checkpoint; never writes the gated "

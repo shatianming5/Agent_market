@@ -13,8 +13,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 from agent_market import paths as repo_paths
-from agent_market.freqai.expression_engine import safe_eval_expression
 from agent_market.freqai.features import apply_configured_features
+from . import tensor_factor
 from .paths import DEFAULT_PAIRS, FEATURE_FILE, KUCOIN_DIR, OKX_FUTURES_DIR, feather_for_pair, resolve_feature_file
 from .timeframes import bars_for_hours, normalize_timeframe, timeframe_minutes
 from .rank_portfolio_models import (
@@ -140,12 +140,7 @@ def load_venue_ohlcv(
 
 
 def _eval_expression_by_pair(panel: pd.DataFrame, expression: str) -> pd.Series:
-    out = pd.Series(np.nan, index=panel.index, dtype="float64")
-    for _, idx in panel.groupby("__pair__", sort=False).groups.items():
-        sub = panel.loc[idx]
-        values = safe_eval_expression(expression, sub)
-        out.loc[idx] = np.asarray(values, dtype=np.float64)
-    return out.replace([np.inf, -np.inf], np.nan)
+    return tensor_factor.factor_values(panel, expression)  # DSL per pair or tensor (T, N), one evaluator
 
 
 def _xs_z(values: pd.Series, dates: pd.Series) -> pd.Series:
@@ -589,7 +584,10 @@ EMA_SPANS = 3  # an ema has no hard window: the weight left beyond 3 spans is ab
 
 
 def expression_lookback_bars(expression: str) -> int:
-    """Bars of history ``expression`` reads before the bar it scores; nested windows add up."""
+    """Bars of history ``expression`` reads before the bar it scores; nested windows add up. A tensor factor
+    reports its measured W(f) (``tensor_factor.lookback_bars``)."""
+    if tensor_factor.is_tensor(expression):
+        return tensor_factor.lookback_bars(expression)
     def walk(node: ast.AST) -> int:
         inner = max((walk(child) for child in ast.iter_child_nodes(node)), default=0)
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _WINDOW_ARG):

@@ -23,7 +23,7 @@ from agent_market.factor_memory import FactorMemoryStore
 from agent_market.freqai.expression_engine import allowed_expression_functions
 from agent_market.freqai.llm_miner_v2 import FactorExample, build_refinement_prompt
 
-from . import holdout_audit, mining
+from . import holdout_audit, mining, tensor_factor
 from .mining_state import CandidateRecord, MiningConfig
 
 # Every channel is confined: `claude` by tool permissions (file tools stay in the loop directory, Bash runs only the
@@ -73,6 +73,10 @@ def probe_command(context_path: Path) -> str:
 # appears in a prompt.
 PROMPT_CARD_FIELDS = ("card_id", "name", "expression", "hypothesis", "timeframe", "universe", "category_tags")
 PROMPT_CARD_METRICS = ("weighted_score", "oos_ic", "neutralized_ic", "exposure_r2")
+
+
+def tensor_probe_command(context_path: Path) -> str:
+    return f"{PROBE_PREFIX} --context {context_path} --tensor-file candidates.py"
 
 
 def memory_examples(store: FactorMemoryStore, cfg: MiningConfig) -> Dict[str, List[Dict[str, Any]]]:
@@ -161,9 +165,17 @@ def write_context(
         "candidates_path": str(ldir / "candidates.json"),
         "candidates_schema": CANDIDATES_SCHEMA,
     }
+    if cfg.factor_kind == "tensor":
+        context.update(
+            factor_kind="tensor", probe_command=tensor_probe_command(ctx_path),
+            candidates_path=str(ldir / "candidates.py"), ops_signatures=list(tensor_factor.OPS_SIGNATURES),
+            np_functions=sorted(n for n in vars(tensor_factor.NP) if not n.startswith("_")),
+            kernel_cache_dir=str(ldir.parents[1] / "workflow" / "tensor_kernel_cache"),
+        )
     ctx_path.parent.mkdir(parents=True, exist_ok=True)
     ctx_path.write_text(json.dumps(context, indent=2, default=str), encoding="utf-8")
-    (ldir / "prompt.md").write_text(render_prompt(context, knowledge), encoding="utf-8")
+    render = render_tensor_prompt if cfg.factor_kind == "tensor" else render_prompt
+    (ldir / "prompt.md").write_text(render(context, knowledge), encoding="utf-8")
     return context
 
 
@@ -218,6 +230,72 @@ Write {ctx['candidates_path']} with exactly this JSON shape:
 {json.dumps(ctx['candidates_schema'], indent=2)}
 Then, with candidates.json written, update knowledge.md in this directory: the current best short set of lessons for future loops and runs (which mechanisms and feature families worked or failed on TRAIN3 + VAL3 and why, DSL and data quirks). Revise and merge, do not append; at most 80 lines; no secrets, no file paths.
 Optionally write analysis.md next to them. Do not write any other files.
+"""
+
+
+TENSOR_EXAMPLE = '''"""loop candidates"""
+def vol_squeeze(raw, ops, w):
+    r = ops.pct_change(raw["close"], 1)
+    return ops.xs_rank(-ops.roll_std(r, w))
+
+CANDIDATES = [
+    {"fn": vol_squeeze, "name": "vol_squeeze", "family": "volatility",
+     "hypothesis": "economic mechanism", "orthogonality_claim": "why it is not an existing exposure/elite",
+     "params": [{"w": 12}, {"w": 48}]},
+]
+'''
+
+
+def render_tensor_prompt(ctx: Mapping[str, Any], knowledge: str = "") -> str:
+    """Tensor-mode prompt: same research brief as :func:`render_prompt`, (T, N) function contract instead of DSL."""
+    base = render_prompt(ctx, knowledge)
+    head = base[:base.index("## Allowed columns")]
+    middle = base[base.index("## Family quota gaps"):base.index("## Probe before you submit")]
+    feats = ", ".join(f"{f['name']}(cov={f['coverage']:.2f})" for f in ctx["feature_dictionary"][:200])
+    return f"""{head}## Factor form: Python functions over (T, N) matrices
+Each candidate is a top-level `def name(raw, ops, **params)` returning a float64 ndarray of shape (T, N):
+T = bar dates (oldest first), N = pairs. Elite-pool and memory entries below may be DSL strings or
+`tensor:{{...}}` records; both are factors.
+
+`raw` (read-only): `raw["<column>"]` is a (T, N) float64 matrix (NaN where a pair has no bar) for
+open, high, low, close, volume, {feats};
+plus `raw["pairs"]` (tuple of N names), `raw["btc_idx"]` / `raw["eth_idx"]` (column index or None), `raw["dates"]`.
+Labels and forward returns are not in `raw`. `cg_taker_buy_usd` / `cg_taker_sell_usd` are Binance taker volume
+priced at the bar's close (one exchange, so prefer unit-free forms such as `buy / (buy + sell)`).
+
+`ops` (causal, NaN-aware, time ops run down each column, xs_ ops across each row):
+{chr(10).join("- `ops." + s + "`" for s in ctx["ops_signatures"])}
+`np` gives only: {", ".join(ctx["np_functions"])}.
+Every parameter comes from `params` (no default values, no state kept between calls).
+Allowed Python: assignments, arithmetic, comparisons, if/for/while, comprehensions, lambdas, and the builtins
+abs, bool, dict, enumerate, float, int, len, list, max, min, range, round, sum, tuple, zip. No imports, no
+attribute assignment, no try/with/class/global, no dunder names, no I/O.
+
+Gates (each variant): AST whitelist; a {tensor_factor.DEFAULT_TIMEOUT_S:g}s wall-clock limit; float (T, N) output
+without inf; prefix invariance (the output before a cut must not change when rows after the cut change,
+tested at three cuts including one at 90% of the rows, so no centred windows, negative shifts, full-sample normalisation or `np.roll` forward)
+-> `lookahead_violation`; then the same IC / sign / fitness / exposure / pool-correlation gates as DSL factors.
+
+## Candidate file
+Write `candidates.py` in this directory in exactly this form (top-level defs plus one CANDIDATES literal;
+`params` is one dict or a list of dicts, each dict is a variant named `<name>_<i>`):
+```python
+{TENSOR_EXAMPLE}```
+
+{middle}## Probe before you submit
+Write candidates.py first, then run this single standalone command from this directory (no `;`, `&&`, `||`,
+pipes, `python -c`, or shell loops):
+    {ctx['probe_command']}
+It prints a compact JSON table: one row per variant with passes, rejection_reasons, val_ic, train_ic,
+neutralized_ic, exposure_r2, sign_agree, turnover, active_frac, max_corr_to_pool and collision_expression.
+Edit candidates.py and probe again as often as you need.
+
+## Deliverable
+Leave {ctx['candidates_path']} holding at most {ctx['request_count']} variants in total. Then update
+knowledge.md in this directory: the current best short set of lessons for future loops and runs (which
+mechanisms and feature families worked or failed on TRAIN3 + VAL3 and why, tensor and data quirks). Revise and
+merge, do not append; at most 80 lines; no secrets, no file paths. Optionally write analysis.md next to them.
+Do not write any other files.
 """
 
 

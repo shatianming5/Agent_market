@@ -15,6 +15,8 @@ from .paths import KUCOIN_DIR, FEATURE_FILE, DEFAULT_PAIRS, DEFAULT_REAL_TEST3
 _SRC = str(Path(__file__).resolve().parents[2])
 if _SRC not in sys.path: sys.path.insert(0, _SRC)
 from agent_market.freqai.expression_engine import safe_eval_expression
+
+from . import tensor_factor
 from agent_market.freqai.features import apply_configured_features
 
 
@@ -46,10 +48,15 @@ def _load_big():
 
 def _eval_period(big: pd.DataFrame, expr: str, start: str, end: str, label_col: str = "__lbl__"):
     ics = []
+    # a tensor factor runs once on the whole (T, N) panel; a failure there is an error, not a skipped pair
+    whole = tensor_factor.factor_values(big, expr) if tensor_factor.is_tensor(expr) else None
     for pair in big["__pair__"].drop_duplicates():
         sub = big.loc[big["__pair__"] == pair]
-        try: series = safe_eval_expression(expr, sub)
-        except Exception: continue
+        if whole is not None:
+            series = whole.loc[sub.index]
+        else:
+            try: series = safe_eval_expression(expr, sub)
+            except Exception: continue
         m = ((sub["date"] >= pd.Timestamp(start, tz="UTC"))
              & (sub["date"] < pd.Timestamp(end, tz="UTC")))
         ic = _spearman(series[m.values], sub.loc[m, label_col])

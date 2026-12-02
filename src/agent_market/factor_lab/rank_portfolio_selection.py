@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 from agent_market import paths as repo_paths
-from . import mining
+from . import mining, tensor_factor
 from .cache import DEFAULT_CACHE_DIR
 from .paths import DEFAULT_PAIRS, USER_DATA
 from .rank_portfolio_models import DEFAULT_TAG, SelectedFactor, SelectionConfig, _safe_float
@@ -19,8 +19,7 @@ from .rank_portfolio_models import DEFAULT_TAG, SelectedFactor, SelectionConfig,
 def _candidate_from_row(row: Dict[str, Any]) -> mining.CandidateRecord:
     allowed = {f.name for f in fields(mining.CandidateRecord)}
     data = {k: v for k, v in row.items() if k in allowed}
-    if "expression" not in data:
-        data["expression"] = str(row.get("formula") or "")
+    data["expression"] = tensor_factor.factor_expression(row)  # expression / formula / tensor record
     data.setdefault("origin", str(row.get("origin") or "rank_fallback"))
     return mining.CandidateRecord(**data)
 

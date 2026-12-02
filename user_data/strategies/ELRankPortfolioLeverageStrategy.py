@@ -98,9 +98,29 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
             if not hasattr(self, "config"):
                 self.config = dict(config or {})
         self.reset_signal_cache()
+        if self._signal_mode() != "static":
+            self.startup_candle_count = max(240, self._live_factor_lookback_bars() + 1)
         if self._effective_stop_mode() == "none":
             self.stoploss = -0.99
             self.use_custom_stoploss = False
+
+    def _live_factor_lookback_bars(self) -> int:
+        """Longest look-back (DSL windows or a tensor factor's measured W(f)) of the factors live mode evaluates."""
+        from agent_market.factor_lab.live_evaluator import load_live_selected_factors
+        from agent_market.factor_lab.rank_portfolio_signals import expression_lookback_bars
+
+        raw_scfg = (self.config or {}).get("factor_lab_shadow") if isinstance(self.config, dict) else None
+        scfg: Dict[str, Any] = dict(raw_scfg) if isinstance(raw_scfg, dict) else {}
+        try:
+            factors, _ = load_live_selected_factors(
+                expressions_file=os.environ.get("RP_EXPRESSIONS_FILE") or scfg.get("expressions_file") or None,
+                selected_factors_file=os.environ.get("RP_SELECTED_FACTORS_FILE") or scfg.get("selected_factors_file") or None,
+                tag=os.environ.get("RP_TAG") or scfg.get("tag") or None,
+                max_factors=int(self._env_float("RP_MAX_FACTORS", float(scfg.get("max_factors", 30.0)))),
+            )
+        except (FileNotFoundError, ValueError):  # no factor file yet: live evaluation reports it per candle
+            return 0
+        return max((expression_lookback_bars(f.expression) for f in factors), default=0)
 
     def _effective_stop_mode(self) -> str:
         raw = os.environ.get("RP_STOP_MODE")

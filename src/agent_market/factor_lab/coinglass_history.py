@@ -32,10 +32,37 @@ _ENDPOINTS = (
     ("/api/futures/funding-rate/history", {"open": "cg_funding_open", "high": "cg_funding_high", "low": "cg_funding_low", "close": "cg_funding_close"}),
     ("/api/futures/liquidation/history", {"long_liquidation_usd": "cg_liq_long_usd", "short_liquidation_usd": "cg_liq_short_usd"}),
 )
+_PRO_LIST = "Binance,OKX,Bybit"
+# (endpoint, base symbol -> request params, raw field -> stored column) for <PAIR>-<tf>-cgpro.feather
+_PRO_ENDPOINTS = (
+    ("/api/futures/taker-buy-sell-volume/history", lambda b: {"exchange": "Binance", "symbol": f"{b}USDT"},
+     {"taker_buy_volume_usd": "cg_taker_buy_usd", "taker_sell_volume_usd": "cg_taker_sell_usd"}),
+    ("/api/futures/top-long-short-position-ratio/history", lambda b: {"exchange": "Binance", "symbol": f"{b}USDT"},
+     {"top_position_long_percent": "cg_top_pos_long_pct", "top_position_short_percent": "cg_top_pos_short_pct", "top_position_long_short_ratio": "cg_top_pos_ls_ratio"}),
+    ("/api/futures/top-long-short-account-ratio/history", lambda b: {"exchange": "Binance", "symbol": f"{b}USDT"},
+     {"top_account_long_short_ratio": "cg_top_acct_ls_ratio"}),
+    ("/api/futures/global-long-short-account-ratio/history", lambda b: {"exchange": "Binance", "symbol": f"{b}USDT"},
+     {"global_account_long_short_ratio": "cg_global_acct_ls_ratio"}),
+    ("/api/futures/open-interest/aggregated-history", lambda b: {"symbol": b},
+     {"open": "cg_agg_oi_open", "high": "cg_agg_oi_high", "low": "cg_agg_oi_low", "close": "cg_agg_oi_close"}),
+    ("/api/futures/liquidation/aggregated-history", lambda b: {"exchange_list": _PRO_LIST, "symbol": b},
+     {"aggregated_long_liquidation_usd": "cg_agg_liq_long_usd", "aggregated_short_liquidation_usd": "cg_agg_liq_short_usd"}),
+    ("/api/futures/orderbook/aggregated-ask-bids-history", lambda b: {"exchange_list": _PRO_LIST, "symbol": b},
+     {"aggregated_bids_usd": "cg_ob_bids_usd", "aggregated_asks_usd": "cg_ob_asks_usd"}),
+)
+# Market-wide, one file for every pair; its `time` is in seconds.
+_CB_PREMIUM_ENDPOINT = ("/api/coinbase-premium-index", {"premium": "cg_cb_premium", "premium_rate": "cg_cb_premium_rate"})
+CG_PRO_COLS = [c for *_, cmap in _PRO_ENDPOINTS for c in cmap.values()]
+CG_CB_PREMIUM_COLS = list(_CB_PREMIUM_ENDPOINT[1].values())
+CB_PREMIUM_FILE = "coinbase_premium-{tf}.feather"
 
 
 def default_coinglass_dir() -> Path:
     return repo_paths.user_data_root() / "data" / "coinglass"
+
+
+def default_coinglass_pro_dir() -> Path:
+    return repo_paths.user_data_root() / "data" / "coinglass_pro"
 
 
 def _default_ohlcv_dir() -> Path:
@@ -85,11 +112,11 @@ def _empty_dated_frame(cols: Sequence[str]) -> pd.DataFrame:
 
 
 def _fetch_endpoint_frame(
-    cg_client: Any, endpoint: str, col_map: Mapping[str, str], *, exchange: str, symbol: str,
+    cg_client: Any, endpoint: str, col_map: Mapping[str, str], *, params: Mapping[str, Any],
     tf: str, bar_ms: int, limit: int, sleep_s: float, fetch_start_ms: int | None, end_ms: int | None,
 ) -> pd.DataFrame:
     sleep_fn = getattr(cg_client, "_sleep_fn", time.sleep)
-    base_params: dict[str, Any] = {"exchange": exchange, "symbol": symbol, "interval": tf, "limit": int(limit)}
+    base_params: dict[str, Any] = {**params, "interval": tf, "limit": int(limit)}
     windows: list[dict[str, Any]] = []
     now_ms = int(pd.Timestamp.now(tz="UTC").value // 1_000_000)
     if fetch_start_ms is not None:
@@ -104,18 +131,19 @@ def _fetch_endpoint_frame(
         windows.append({**base_params, **({"end_time": int(end_ms)} if end_ms is not None else {})})
 
     parsed: list[dict[str, Any]] = []
-    for idx, params in enumerate(windows):
-        payload, _ = cg_client.get_json(endpoint, params=params, expect="code_zero")
+    for window in windows:
+        payload, _ = cg_client.get_json(endpoint, params=window, expect="code_zero")
         for item in payload.get("data") or []:
             if not isinstance(item, Mapping) or item.get("time") is None:
                 continue
-            ts_ms = int(float(item["time"]))
+            ts = float(item["time"])
+            ts_ms = int(ts * 1000 if ts < 1e11 else ts)  # seconds-based endpoints (Coinbase premium)
             if ts_ms + bar_ms > now_ms:
                 continue
             if (fetch_start_ms is not None and ts_ms < fetch_start_ms) or (end_ms is not None and ts_ms > end_ms):
                 continue
             parsed.append({"_ts_ms": ts_ms, **{dst: item.get(src) for src, dst in col_map.items()}})
-        if sleep_s > 0 and (fetch_start_ms is None or idx + 1 < len(windows)):
+        if sleep_s > 0:  # pace every request, including across endpoints and pairs
             sleep_fn(float(sleep_s))
 
     dst_cols = list(col_map.values())
@@ -145,27 +173,70 @@ def download_coinglass_history(
     results: dict[str, int] = {}
     for raw_pair in resolve_pairs(pairs, timeframe=tf):
         canon_pair, sanitized, symbol = _normalize_pair(raw_pair)
-        out_path = cg_root / f"{sanitized}-{tf}-cg.feather"
-        existing = _sort_dedupe_utc(pd.read_feather(out_path)) if out_path.exists() else None
-        fetch_start_ms = start_ms
-        if start_ms is not None and existing is not None and not existing.empty:
-            if int(existing["date"].min().value // 1_000_000) <= start_ms + bar_ms:
-                fetch_start_ms = max(start_ms, int(existing["date"].max().value // 1_000_000) - bar_ms)
+        specs = [(ep, {"exchange": exchange, "symbol": symbol}, cmap) for ep, cmap in _ENDPOINTS]
+        results[canon_pair] = _update_history_file(
+            cg_client, cg_root / f"{sanitized}-{tf}-cg.feather", specs, CG_RAW_COLS,
+            tf=tf, bar_ms=bar_ms, limit=limit, sleep_s=sleep_s, start_ms=start_ms, end_ms=end_ms,
+        )
+    return results
 
-        frames = [
-            _fetch_endpoint_frame(cg_client, ep, cmap, exchange=exchange, symbol=symbol, tf=tf, bar_ms=bar_ms, limit=limit, sleep_s=sleep_s, fetch_start_ms=fetch_start_ms, end_ms=end_ms)
-            for ep, cmap in _ENDPOINTS
-        ]
-        merged = frames[0].merge(frames[1], on="date", how="outer").merge(frames[2], on="date", how="outer")
-        for col in CG_RAW_COLS[1:]:
-            merged[col] = pd.to_numeric(merged.get(col), errors="coerce").astype("float64")
-        if merged.empty:
-            results[canon_pair] = int(len(existing)) if existing is not None else 0
-            continue
-        combined = pd.concat([existing[CG_RAW_COLS], merged[CG_RAW_COLS]], ignore_index=True) if (existing is not None and not existing.empty) else merged[CG_RAW_COLS]
-        final_df = _sort_dedupe_utc(combined)[CG_RAW_COLS]
-        _write_feather_atomic(final_df, out_path)
-        results[canon_pair] = int(len(final_df))
+
+def _update_history_file(
+    cg_client: Any, out_path: Path, specs: Sequence[tuple[str, Mapping[str, Any], Mapping[str, str]]], cols: Sequence[str], *,
+    tf: str, bar_ms: int, limit: int, sleep_s: float, start_ms: int | None, end_ms: int | None,
+) -> int:
+    """Fetch every (endpoint, params, col_map) spec, outer-join on date and incrementally update one feather."""
+    cols = list(cols)
+    existing = _sort_dedupe_utc(pd.read_feather(out_path)) if out_path.exists() else None
+    fetch_start_ms = start_ms
+    if start_ms is not None and existing is not None and not existing.empty:
+        if int(existing["date"].min().value // 1_000_000) <= start_ms + bar_ms:
+            fetch_start_ms = max(start_ms, int(existing["date"].max().value // 1_000_000) - bar_ms)
+
+    frames = [
+        _fetch_endpoint_frame(cg_client, ep, cmap, params=params, tf=tf, bar_ms=bar_ms, limit=limit, sleep_s=sleep_s, fetch_start_ms=fetch_start_ms, end_ms=end_ms)
+        for ep, params, cmap in specs
+    ]
+    merged = frames[0]
+    for frame in frames[1:]:
+        merged = merged.merge(frame, on="date", how="outer")
+    for col in cols[1:]:
+        merged[col] = pd.to_numeric(merged.get(col), errors="coerce").astype("float64")
+    if merged.empty:
+        return int(len(existing)) if existing is not None else 0
+    combined = pd.concat([existing[cols], merged[cols]], ignore_index=True) if (existing is not None and not existing.empty) else merged[cols]
+    final_df = _sort_dedupe_utc(combined)[cols]
+    _write_feather_atomic(final_df, out_path)
+    return int(len(final_df))
+
+
+def download_coinglass_pro_history(
+    pairs: Sequence[str] | str | None = None, *, timeframe: str = "4h", start: str | None = None, end: str | None = None,
+    out_dir: Path | str | None = None, client: Any = None, limit: int = 4500, sleep_s: float = 6.3,
+    include_cb_premium: bool = True,
+) -> dict[str, int]:
+    """Download Coinglass Pro history into <PAIR>-<tf>-cgpro.feather plus the market-wide coinbase_premium-<tf>.feather.
+
+    Default ``sleep_s`` keeps under the 10 requests / 60 s Pro rate limit.
+    """
+    tf, tf_delta = _timeframe_delta(timeframe)
+    bar_ms = int(tf_delta.total_seconds() * 1000)
+    root = Path(out_dir) if out_dir is not None else default_coinglass_pro_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    cg_client = client if client is not None else CoinglassClient()
+    start_ms = int(pd.to_datetime(start, utc=True).value // 1_000_000) if start else None
+    end_ms = int(pd.to_datetime(end, utc=True).value // 1_000_000) if end else None
+    kw = dict(tf=tf, bar_ms=bar_ms, limit=limit, sleep_s=sleep_s, start_ms=start_ms, end_ms=end_ms)
+
+    results: dict[str, int] = {}
+    for raw_pair in resolve_pairs(pairs, timeframe=tf):
+        canon_pair, sanitized, _ = _normalize_pair(raw_pair)
+        base = canon_pair.split("/", 1)[0]
+        specs = [(ep, params_fn(base), cmap) for ep, params_fn, cmap in _PRO_ENDPOINTS]
+        results[canon_pair] = _update_history_file(cg_client, root / f"{sanitized}-{tf}-cgpro.feather", specs, ["date", *CG_PRO_COLS], **kw)
+    if include_cb_premium:
+        ep, cmap = _CB_PREMIUM_ENDPOINT
+        results["coinbase_premium"] = _update_history_file(cg_client, root / CB_PREMIUM_FILE.format(tf=tf), [(ep, {}, cmap)], ["date", *CG_CB_PREMIUM_COLS], **kw)
     return results
 
 

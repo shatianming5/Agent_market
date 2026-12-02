@@ -33,7 +33,7 @@ REPAIR = "noise_a"  # the fake agent's "repair": honest noise, must be rejected 
 FLIP = "flip_sig"  # weaker edge than GOOD before real_test3[0], sign-flipped inside REAL_TEST3
 # 4h lane (horizon 3 bars, embargo 2) keeps the suite fast; every window holds >= 200 bars per pair.
 WINDOWS = {
-    "train3": ("2023-12-01", "2024-02-10"),
+    "train3": ("2023-09-01", "2024-02-10"),
     "val3": ("2024-02-10", "2024-03-25"),
     "val_windows": (("2024-02-10", "2024-03-25"),),
     "real_test3": ("2024-03-25", "2024-05-20"),  # each 3-slice needs >= 100 bars per pair
@@ -80,21 +80,27 @@ print("wrote", len(rows), "candidates")
 
 def _write_market(root: Path) -> Path:
     rng = np.random.default_rng(7)
-    dates = pd.date_range("2023-12-01", "2024-05-22", freq="4h", tz="UTC", inclusive="left")
+    # Sep-Nov history (own generators) in front of the Dec-May series, whose values stay what they were: the
+    # agent's probe scores on TRAIN3 alone, and the evaluators skip pairs with < 500 rows.
+    dates = pd.date_range("2023-09-01", "2024-05-22", freq="4h", tz="UTC", inclusive="left")
+    n = int((dates >= "2023-12-01").sum())
     out = root / "data" / "okx" / "futures"
     out.mkdir(parents=True)
     for i, token in enumerate(TOKENS):
-        close = 100 * (1 + i * 0.1) * np.exp(np.cumsum(rng.normal(0, 0.004, len(dates))))
+        pre = np.random.default_rng(1000 + i)
+        draw = lambda f, *a: np.concatenate([f(pre)(*a, len(dates) - n), f(rng)(*a, n)])  # noqa: E731
+        steps = draw(lambda g: g.normal, 0, 0.004)
+        close = 100 * (1 + i * 0.1) * np.exp(np.cumsum(steps) - steps[:len(dates) - n].sum())
         fwd = pd.Series(close).shift(-3).to_numpy() / close - 1.0
         pd.DataFrame({
             "date": dates, "open": close, "high": close * 1.001, "low": close * 0.999, "close": close,
-            "volume": rng.uniform(1e3, 2e3, len(dates)),
+            "volume": draw(lambda g: g.uniform, 1e3, 2e3),
             # Synthetic genuine edge: noisy view of the 3-bar forward return (the label horizon).
-            "alpha_sig": np.nan_to_num(fwd / 0.007) + rng.normal(0, 2.0, len(dates)),
-            **{f"noise_{c}": rng.normal(size=len(dates)) for c in "abcdefgh"},
+            "alpha_sig": np.nan_to_num(fwd / 0.007) + draw(lambda g: g.normal, 0, 2.0),
+            **{f"noise_{c}": draw(lambda g: g.normal, 0, 1) for c in "abcdefgh"},
             # Own generator so the columns above keep their values.
             FLIP: np.nan_to_num(fwd / 0.007) * np.where(dates >= WINDOWS["real_test3"][0], -1.0, 1.0)
-            + np.random.default_rng(100 + i).normal(0, 4.0, len(dates)),
+            + np.concatenate([pre.normal(0, 4.0, len(dates) - n), np.random.default_rng(100 + i).normal(0, 4.0, n)]),
         }).to_feather(out / f"{token}_USDT_USDT-4h-futures.feather")
     return out
 
@@ -255,7 +261,9 @@ def test_agent_probe_cli_scores_on_pre_holdout_panel_only(env: dict, market: dic
     payload = json.loads(proc.stdout)
     good, bad, missing = payload["results"]
 
-    assert pd.Timestamp(payload["panel_max_date"]) < pd.Timestamp(cfg.real_test3[0], tz="UTC")
+    # search on TRAIN3 only: the agent never sees a VAL3 bar or a label that reaches into VAL3
+    assert pd.Timestamp(payload["panel_max_date"]) < pd.Timestamp(cfg.val3[0], tz="UTC")
+    assert pd.Timestamp(payload["validation"][1], tz="UTC") <= pd.Timestamp(cfg.val3[0], tz="UTC")
     assert good["passes"] and good["oos_ic"] > 0.1 and good["exposure_r2"] < 0.9
     assert not bad["passes"] and "high_exposure_r2" in bad["rejection_reasons"]
     assert bad["repair_hints"]["mutation_hints"]
