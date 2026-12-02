@@ -277,6 +277,60 @@ def test_causal_forms_pass_the_lookahead_check() -> None:
     assert agent_probe.lookahead_detail("pct_change(close, 2.5)")
 
 
+def _probe_with_metrics(monkeypatch: pytest.MonkeyPatch, **measured) -> dict:
+    """The probe's verdict on a candidate that passes every other gate, given what the evaluation measured."""
+    metrics = {"status": "ok", "oos_ic": 0.05, "sign_agree": 10, "fitness": 0.1, "residual_ic_ratio": 1.0,
+               "exposure_r2": 0.1, "max_exposure_corr": 0.1, **measured}
+    monkeypatch.setattr(mining, "eval_ic", lambda *a, **k: dict(metrics))
+    return agent_probe.probe_expression(pd.DataFrame({"__pair__": ["A/USDT"]}), "x", mining.MiningConfig(),
+                                        allowed_columns={"x"}, feature_stats={}, pool_ranks={})
+
+
+@pytest.mark.parametrize("raw_ic, neutralized_ic", [(0.05, -0.03), (-0.05, 0.03), (1e-9, -0.03)])
+def test_probe_rejects_a_candidate_whose_raw_and_neutralized_ic_have_opposite_signs(
+    raw_ic: float, neutralized_ic: float, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    res = _probe_with_metrics(monkeypatch, raw_ic=raw_ic, neutralized_ic=neutralized_ic)
+
+    assert not res["passes"] and res["rejection_reasons"] == ["ic_sign_flip"]
+    hint = res["repair_hints"]["mutation_hints"][-1]  # what the failure card and the repair turn carry
+    assert f"raw_ic={raw_ic:+.4f} and neutralized_ic={neutralized_ic:+.4f} have opposite signs" in hint
+    assert res["near_miss"]  # no other gate failed: worth the one repair turn, which gets the hint
+
+
+@pytest.mark.parametrize("measured", [
+    {"raw_ic": 0.05, "neutralized_ic": 0.03}, {"raw_ic": -0.05, "neutralized_ic": -0.03},  # same sign
+    {"raw_ic": 0.05, "neutralized_ic": 0.0}, {"raw_ic": 0.0, "neutralized_ic": -0.03},  # zero on one side
+    {"raw_ic": -0.05}, {"neutralized_ic": -0.03}, {},  # not measured (no purification): not a flip either
+])
+def test_probe_does_not_call_same_sign_zero_or_unmeasured_ic_a_flip(
+    measured: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    res = _probe_with_metrics(monkeypatch, **measured)
+
+    assert res["passes"] and res["rejection_reasons"] == []
+
+
+def test_near_miss_repair_prompt_tells_the_agent_about_the_sign_flip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The longest hint list a near-miss can have: the flip on top of both exposure gates.
+    res = _probe_with_metrics(monkeypatch, raw_ic=0.05, neutralized_ic=-0.03, exposure_r2=0.95, residual_ic_ratio=0.1)
+    assert res["near_miss"] and res["rejection_reasons"] == ["low_residual_ratio", "high_exposure_r2", "ic_sign_flip"]
+    prompts = []
+
+    def agent(agent, workdir, prompt, cfg, *, run_id):
+        workdir.mkdir(parents=True)
+        prompts.append(prompt)
+        return ""
+
+    monkeypatch.setattr(agent_miner, "run_agent", agent)
+    agent_miner.repair_near_miss("claude", tmp_path, res, {"name": "c0"}, {"feature_dictionary": [], "probe_command": "probe"},
+                                 mining.MiningConfig(), run_id="unit_repair")
+
+    assert "have opposite signs" in prompts[0] and "ic_sign_flip" in prompts[0]
+
+
 # B3 --------------------------------------------------------------------------------------------
 
 def _assert_published(env: dict) -> None:
@@ -494,16 +548,22 @@ def test_resume_drops_checkpoint_survivors_the_probe_now_rejects(
     workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
     loop, survivors, evaluated = mining.load_state("unit")
     leaky = f"z({GOOD})"  # a survivor of an older run, saved before the probe rejected z() as look-ahead
+    # ... and one saved before the probe rejected a raw IC and a neutralized IC of opposite signs
+    flipped = replace(survivors[0], expression="noise_b", neutralized_ic=-survivors[0].neutralized_ic)
+    assert survivors[0].raw_ic * flipped.neutralized_ic < 0
     saved = _cfg(market)
     workflow._prepare_config(saved)  # noqa: SLF001 - resume refuses a checkpoint that records no windows
-    mining.save_state("unit", loop, [survivors[0], replace(survivors[0], expression=leaky)], evaluated, saved)
+    mining.save_state("unit", loop, [survivors[0], replace(survivors[0], expression=leaky), flipped], evaluated, saved)
 
-    selected = workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=True)
+    # Pruning off: nothing but the resume filter stands between the flipped survivor and the frozen selection.
+    selected = workflow.run_agentic_factor_workflow(_cfg(market, prune_vampire_factors=False), tag="unit", resume=True)
 
     assert [c.expression for c in selected] == [GOOD]
     summary = json.loads((env["state"] / "workflow_summary.json").read_text())
     assert summary["n_survivors"] == 1 and summary["resume_dropped_lookahead"] == [leaky]
-    assert f"`{leaky}`" in (env["state"] / "workflow_summary.md").read_text()
+    assert summary["resume_dropped_ic_sign_flip"] == ["noise_b"]
+    report = (env["state"] / "workflow_summary.md").read_text()
+    assert f"`{leaky}`" in report and "IC sign flip (raw against neutralized): `noise_b`" in report
 
 # Review fixes: frozen selection (B1), search-period-only memory (B2), N1-N3 ---------------------
 
