@@ -6,7 +6,8 @@ request; it is never saved as an FMZ strategy. Everything above ``main()`` is pl
 
 After each signal bar closes, in this order: ``LogProfit``; liquidation and stop check on that bar; new targets
 when the pack has the bar; a stopped side is let back in when the bar is a rebalance bar; account risk; market
-rebalance to target weight x equity, smallest target first (exits before entries).
+rebalance to target weight x equity, smallest target first (exits before entries). Signal bars open on UTC
+multiples of their period, as the pack's keys do.
 """
 import base64
 import datetime
@@ -16,8 +17,11 @@ import zlib
 
 PACK_B64 = "__FMZ_GATE_PACK__"
 CLOCK = "BTC_USDT.swap"  # the backtest's own pair; its bars time the loop
+# signal bar seconds -> the FMZ bars it is read from; the gate refuses a period that is not here. A daily bar is put
+# together from 1h bars: the pack's opens at 00:00 UTC, FMZ's own D1 bar at 16:00 UTC (midnight UTC+8). FMZ's 1h and
+# 4h bars were measured to open on UTC multiples of their period
 PERIODS = {60: "PERIOD_M1", 300: "PERIOD_M5", 900: "PERIOD_M15", 3600: "PERIOD_H1", 14400: "PERIOD_H4",
-           86400: "PERIOD_D1"}
+           86400: "PERIOD_H1"}
 
 
 def load_pack(b64):
@@ -64,6 +68,16 @@ def stop_hit(side, bar, pct):
     if o <= 0 or not pct > 0:
         return False
     return ((o - float(bar["Low"])) / o if side > 0 else (float(bar["High"]) - o) / o) >= pct
+
+
+def closed_bar(rows, sig, bar_ms):
+    """The signal bar that opened at ``sig``, put together from the FMZ bars inside it (the bar itself, or the 1h
+    bars of a day). None when ``rows`` hold none of them, or begin after ``sig``: FMZ's list then cuts the bar short."""
+    part = [r for r in rows if sig <= r["Time"] < sig + bar_ms]
+    if not part or rows[0]["Time"] > sig:
+        return None
+    return {"Open": part[0]["Open"], "High": max(float(r["High"]) for r in part),
+            "Low": min(float(r["Low"]) for r in part), "Close": part[-1]["Close"]}
 
 
 def main():  # FMZ runtime only: exchange, Log, LogProfit, Sleep, UnixNano, EnableLog, PERIOD_*
@@ -121,7 +135,7 @@ def main():  # FMZ runtime only: exchange, Log, LogProfit, Sleep, UnixNano, Enab
             # which can be more than an hour away
             clock = exchange.GetRecords(CLOCK, period)
             recs = {c: (clock if c + ".swap" == CLOCK else exchange.GetRecords(c + ".swap", period)) or [] for c in mk}
-            forming = clock[-1]["Time"]
+            forming = clock[-1]["Time"] // bar_ms * bar_ms  # open of the signal bar FMZ's newest bar is in
             t0 = forming if t0 is None else t0
             sig = forming - bar_ms
             if sig >= t0 and sig != last_sig:  # a late wake-up must not process the same bar twice
@@ -131,7 +145,7 @@ def main():  # FMZ runtime only: exchange, Log, LogProfit, Sleep, UnixNano, Enab
                 LogProfit(round(eq - init_eq, 2), "&")  # "&": chart point only, no line in the capped runtime log
                 st["bars"] += 1
                 new = plan.get(str(sig))
-                bars = {c: r for c in mk for r in recs[c] if r["Time"] == sig}  # the bar that just closed
+                bars = {c: b for c, b in ((c, closed_bar(recs[c], sig, bar_ms)) for c in mk) if b}  # just closed
                 for c in [c for c, q in pos.items() if q and c in bars]:
                     _, stop_pct, liq = targets.get(c, [0.0, 0.0, 0.0])
                     if stop_hit(pos[c], bars[c], liq):  # the local ledger books a liquidation and ends the book
