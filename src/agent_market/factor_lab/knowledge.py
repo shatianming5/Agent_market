@@ -20,7 +20,7 @@ from .mining_state import MiningConfig
 
 MAX_BYTES = 16 * 1024
 STAMP = "%Y%m%dT%H%M%SZ"  # UTC, fixed width: file names sort by (cut, save time)
-_VERSION = re.compile(r"(\d{8}T\d{6}Z)__\d{8}T\d{6}Z__(.+)__loop_(\d+)\.md")  # cut, tag, loop
+_VERSION = re.compile(r"(\d{8}T\d{6}Z)__\d{8}T\d{6}Z__.+__loop_\d+\.md")  # the group is the cut
 
 
 def _dir(cfg: MiningConfig) -> Path:
@@ -66,15 +66,15 @@ def file_page(path: Path, seed_text: str, cfg: MiningConfig, *, tag: str, loop: 
               resumed: bool = False) -> Optional[Path]:
     """Save the loop's page as a new version when the agent changed it; returns the version's path.
 
-    ``resumed``: the agent's turn was not run again. A page this tag and loop already filed is then left where it
-    is: saved again it would sort above versions other runs have saved since."""
+    ``resumed``: the agent's turn was not run again, and ``seed_text`` was worked out again, so it need not be the
+    page that agent got. A page whose text the store already holds (this loop filed it, or the agent left its seed
+    as it was) is then not saved: saved again it would sort above versions other runs have saved since."""
     text = read_page(path)
     if not text or text.strip() == seed_text.strip():
         return None
-    safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", tag)[:64]  # the whole name has to fit a 255-byte file name
-    if resumed and any(m and m.group(2, 3) == (safe_tag, f"{loop:04d}") and read_page(p) == text
-                       for p in _dir(cfg).glob("*.md") for m in [_VERSION.fullmatch(p.name)]):
+    if resumed and any(read_page(p) == text for p in _dir(cfg).glob("*.md")):
         return None
+    safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", tag)[:64]  # the whole name has to fit a 255-byte file name
     out = (_dir(cfg) / f"{_cut(cfg, writing=True)}__{time.strftime(STAMP, time.gmtime())}__{safe_tag}"
                        f"__loop_{loop:04d}.md")
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -121,9 +121,11 @@ def test_only_a_changed_nonblank_page_within_the_cap_is_saved(
     assert [p.name for p in (store / "4h").iterdir()] == [out.name]
     assert knowledge.latest(_run()) == "- funding beats momentum\n"
     assert knowledge.latest(_run("2024-03-24")) == ""  # a run whose data ends earlier never reads it
-    # a resumed loop does not save the page it has already filed; one it has not filed yet is saved
+    # a resumed loop does not save a page the store already holds: the one it filed, or a seed its agent left as it was
     assert knowledge.file_page(page, "another seed\n", _run(), tag="my tag/../x", loop=3, resumed=True) is None
-    assert knowledge.file_page(page, "another seed\n", _run(), tag="my tag/../x", loop=4, resumed=True) is not None
+    assert knowledge.file_page(page, "another seed\n", _run(), tag="other", loop=4, resumed=True) is None
+    page.write_text("- a page the store does not hold\n", encoding="utf-8")
+    assert knowledge.file_page(page, "another seed\n", _run(), tag="other", loop=4, resumed=True) is not None
 
 
 def test_prompt_carries_the_page_and_asks_for_its_update_after_candidates(tmp_path: Path) -> None:
