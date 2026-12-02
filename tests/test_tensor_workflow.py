@@ -91,8 +91,7 @@ def test_stop_before_holdout_freezes_after_val_pruning(env: dict, market: dict, 
     direct = factor_pnl.mining_window_dollars(panel, selected, _cfg(market), start=WINDOWS["val3"][0],
                                               end=WINDOWS["val3"][1])
     assert direct["portfolio"]["net_pnl_usd"] == pytest.approx(kept_net)
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "experiments"))
-    import exp2_dual_track
+    from scripts.experiments import exp2_dual_track
 
     check = exp2_dual_track.self_check(panel, _cfg(market), frozen, env["state"] / "workflow")
     assert check["ran"] is True and check["reproduced_net_usd"] == pytest.approx(kept_net)
@@ -159,7 +158,7 @@ def test_kept_ensemble_with_non_positive_val3_net_is_emptied(
     assert frozen["selected"] == [] and sorted(frozen["val_pruned"]) == sorted([GOOD, CHURN])
     assert frozen["val_factor_pnl"]["net_pnl_usd"] == 0.0
     panel = agent_probe.load_panel(agent_probe.run_panel_path(env["state"]))
-    import exp2_dual_track
+    from scripts.experiments import exp2_dual_track
 
     check = exp2_dual_track.self_check(panel, _cfg(market), frozen, env["state"] / "workflow")
     assert check == {"ran": True, "reproduced_net_usd": 0.0, "bill_net_usd": 0.0, "n_selected": 0}

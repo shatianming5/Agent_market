@@ -95,8 +95,12 @@ def _raw_columns(tree: ast.AST, params: Optional[Mapping[str, Any]] = None, *, s
     it must be either a string literal or an unmodified string parameter in ``params``.
     """
     fn = tree.body[0] if tree.body and isinstance(tree.body[0], ast.FunctionDef) else None
-    pos = (fn.args.posonlyargs + fn.args.args) if fn else []
-    if not pos:
+    if fn is None:
+        return set()
+    pos = fn.args.posonlyargs + fn.args.args
+    if len(pos) < 2 or fn.args.vararg is not None:
+        if strict:
+            raise UnsafeCode("tensor function must take (raw, ops, ...) without *args")
         return set()
     raw_name = pos[0].arg
     param_names = {a.arg for a in (*pos[1:], *fn.args.kwonlyargs)}
@@ -104,7 +108,9 @@ def _raw_columns(tree: ast.AST, params: Optional[Mapping[str, Any]] = None, *, s
         n.id for s in fn.body for n in ast.walk(s)
         if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)
     } | {
-        a.arg for s in fn.body for n in ast.walk(s) if isinstance(n, ast.Lambda)
+        n.name for s in fn.body for n in ast.walk(s) if isinstance(n, ast.FunctionDef)
+    } | {
+        a.arg for s in fn.body for n in ast.walk(s) if isinstance(n, (ast.Lambda, ast.FunctionDef))
         for a in (*n.args.posonlyargs, *n.args.args, *n.args.kwonlyargs,
                   *([n.args.vararg] if n.args.vararg else []), *([n.args.kwarg] if n.args.kwarg else []))
     }

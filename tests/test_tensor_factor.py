@@ -369,6 +369,8 @@ def test_referenced_columns_resolves_unmodified_string_params_and_rejects_dynami
         ("def f(raw, ops):\n    g = lambda k: raw[k]\n    return g('close')\n", {}),
         ("def f(raw, ops, a):\n    return raw[a]\n", {"a": 12}),
         ("def f(raw, ops, a):\n    return raw[a]\n", {"a": "__fwd_ret__"}),
+        ("def f(raw, ops, a):\n    def g(a):\n        return raw[a]\n    return g('volume')\n", {"a": "close"}),
+        ("def f(*a, **p):\n    return a[0]['close']\n", {}),
     ):
         values, reasons, _ = _run(bad_src, raw, bad_params)
         assert values is None and reasons == ["unsafe_code"], bad_src
