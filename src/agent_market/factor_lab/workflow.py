@@ -207,7 +207,7 @@ LOOK_FIELDS = (
     "holdout_min_lift", "holdout_min_pass_rate", "pure_residual_exposure_r2_gate",
     "purify_winsor", "purify_standardize", "purify_neutralize", "purify_exposures", "purify_ridge_alpha",
     "llm_filter_low_coverage", "llm_min_feature_coverage", "llm_min_feature_rows",
-    "lean_gate_venue", "lean_gate_min_final_equity", "lean_gate_max_drawdown_pct", "lean_gate_min_trades",
+    "portfolio_gate_venue", "portfolio_gate_min_final_equity", "portfolio_gate_max_drawdown_pct", "portfolio_gate_min_trades",
     "capital_usd", "min_notional_usd",
 )
 
@@ -230,7 +230,7 @@ def _record_holdout_look(tag: str, cfg: MiningConfig, selected: Sequence[Candida
             # The three search-period IC signs fix every direction rule the audit applies.
             "selection": [[c.expression, sign(c.raw_ic), sign(c.neutralized_ic), sign(c.oos_ic)] for c in selected],
             # What the gate replays: its factors' directions and weights (from |IC|, sign_agree, residual ratio and
-            # fitness) under its risk settings, which are the lean_gate_* portfolio fields plus the RP_* variables
+            # fitness) under its risk settings, which are the portfolio_gate_* risk fields plus the RP_* variables
             # those fields do not override.
             "gate_factors": [[f.expression, f.direction, round(f.weight, 12)]
                              for f in factor_pnl.factors_from_candidates(selected)],

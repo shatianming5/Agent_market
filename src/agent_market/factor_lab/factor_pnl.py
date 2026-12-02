@@ -28,7 +28,7 @@ from .rank_portfolio import (
     add_risk_columns, panel_warmup_report,
     build_rank_signals, load_candidates, load_feature_panel, load_venue_ohlcv,
 )
-from .mining_state import _lean_gate_rank_kwargs
+from .mining_state import _portfolio_gate_rank_kwargs
 from .timeframes import manifest_matches_profile, normalize_timeframe
 
 VAMPIRE_VERDICTS = frozenset({"fee_vampire", "loser"})  # pruned by `mine` on VAL3
@@ -402,15 +402,15 @@ def write_factor_pnl(report: Mapping[str, Any], out_dir: Path, *, stem: str = "f
 
 
 def mining_risk_config(cfg: Any) -> RiskConfig:
-    """mine's portfolio risk settings: ``_lean_gate_rank_kwargs`` on the aggressive profile, whose ``RP_*``
+    """mine's portfolio risk settings: ``_portfolio_gate_rank_kwargs`` on the aggressive profile, whose ``RP_*``
     environment overrides apply too."""
-    return RiskConfig.from_profile(RISK_PROFILE_AGGRESSIVE, timeframe=cfg.timeframe, **_lean_gate_rank_kwargs(cfg))
+    return RiskConfig.from_profile(RISK_PROFILE_AGGRESSIVE, timeframe=cfg.timeframe, **_portfolio_gate_rank_kwargs(cfg))
 
 
 def _mining_window_inputs(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
                           ) -> Tuple[pd.DataFrame, pd.DataFrame, List[SelectedFactor], RiskConfig, Dict[str, Any]]:
     """Rows of ``panel`` strictly before ``end`` with the rank-export warm-up before ``start``, mine's
-    portfolio risk settings (``_lean_gate_rank_kwargs``) and the warm-up report, which says whether the
+    portfolio risk settings (``_portfolio_gate_rank_kwargs``) and the warm-up report, which says whether the
     panel reaches back that far."""
     risk_cfg = mining_risk_config(cfg)
     factors = factors_from_candidates(candidates)

@@ -20,7 +20,7 @@ import pandas as pd
 
 from . import factor_pnl, fmz_gate_strategy
 from .fmz_basket import backtest as fmz
-from .mining_state import MiningConfig, _effective_lean_gate_venue
+from .mining_state import MiningConfig, _effective_portfolio_gate_venue
 from .rank_portfolio import RiskConfig, _coerce_utc_timestamp
 from .timeframes import timeframe_minutes
 
@@ -86,7 +86,7 @@ def build_source(pack: Mapping[str, Any]) -> str:
 
 
 def build_request(source: str, cfg: MiningConfig, risk_cfg: RiskConfig) -> Dict[str, Any]:
-    venue = _effective_lean_gate_venue(cfg)
+    venue = _effective_portfolio_gate_venue(cfg)
     if venue not in FMZ_EXCHANGES:
         raise ValueError(f"the FMZ gate supports venues {sorted(FMZ_EXCHANGES)}, got {venue!r}")
     minutes = timeframe_minutes(risk_cfg.timeframe)
@@ -186,9 +186,9 @@ def run_gate(cfg: MiningConfig, panel: pd.DataFrame, selected: Sequence[Any], *,
              call: Optional[fmz.Call] = None, sleep: Callable[[float], None] = time.sleep) -> Dict[str, Any]:
     """Replay the frozen selection's REAL_TEST3 target weights on FMZ and judge the run against mine's thresholds."""
     thresholds = {
-        "min_final_equity": float(cfg.lean_gate_min_final_equity),
-        "max_drawdown_pct": float(cfg.lean_gate_max_drawdown_pct),
-        "min_trades": int(cfg.lean_gate_min_trades),
+        "min_final_equity": float(cfg.portfolio_gate_min_final_equity),
+        "max_drawdown_pct": float(cfg.portfolio_gate_max_drawdown_pct),
+        "min_trades": int(cfg.portfolio_gate_min_trades),
     }
     try:
         violations, result = _replay(cfg, panel, selected, thresholds, Path(out_dir), call or fmz.call_tool, sleep)

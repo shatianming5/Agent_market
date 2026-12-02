@@ -188,3 +188,36 @@ def test_legacy_llm_generate_ignores_the_provider_named_in_the_environment(monke
 
     assert mining._llm_generate(mining.MiningConfig(), [], "close", 1) == []  # noqa: SLF001
     assert seen == ["openai_compatible"]
+
+
+def test_mine_cli_takes_the_portfolio_gate_options_and_rejects_their_old_names(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+) -> None:
+    from dataclasses import fields
+
+    from scripts import factor_lab
+
+    captured: list = []
+    monkeypatch.setattr(factor_lab.mining, "mine", lambda cfg, *, tag, resume: captured.append(cfg) or [])
+    parser = factor_lab.build_parser()
+    args = parser.parse_args(["mine", "--portfolio-gate-venue", "binance", "--portfolio-gate-min-trades", "7",
+                              "--portfolio-gate-stop-mode", "none"])
+    args.func(args)
+    cfg = captured[0]
+    assert (cfg.portfolio_gate_venue, cfg.portfolio_gate_min_trades, cfg.portfolio_gate_stop_mode) == ("binance", 7, "none")
+
+    suffixes = [f.name[len("portfolio_gate_"):].replace("_", "-") for f in fields(cfg) if f.name.startswith("portfolio_gate_")]
+    with pytest.raises(SystemExit):
+        parser.parse_args(["mine", "--help"])
+    help_text = capsys.readouterr().out
+    assert len(suffixes) == 17 and all(f"--portfolio-gate-{s}" in help_text.split() for s in suffixes)
+    assert "lean-gate" not in help_text and "LEAN_GATE" not in help_text
+    # The old spellings are no aliases and prefix-match nothing: argument parsing fails on each.
+    for s in suffixes:
+        with pytest.raises(SystemExit):
+            parser.parse_args(["mine", f"--lean-gate-{s}", "1"])
+        assert f"unrecognized arguments: --lean-gate-{s} 1" in capsys.readouterr().err
+    # The --portfolio-gate option removed earlier stays an error: it is a prefix of all 17, so it matches none.
+    with pytest.raises(SystemExit):
+        parser.parse_args(["mine", "--portfolio-gate", "rank"])
+    assert "ambiguous option: --portfolio-gate could match" in capsys.readouterr().err

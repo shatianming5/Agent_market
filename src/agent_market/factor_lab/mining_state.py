@@ -5,7 +5,7 @@ Split out of mining.py; mining re-exports every name here.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 from .paths import (DEFAULT_TRAIN, DEFAULT_OOS,
                     DEFAULT_TRAIN3, DEFAULT_VAL3, DEFAULT_REAL_TEST3,
@@ -109,24 +109,24 @@ class MiningConfig:
     cache_dir: str = str(DEFAULT_CACHE_DIR)
     no_cache: bool = False
     # FMZ portfolio gate thresholds and the rank-portfolio risk settings behind it (fmz_gate.py, factor_pnl.py).
-    # The lean_gate_ prefix is historical.
-    lean_gate_venue: str = "auto"
-    lean_gate_min_final_equity: float = 1.0
-    lean_gate_max_drawdown_pct: float = 25.0
-    lean_gate_min_trades: int = 80
-    lean_gate_rank_top_k: int = 2
-    lean_gate_gross_cap: float = 2.0
-    lean_gate_net_cap: float = 2.0
-    lean_gate_single_pair_cap: float = 2.0
-    lean_gate_side_mode: str = "short"
-    lean_gate_score_threshold: float = 1.5
-    lean_gate_hold_score_threshold: Optional[float] = None
-    lean_gate_hold_buffer_k: int = 0
-    lean_gate_stop_mode: str = "stateful"
-    lean_gate_rebalance_hours: int = 8
-    lean_gate_rebalance_minutes: int = 0
-    lean_gate_risk_per_trade: float = 0.08
-    lean_gate_leverage_cap: float = 5.0
+    # Saved configs may still call them lean_gate_*: see current_config_keys.
+    portfolio_gate_venue: str = "auto"
+    portfolio_gate_min_final_equity: float = 1.0
+    portfolio_gate_max_drawdown_pct: float = 25.0
+    portfolio_gate_min_trades: int = 80
+    portfolio_gate_rank_top_k: int = 2
+    portfolio_gate_gross_cap: float = 2.0
+    portfolio_gate_net_cap: float = 2.0
+    portfolio_gate_single_pair_cap: float = 2.0
+    portfolio_gate_side_mode: str = "short"
+    portfolio_gate_score_threshold: float = 1.5
+    portfolio_gate_hold_score_threshold: Optional[float] = None
+    portfolio_gate_hold_buffer_k: int = 0
+    portfolio_gate_stop_mode: str = "stateful"
+    portfolio_gate_rebalance_hours: int = 8
+    portfolio_gate_rebalance_minutes: int = 0
+    portfolio_gate_risk_per_trade: float = 0.08
+    portfolio_gate_leverage_cap: float = 5.0
     # Agentic factor workflow (workflow.py). Off for direct MiningConfig() use;
     # the `mine` CLI turns it on unless --legacy-loop is passed.
     workflow_mode: bool = False
@@ -141,6 +141,21 @@ class MiningConfig:
     capital_usd: float = 10000.0  # dollar ledger (factor_pnl) account size
     min_notional_usd: float = 10.0  # orders below this notional are skipped in the ledger
     prune_vampire_factors: bool = True  # drop VAL3 fee_vampire / loser factors before freezing
+
+
+# The portfolio_gate_* fields were lean_gate_* until the LEAN backtest gate was removed. Without this map a loader
+# would drop the old keys of a saved config as unknown and quietly run the gate on default thresholds.
+_OLD_CONFIG_KEYS = {f"lean_gate_{name}": f"portfolio_gate_{name}" for name in (
+    "venue", "min_final_equity", "max_drawdown_pct", "min_trades", "rank_top_k", "gross_cap", "net_cap",
+    "single_pair_cap", "side_mode", "score_threshold", "hold_score_threshold", "hold_buffer_k", "stop_mode",
+    "rebalance_hours", "rebalance_minutes", "risk_per_trade", "leverage_cap")}
+
+
+def current_config_keys(raw: Mapping[str, Any]) -> Dict[str, Any]:
+    """A saved MiningConfig dict (checkpoint, prepare.json, candidate state) under today's field names. Every
+    loader that builds a MiningConfig reads through this; a key saved under both names keeps the new name's value."""
+    return {**{_OLD_CONFIG_KEYS[k]: v for k, v in raw.items() if k in _OLD_CONFIG_KEYS},
+            **{k: v for k, v in raw.items() if k not in _OLD_CONFIG_KEYS}}
 
 
 @dataclass
@@ -182,36 +197,36 @@ class CandidateRecord:
     frozen_direction: float = 0.0  # +1 / -1 once the selection is frozen (holdout_audit.freeze_directions); 0 = not set
 
 
-FUTURES_LEAN_VENUES = {"okx", "bybit", "binance"}
+FUTURES_PORTFOLIO_GATE_VENUES = {"okx", "bybit", "binance"}
 
 
-def _effective_lean_gate_venue(cfg: MiningConfig) -> str:
-    raw = str(getattr(cfg, "lean_gate_venue", "auto") or "auto").strip().lower()
+def _effective_portfolio_gate_venue(cfg: MiningConfig) -> str:
+    raw = str(getattr(cfg, "portfolio_gate_venue", "auto") or "auto").strip().lower()
     if raw != "auto":
         return raw
     data_venue = str(getattr(cfg, "data_venue", "") or "").strip().lower()
-    return data_venue if data_venue in FUTURES_LEAN_VENUES else "okx"
+    return data_venue if data_venue in FUTURES_PORTFOLIO_GATE_VENUES else "okx"
 
 
-def _lean_gate_rank_kwargs(cfg: MiningConfig) -> Dict[str, Any]:
+def _portfolio_gate_rank_kwargs(cfg: MiningConfig) -> Dict[str, Any]:
     return {
-        "top_k": int(getattr(cfg, "lean_gate_rank_top_k", 2) or 2),
-        "gross_cap": float(getattr(cfg, "lean_gate_gross_cap", 2.0) or 2.0),
-        "net_cap": float(getattr(cfg, "lean_gate_net_cap", 2.0) or 2.0),
-        "single_pair_cap": float(getattr(cfg, "lean_gate_single_pair_cap", 2.0) or 2.0),
-        "side_mode": str(getattr(cfg, "lean_gate_side_mode", "short") or "short"),
-        "min_abs_score_z": float(getattr(cfg, "lean_gate_score_threshold", 1.5) or 0.0),
-        "hold_score_threshold": getattr(cfg, "lean_gate_hold_score_threshold", None),
-        "hold_buffer_k": int(getattr(cfg, "lean_gate_hold_buffer_k", 0) or 0),
-        "stop_mode": str(getattr(cfg, "lean_gate_stop_mode", "stateful") or "stateful"),
-        "rebalance_hours": int(getattr(cfg, "lean_gate_rebalance_hours", 8) or 8),
+        "top_k": int(getattr(cfg, "portfolio_gate_rank_top_k", 2) or 2),
+        "gross_cap": float(getattr(cfg, "portfolio_gate_gross_cap", 2.0) or 2.0),
+        "net_cap": float(getattr(cfg, "portfolio_gate_net_cap", 2.0) or 2.0),
+        "single_pair_cap": float(getattr(cfg, "portfolio_gate_single_pair_cap", 2.0) or 2.0),
+        "side_mode": str(getattr(cfg, "portfolio_gate_side_mode", "short") or "short"),
+        "min_abs_score_z": float(getattr(cfg, "portfolio_gate_score_threshold", 1.5) or 0.0),
+        "hold_score_threshold": getattr(cfg, "portfolio_gate_hold_score_threshold", None),
+        "hold_buffer_k": int(getattr(cfg, "portfolio_gate_hold_buffer_k", 0) or 0),
+        "stop_mode": str(getattr(cfg, "portfolio_gate_stop_mode", "stateful") or "stateful"),
+        "rebalance_hours": int(getattr(cfg, "portfolio_gate_rebalance_hours", 8) or 8),
         "rebalance_minutes": (
-            int(getattr(cfg, "lean_gate_rebalance_minutes", 0))
-            if int(getattr(cfg, "lean_gate_rebalance_minutes", 0) or 0) > 0
+            int(getattr(cfg, "portfolio_gate_rebalance_minutes", 0))
+            if int(getattr(cfg, "portfolio_gate_rebalance_minutes", 0) or 0) > 0
             else None
         ),
-        "risk_per_trade": float(getattr(cfg, "lean_gate_risk_per_trade", 0.08) or 0.08),
-        "leverage_cap": float(getattr(cfg, "lean_gate_leverage_cap", 5.0) or 5.0),
+        "risk_per_trade": float(getattr(cfg, "portfolio_gate_risk_per_trade", 0.08) or 0.08),
+        "leverage_cap": float(getattr(cfg, "portfolio_gate_leverage_cap", 5.0) or 5.0),
     }
 
 
