@@ -153,14 +153,38 @@ def test_llm_required_stops_when_no_usable_llm_candidate(tmp_path, monkeypatch) 
         mining.mine(cfg, tag="unit_llm_required", resume=False)
 
 
-def test_mine_cli_passes_the_unsandboxed_agent_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_mine_cli_refuses_the_removed_agent_channels_and_flags(monkeypatch: pytest.MonkeyPatch) -> None:
     from scripts import factor_lab
 
     captured: list = []
     monkeypatch.setattr(factor_lab.mining, "mine", lambda cfg, *, tag, resume: captured.append(cfg) or [])
     parser = factor_lab.build_parser()
-    for flag in ([], ["--allow-unsandboxed-agent"]):
-        args = parser.parse_args(["mine", "--agent", "hermes", *flag])
+    for argv in (["--agent", "opencode"], ["--agent", "hermes"], ["--allow-unsandboxed-agent"],
+                 ["--opencode-mode", "cli"], ["--hermes-provider", "x"], ["--hermes-reasoning-effort", "x"],
+                 ["--hermes-toolsets", "terminal"], ["--hermes-yolo"]):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["mine", *argv])
+    for agent in ("auto", "claude", "openai"):
+        args = parser.parse_args(["mine", "--agent", agent])
         args.func(args)
 
-    assert [(cfg.agent, cfg.allow_unsandboxed_agent) for cfg in captured] == [("hermes", False), ("hermes", True)]
+    assert [cfg.agent for cfg in captured] == ["auto", "claude", "openai"]
+
+
+def test_legacy_llm_generate_ignores_the_provider_named_in_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import dataclass
+
+    from agent_market.factor_lab import mining
+    from agent_market.freqai import llm
+
+    @dataclass
+    class EnvConfig(llm.LLMConfig):  # the default that LLM_PROVIDER=opencode leaves: an agent in the repository
+        provider: str = "opencode"
+
+    seen: list = []
+    monkeypatch.setattr(llm, "LLMConfig", EnvConfig)
+    monkeypatch.setattr(llm, "request_completion",
+                        lambda prompt, config, **_: seen.append(config.provider) or ('{"factors": []}', None))
+
+    assert mining._llm_generate(mining.MiningConfig(), [], "close", 1) == []  # noqa: SLF001
+    assert seen == ["openai_compatible"]

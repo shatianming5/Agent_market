@@ -1,8 +1,7 @@
 """Per-loop external agent orchestration for the agentic factor workflow.
 
 Each loop gets ``iterations/loop_XXXX/context/prepare.json`` plus ``prompt.md``;
-the agent (``opencode`` / ``hermes`` / ``claude`` CLI subprocess with ``cwd=loop_XXXX``, or
-the OpenAI-compatible API) probes ideas with ``agent_probe`` and writes
+the agent (``claude`` CLI subprocess with ``cwd=loop_XXXX``, or the OpenAI-compatible API) probes ideas with ``agent_probe`` and writes
 ``candidates.json``. Near-miss candidates get one directed repair through
 ``llm_miner_v2.build_refinement_prompt`` on the same agent channel.
 """
@@ -25,16 +24,10 @@ from agent_market.freqai.llm_miner_v2 import FactorExample, build_refinement_pro
 
 from . import holdout_audit, mining
 from .mining_state import CandidateRecord, MiningConfig
-from .strategy_loop.config import (
-    _hermes_cli_env,
-    _hermes_model,
-    _opencode_cli_env,
-    _prepare_hermes_run_home,
-)
 
-AGENT_CHOICES = ("auto", "opencode", "hermes", "claude", "openai")
-# These run with their own terminal and file tools and no sandbox: nothing stops them reading REAL_TEST3 from disk.
-UNSANDBOXED_AGENTS = ("opencode", "hermes")
+# Every channel is confined: `claude` by tool permissions (file tools stay in the loop directory, Bash runs only the
+# probe, allowlisted environment), `openai` by having no tools. Permission confinement, not an OS sandbox.
+AGENT_CHOICES = ("auto", "claude", "openai")
 PROBE_PREFIX = f"{sys.executable} -m agent_market.factor_lab.agent_probe"
 # Factor Lab evaluates expressions per-pair and performs cross-sectional ranking/neutralization downstream;
 # exclude panel-grouped ops (full-sample on single-pair slices) and the full-sample `z` / `winsorize`; the probe
@@ -57,26 +50,10 @@ def resolve_agent(cfg: MiningConfig) -> str:
     if agent == "auto":
         if not shutil.which("claude"):
             raise RuntimeError(
-                "agentic `mine` with `--agent auto` needs the `claude` CLI on PATH. Install it, or choose: "
-                "`--agent openai` (OpenAI-compatible API, no tools); `--agent opencode` or `--agent hermes` together "
-                "with `--allow-unsandboxed-agent` (they run without a sandbox); or `--legacy-loop` for the previous "
-                "batch miner."
+                "agentic `mine` with `--agent auto` needs the `claude` CLI on PATH. Install it, or choose "
+                "`--agent openai` (OpenAI-compatible API, no tools) or `--legacy-loop` for the previous batch miner."
             )
         agent = "claude"
-    if agent in UNSANDBOXED_AGENTS and not cfg.allow_unsandboxed_agent:
-        raise RuntimeError(
-            f"`--agent {agent}` runs without a sandbox: its terminal and file tools can read any file this user can, "
-            "REAL_TEST3 data included. Pass `--allow-unsandboxed-agent` to run it anyway (the run is then recorded "
-            "with `agent_sandboxed: false`), or use `--agent claude` or `--agent openai`."
-        )
-    if agent == "opencode":
-        env = _opencode_cli_env()
-        if not (cfg.agent_model or env.get("OPENCODE_MODEL")):
-            raise RuntimeError("OpenCode agent needs --model or OPENCODE_MODEL")
-        if not shutil.which("opencode") and (cfg.opencode_mode == "cli" or not env.get("OPENCODE_URL")):
-            raise RuntimeError("OpenCode agent requires `opencode` on PATH (or OPENCODE_URL with --opencode-mode sdk)")
-    if agent == "hermes" and not shutil.which("hermes"):
-        raise RuntimeError("Hermes agent requires `hermes` on PATH")
     if agent == "claude" and not shutil.which("claude"):
         raise RuntimeError("Claude agent requires `claude` on PATH")
     return agent
@@ -254,31 +231,6 @@ def run_agent(agent: str, workdir: Path, prompt: str, cfg: MiningConfig, *, run_
         text, _meta = request_completion(prompt, llm)
         response.write_text(text, encoding="utf-8")
         return text
-    if agent == "hermes":
-        env = _hermes_cli_env()
-        home = _prepare_hermes_run_home(run_id, env)
-        effort = str(cfg.hermes_reasoning_effort or env.get("HERMES_REASONING_EFFORT") or "").strip().lower()
-        if effort:
-            proc = _run(["hermes", "config", "set", "agent.reasoning_effort", effort], workdir, env, cfg)
-            if proc.returncode != 0:
-                response.write_text(proc.stdout or "", encoding="utf-8")
-                raise RuntimeError(f"Hermes config failed with exit code {proc.returncode}; see {response}")
-        cmd = ["hermes", "chat", "-Q", "--toolsets", str(cfg.hermes_toolsets or "terminal,file"),
-               "--max-turns", str(int(cfg.max_turns)), "--source", "factor-mining"]
-        model = _hermes_model(cfg.agent_model, env)
-        if model:
-            cmd += ["-m", model]
-        provider = str(cfg.hermes_provider or env.get("HERMES_PROVIDER") or "").strip()
-        if provider:
-            cmd += ["--provider", provider]
-        if cfg.hermes_yolo:
-            cmd.append("--yolo")
-        proc = _run(cmd + ["-q", prompt], workdir, env, cfg)
-        text = f"Hermes HERMES_HOME={home}\n" + (proc.stdout or "")
-        response.write_text(text, encoding="utf-8")
-        if proc.returncode != 0:
-            raise RuntimeError(f"Hermes CLI failed with exit code {proc.returncode}; see {response}")
-        return text
     if agent == "claude":
         cmd = ["claude", "-p", prompt, "--max-turns", str(int(cfg.max_turns)),
                # --restricted confines file tools to cwd and ignores user/project settings;
@@ -298,28 +250,7 @@ def run_agent(agent: str, workdir: Path, prompt: str, cfg: MiningConfig, *, run_
         if proc.returncode != 0 and "Reached max turns" not in out_text:
             raise RuntimeError(f"claude CLI failed with exit code {proc.returncode}; see {response}")
         return out_text
-    env = _opencode_cli_env()
-    model = cfg.agent_model or env.get("OPENCODE_MODEL", "")
-    if cfg.opencode_mode in {"sdk", "auto"}:
-        try:
-            from agent_market.strategy_miner.agent_adapter import StrategyAgent
-
-            sdk = StrategyAgent(workspace=workdir, provider="opencode", model=model,
-                                max_turns=int(cfg.max_turns), stale_timeout=float(cfg.stale_timeout))
-            try:
-                text = sdk.run_result(prompt).assistant_text or ""
-            finally:
-                sdk.close()
-            response.write_text(text, encoding="utf-8")
-            return text
-        except Exception:
-            if cfg.opencode_mode == "sdk" or not shutil.which("opencode"):
-                raise
-    proc = _run(["opencode", "run", "-m", model, prompt], workdir, env, cfg)
-    response.write_text(proc.stdout or "", encoding="utf-8")
-    if proc.returncode != 0:
-        raise RuntimeError(f"opencode CLI failed with exit code {proc.returncode}; see {response}")
-    return proc.stdout or ""
+    raise ValueError(f"unsupported agent {agent!r}; choose from claude, openai")
 
 
 def _json_object(text: str, *, required_key: Optional[str] = None) -> Optional[Dict[str, Any]]:
