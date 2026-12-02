@@ -299,19 +299,19 @@ def analyze() -> None:
             return all(np.sign(_ic(mats[i], fwd, s)) == np.sign(ic[i]) for s in subs)
         return ic, sign, stable
 
-    def mode_a(pool: list[int], st_mask: np.ndarray) -> tuple[list[int], list[int], dict]:
+    def mode_a(pool: list[int], st_mask: np.ndarray) -> tuple[list[int], list[int], dict, dict]:
         ic, sign, stable = train_view(st_mask)
         series = {i: run(i, sign[i], st_mask) for i in pool}
         score = {i: float(series[i].sum()) if stable(i) else -1.0 for i in pool}
         pre = _select(pool, score, series)
-        final = []
+        final, marginal = [], {}
         for i in pre:  # one-shot Hidden-Select filter: sign agreement and positive post-cost marginal dollars
-            if np.sign(_ic(mats[i], fwd, hs)) != np.sign(ic[i]):
-                continue
             rest = [j for j in pre if j != i]
-            if composite(rest + [i], sign, hs).sum() - composite(rest, sign, hs).sum() > 0:
+            marg = float(composite(rest + [i], sign, hs).sum() - composite(rest, sign, hs).sum())
+            marginal[meta[i]["name"]] = round(marg, 1)
+            if np.sign(_ic(mats[i], fwd, hs)) == np.sign(ic[i]) and marg > 0:
                 final.append(i)
-        return pre, final, sign
+        return pre, final, sign, marginal
 
     def summary(ids: list[int], s: dict) -> dict:
         return {"n": len(ids), "factors": [meta[i]["name"] for i in ids],
@@ -320,11 +320,12 @@ def analyze() -> None:
 
     # --- A vs B ------------------------------------------------------------------------------------------------
     ic_st, sign, stable = train_view(st)
-    pre_a, final_a, _ = mode_a(clean, st)
+    pre_a, final_a, _, marg_a = mode_a(clean, st)
     hs_sign = {i: (1.0 if _ic(mats[i], fwd, hs) >= 0 else -1.0) for i in clean}
     hs_series = {i: run(i, hs_sign[i], hs) for i in clean}
     sel_b = _select(clean, {i: float(hs_series[i].sum()) for i in clean}, hs_series)
-    res["A_train_only_then_one_shot_select"] = {**summary(final_a, sign), "before_select_filter": len(pre_a)}
+    res["A_train_only_then_one_shot_select"] = {**summary(final_a, sign), "before_select_filter": len(pre_a),
+                                                "pre_select_marginal_usd": marg_a}
     res["A_train_only_without_select_filter"] = summary(pre_a, sign)
     res["B_validation_visible"] = summary(sel_b, hs_sign)
 
@@ -348,7 +349,7 @@ def analyze() -> None:
     for cap in (240, 360, 720):
         pool = [i for i in clean if meta[i]["W"] <= cap]
         st_cap = st & np.asarray(dates >= dates[0] + BAR * cap)  # first bar with `cap` bars of history behind it
-        _, fin, cap_sign = mode_a(pool, st_cap)
+        _, fin, cap_sign, _ = mode_a(pool, st_cap)
         caps[cap] = {"eligible_factors": f"{len(pool)}/{len(clean)}",
                      "train_bars_retained": f"{int(st_cap.sum())}/{int(st.sum())}", **summary(fin, cap_sign)}
     res["lookback_caps"] = caps
@@ -385,5 +386,39 @@ def analyze() -> None:
     print(text)
 
 
+def audit() -> None:
+    """Read-only hygiene audit of historic factor artifacts on the pre-holdout panel (raw vs neutralized IC flip)."""
+    from agent_market.factor_lab import agent_probe, mining
+    from agent_market.factor_lab.tensor_kernel import TensorKernel
+
+    panel, cfg = preholdout_panel.load()
+    kernel = TensorKernel.build(panel, cfg)
+    raw, _, _ = tf.panel_to_raw(panel)
+    out = {}
+    raw_tp = json.loads((OPUS / "tensor_proto_opus_20261130/workflow/frozen_selection.json").read_text())["selected"]
+    tp_default_rejected = sum(agent_probe.lookahead_detail(r["expression"]) is not None for r in raw_tp)
+    for src in ("arm3", "opus16", "tensor_proto", "claude16"):
+        rows = [c for c in candidates() if c["src"] == src]
+        lookahead, flips = 0, []
+        for c in rows:
+            if agent_probe.lookahead_detail(c["expr"]) is not None:
+                lookahead += 1
+            if tf.is_tensor(c["expr"]):
+                spec = tf.tensor_record(c["expr"])
+                mat = tf.compile_function(spec["source"], spec["function"])(raw, tf.OPS, **spec["params"])
+                ev = kernel.score_many([mat])[0]
+            else:
+                ev = mining.eval_ic(panel, c["expr"], cfg)
+            if agent_probe.ic_sign_flip(ev.get("raw_ic"), ev.get("neutralized_ic")):
+                flips.append(c["name"])
+        entry = {"n": len(rows), "lookahead": lookahead, "ic_sign_flip": len(flips), "flip_names": flips}
+        if src == "tensor_proto":
+            entry["rejected_with_default_args_before_move"] = tp_default_rejected
+        out[src] = entry
+    text = json.dumps(out, indent=1, allow_nan=False)
+    (OUT / "audit.json").write_text(text)
+    print(text)
+
+
 if __name__ == "__main__":
-    {"values": values, "truncation": truncation, "analyze": analyze}[sys.argv[1]]()
+    {"values": values, "truncation": truncation, "analyze": analyze, "audit": audit}[sys.argv[1]]()

@@ -11,11 +11,11 @@ from test_agentic_factor_workflow import _cfg, env, market  # noqa: F401  (the f
 
 from agent_market.factor_lab import agent_miner, knowledge, mining, workflow
 
-CUT = "20240325T000000Z"  # the pre-holdout cut of `_run()`
+CUT = "20240325T000000Z"  # the search cut of `_run()`
 
 
-def _run(real_test3_start: str = "2024-03-25", timeframe: str = "4h") -> mining.MiningConfig:
-    return mining.MiningConfig(timeframe=timeframe, real_test3=(real_test3_start, "2024-05-20"))  # embargo 0
+def _run(val3_start: str = "2024-03-25", timeframe: str = "4h") -> mining.MiningConfig:
+    return mining.MiningConfig(timeframe=timeframe, val3=(val3_start, "2024-06-15"), real_test3=("2024-06-15", "2024-08-20"))  # embargo 0
 
 
 @pytest.fixture(autouse=True)
@@ -178,7 +178,7 @@ def test_page_reaches_the_next_loop_and_never_a_run_with_an_earlier_cut(
     assert (loops / "loop_0002" / "knowledge.md").read_text() == two
     # After the holdout stage the store still holds the two agent turns' text and nothing else.
     assert _pages(store) == [one, two]
-    assert all(p.name.startswith("20240324T160000Z__") for p in (store / "4h").iterdir())  # 2024-03-25 minus 2 bars
+    assert all(p.name.startswith("20240209T160000Z__") for p in (store / "4h").iterdir())  # 2024-02-10 minus 2 bars
 
     def agent_without_candidates(agent, workdir, prompt, cfg):
         (workdir / "candidates.json").write_text('{"candidates": []}')
@@ -186,8 +186,9 @@ def test_page_reaches_the_next_loop_and_never_a_run_with_an_earlier_cut(
         return ""
 
     monkeypatch.setattr(agent_miner, "run_agent", agent_without_candidates)
-    early = _cfg(market, val3=("2024-02-10", "2024-03-20"), val_windows=(("2024-02-10", "2024-03-20"),),
-                 real_test3=("2024-03-20", "2024-05-20"))
+    # Same real_test3 as `cfg`, earlier val3[0]: its VAL3 covers `cfg`'s late TRAIN3, so it must not read `cfg`'s page.
+    early = _cfg(market, train3=("2023-09-01", "2024-02-05"), val3=("2024-02-05", "2024-03-25"),
+                 val_windows=(("2024-02-05", "2024-03-25"),))
     with pytest.raises(RuntimeError, match="mining_no_survivors"):
         workflow.run_agentic_factor_workflow(early, tag="early", resume=False)
 
@@ -224,7 +225,7 @@ def test_raising_agent_files_nothing_and_resume_keeps_the_page_it_left(
     assert _pages(store) == ["- written before the crash\n"]
 
     # another run saves a newer version; the next resume runs the loop again and must not put the old page above it
-    _save(store, "20240324T160000Z__20990101T000000Z__other__loop_0001.md", "- from another run\n")
+    _save(store, "20240209T160000Z__20990101T000000Z__other__loop_0001.md", "- from another run\n")
     filed, file_page = [], knowledge.file_page
     monkeypatch.setattr(knowledge, "file_page", lambda *a, **k: filed.append(file_page(*a, **k)))
     with pytest.raises(RuntimeError, match="mining_no_survivors"):

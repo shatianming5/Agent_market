@@ -136,6 +136,28 @@ def test_startup_candles_cover_derived_column_warmup_and_live_scores_are_nonzero
     short = last_bar(240)  # the old fixed startup: rv_72 is still warming up inside the ts_z window
     assert (short["rp_score"].fillna(0.0) == 0).all()
 
+    # feat_vwap_slope_40 chains two 40-bar rollings around a diff (80 bars); startup must match a 1000-bar window.
+    vwap_expr = tf.encode("def g(raw, ops, w):\n    return ops.ts_z(raw['feat_vwap_slope_40'], w)\n", "g", {"w": 210})
+    assert rank_portfolio_signals.factor_warmup_bars(vwap_expr) == 209 + 80
+    long_dates = pd.date_range("2025-01-01", periods=1000, freq="1h", tz="UTC")
+    long_ohlcv = {
+        pair: pd.DataFrame({"date": long_dates, "open": (c := 100 * np.exp(np.cumsum(rng.normal(0, 0.01, 1000)))),
+                            "high": c * 1.01, "low": c * 0.99, "close": c, "volume": rng.lognormal(10, 1, 1000)})
+        for pair in ("BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT", "XRP/USDT:USDT", "ADA/USDT:USDT")
+    }
+    vwap_cfg = {"features": [{"name": "feat_vwap_slope_40", "type": "vwap_slope", "period": 40}]}
+    vwap_startup = max(240, rank_portfolio_signals.factor_warmup_bars(vwap_expr) + 1)
+    s_short, _ = live_evaluator.evaluate_live_rank_panel(
+        {p: f.iloc[-vwap_startup:] for p, f in long_ohlcv.items()},
+        selected_factors=[_factor("g", vwap_expr)], risk_cfg=risk_cfg, timeframe="1h", feature_cfg=vwap_cfg)
+    s_full, _ = live_evaluator.evaluate_live_rank_panel(
+        long_ohlcv, selected_factors=[_factor("g", vwap_expr)], risk_cfg=risk_cfg, timeframe="1h", feature_cfg=vwap_cfg)
+    np.testing.assert_allclose(
+        s_short[s_short["date"] == long_dates[-1]].sort_values("pair")["rp_score"].to_numpy(),
+        s_full[s_full["date"] == long_dates[-1]].sort_values("pair")["rp_score"].to_numpy(),
+        rtol=0, atol=1e-12,
+    )
+
 
 def test_validate_panel_scores_a_record_only_tensor_export() -> None:
     """An exported tensor record has kind/source/function/params and no `expression` string."""
@@ -160,6 +182,19 @@ def test_experiment_scripts_import() -> None:
     try:
         for path in sorted(exp_dir.glob("*.py")):
             spec = importlib.util.spec_from_file_location(f"_exp_smoke_{path.stem}", path)
-            spec.loader.exec_module(importlib.util.module_from_spec(spec))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if path.stem == "exp2_dual_track":
+                from unittest.mock import patch
+                from agent_market.factor_lab import agent_miner
+                orig = agent_miner.render_tensor_prompt
+                try:
+                    agent_miner.render_tensor_prompt = lambda ctx, knowledge="": f"base:{knowledge}:"
+                    with patch("agent_market.factor_lab.cli.main", side_effect=lambda: None):
+                        mod.run_mine(["mine"])
+                    out = agent_miner.render_tensor_prompt({"tag": "t"}, "- note\n")
+                    assert out.startswith("base:- note\n:") and mod.EXTRA_PROMPT.strip() in out
+                finally:
+                    agent_miner.render_tensor_prompt = orig
     finally:
         sys.path.remove(str(exp_dir))

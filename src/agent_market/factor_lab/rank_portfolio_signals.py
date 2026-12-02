@@ -620,15 +620,34 @@ _IIR_COLUMN_MARKS = ("ema", "rsi", "atr", "adx", "_di_")  # EMA / Wilder smoothe
 
 def derived_column_warmup_bars(column: str) -> int:
     """Bars a derived panel column needs before its first exact value when it is computed from the loaded window
-    (live, ``enrich_pair_ohlcv_in_memory``): its trailing ``_<n>`` window, the IIR tail to 1e-12 of an EMA / Wilder
-    smoothing, and DERIVED_WARMUP_BARS for a column whose name carries no window."""
-    # shortcut: read from the column name, upgrade to a per-feature registry if a feature's window stops matching it
+    (live, ``enrich_pair_ohlcv_in_memory``): its trailing ``_<n>`` window, the IIR tail to 1e-12 of smoothed /
+    multi-stage indicators, and DERIVED_WARMUP_BARS for a column whose name carries no window."""
+    # shortcut: read from the column name (and cumulative feat_obv_delta_* divides by OBV from bar 0 when TA-Lib /
+    # pandas_ta is installed), upgrade to a per-feature registry if a feature's window stops matching its name
     if column in OHLCV_COLUMNS:
         return 0
     m = re.search(r"_(\d+)$", column)
     n = int(m.group(1)) if m else DERIVED_WARMUP_BARS
+    if "vwap_slope" in column:
+        return 2 * n  # n-bar rolling VWAP -> 1-bar diff -> n-bar rolling mean
+    if "t3_" in column:
+        return 6 * tensor_factor._iir_bars(1.0 - 2.0 / (n + 1.0))  # noqa: SLF001
+    if "tema" in column:
+        return 3 * tensor_factor._iir_bars(1.0 - 2.0 / (n + 1.0))  # noqa: SLF001
+    if "dema" in column:
+        return 2 * tensor_factor._iir_bars(1.0 - 2.0 / (n + 1.0))  # noqa: SLF001
+    if any(mark in column for mark in ("adx", "dx", "stochrsi")):
+        return 2 * tensor_factor._iir_bars(1.0 - 1.0 / max(n, 2)) + 8  # noqa: SLF001
+    if "kama" in column:
+        return n + tensor_factor._iir_bars(1.0 - (2.0 / 31.0) ** 2)  # noqa: SLF001 - slowest KAMA sc=(2/31)^2
+    if "macd" in column or "ppo" in column:
+        return tensor_factor._iir_bars(1.0 - 2.0 / 27.0) + tensor_factor._iir_bars(1.0 - 2.0 / 10.0)  # noqa: SLF001
+    if any(mark in column for mark in ("psar", "mama", "fama", "ht_")):
+        return tensor_factor._iir_bars(0.98)  # noqa: SLF001 - slowest PSAR af=0.02 / MAMA slowlimit=0.05
     if any(mark in column for mark in _IIR_COLUMN_MARKS):
         return tensor_factor._iir_bars(1.0 - 1.0 / max(n, 2))  # noqa: SLF001 - Wilder alpha 1/n bounds an EMA's 2/(n+1)
+    if "stoch_" in column:
+        return n + 6  # fastk(n) -> slowk(3) -> slowd(3)
     return n
 
 

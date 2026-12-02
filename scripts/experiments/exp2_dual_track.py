@@ -43,7 +43,7 @@ def run_mine(argv: list[str]) -> None:
     from agent_market.factor_lab.cli import main
 
     base = agent_miner.render_tensor_prompt
-    agent_miner.render_tensor_prompt = lambda ctx: base(ctx) + EXTRA_PROMPT
+    agent_miner.render_tensor_prompt = lambda ctx, knowledge="": base(ctx, knowledge) + EXTRA_PROMPT
     sys.argv = ["factor_lab.py", *argv]
     main()
 

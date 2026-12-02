@@ -2,9 +2,9 @@
 
 Each loop the agent gets the page as ``knowledge.md`` in its loop directory (and in ``prompt.md``) and may rewrite
 it; a changed page is saved as a new version under ``global_factor_memory_dir()/knowledge/<timeframe>/`` named
-``<cut>__<saved>__<tag>__loop_<NNNN>.md``. ``<cut>`` is the writing run's pre-holdout cut: a run reads only
-versions whose cut is not after its own, because a later-cut run's search period can cover this run's REAL_TEST3.
-Only the agent writes a page's text, and it does so before its run reads any REAL_TEST3 row.
+``<cut>__<saved>__<tag>__loop_<NNNN>.md``. ``<cut>`` is the writing run's search cut (``val3[0]`` minus embargo): a
+run reads only versions whose cut is not after its own, because a later-cut run's search period can cover this run's
+VAL3 or REAL_TEST3. Only the agent writes a page's text, and it does so before its run reads any VAL3 or REAL_TEST3 row.
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def _cut(cfg: MiningConfig, *, writing: bool) -> str:
     # names carry whole seconds: a writer rounds its cut up and a reader down, so a cut inside a second is never
     # read by a run that ends earlier in that second (such a run does not read its own cut's versions back, so its
     # resumed loops can save a page twice)
-    cut = holdout_audit.pre_holdout_cut(cfg)
+    cut = holdout_audit.search_cut(cfg)
     return (cut.ceil("s") if writing else cut.floor("s")).strftime(STAMP)
 
 
