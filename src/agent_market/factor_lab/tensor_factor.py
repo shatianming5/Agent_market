@@ -88,45 +88,77 @@ def factor_expression(factor: Any) -> str:
     return str(getattr(factor, "expression", "") or "").strip()
 
 
-def _string_values(node: ast.AST, env: Mapping[str, set[str]]) -> set[str]:
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return {node.value}
-    if isinstance(node, ast.Name):
-        return set(env.get(node.id, ()))
-    if isinstance(node, (ast.Tuple, ast.List)):
-        return {s for elt in node.elts for s in _string_values(elt, env)}
-    if isinstance(node, ast.IfExp):
-        return _string_values(node.body, env) | _string_values(node.orelse, env)
-    return set()
+def _raw_columns(tree: ast.AST, params: Optional[Mapping[str, Any]] = None, *, strict: bool = True) -> set[str]:
+    """Resolve and validate every ``raw[col]`` / ``raw.get(col[, default])`` read in a tensor function.
+
+    ``raw`` (the first parameter) may not be reassigned, shadowed, or passed around, and every key read from
+    it must be either a string literal or an unmodified string parameter in ``params``.
+    """
+    fn = tree.body[0] if tree.body and isinstance(tree.body[0], ast.FunctionDef) else None
+    pos = (fn.args.posonlyargs + fn.args.args) if fn else []
+    if not pos:
+        return set()
+    raw_name = pos[0].arg
+    param_names = {a.arg for a in (*pos[1:], *fn.args.kwonlyargs)}
+    bound = {
+        n.id for s in fn.body for n in ast.walk(s)
+        if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)
+    } | {
+        a.arg for s in fn.body for n in ast.walk(s) if isinstance(n, ast.Lambda)
+        for a in (*n.args.posonlyargs, *n.args.args, *n.args.kwonlyargs,
+                  *([n.args.vararg] if n.args.vararg else []), *([n.args.kwarg] if n.args.kwarg else []))
+    }
+    if raw_name in bound:
+        if strict:
+            raise UnsafeCode(f"{raw_name!r} may not be reassigned or shadowed")
+        return set()
+    allowed_raw: set[int] = set()
+    key_nodes: List[ast.AST] = []
+    for s in fn.body:
+        for node in ast.walk(s):
+            if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+                    and node.value.id == raw_name and isinstance(node.ctx, ast.Load)):
+                allowed_raw.add(id(node.value))
+                key_nodes.append(node.slice)
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                  and isinstance(node.func.value, ast.Name) and node.func.value.id == raw_name
+                  and node.func.attr == "get" and 1 <= len(node.args) <= 2 and not node.keywords):
+                allowed_raw.add(id(node.func.value))
+                key_nodes.append(node.args[0])
+    if any(isinstance(n, ast.Name) and n.id == raw_name and id(n) not in allowed_raw
+           for s in fn.body for n in ast.walk(s)):
+        if strict:
+            raise UnsafeCode(f"{raw_name!r} may only be read via {raw_name}[col] or {raw_name}.get(col[, default])")
+        return set()
+    cols: set[str] = set()
+    for key in key_nodes:
+        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+            val = key.value
+        elif isinstance(key, ast.Name) and key.id in param_names and key.id not in bound:
+            if params is None:
+                continue
+            raw_val = params.get(key.id)
+            if not isinstance(raw_val, str):
+                if strict:
+                    raise UnsafeCode(f"{raw_name}[{key.id}] requires string param {key.id!r} in params")
+                continue
+            val = raw_val
+        else:
+            if strict:
+                raise UnsafeCode(f"{raw_name}[...] key must be a string literal or an unmodified string param")
+            continue
+        if val.startswith("__"):
+            if strict:
+                raise UnsafeCode(f"disallowed column name: {val}")
+            continue
+        cols.add(val)
+    return cols - RAW_META_KEYS
 
 
 def referenced_columns(expr: str) -> set[str]:
-    """Panel columns a tensor factor reads via ``raw[...]`` or ``raw.get(...)`` (literals, string params, loop vars)."""
+    """Panel columns a tensor factor reads via ``raw[col]`` or ``raw.get(col)`` (literal or unmodified string param)."""
     spec = tensor_record(expr)
-    tree = ast.parse(spec["source"])
-    fn = tree.body[0] if tree.body and isinstance(tree.body[0], ast.FunctionDef) else None
-    raw_name = fn.args.args[0].arg if fn and fn.args.args else "raw"
-    env: Dict[str, set[str]] = {k: {v} for k, v in spec["params"].items() if isinstance(v, str)}
-    for _ in range(2):  # propagates string params / tuple literals into loop or local alias variables
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign):
-                vals = _string_values(node.value, env)
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and vals:
-                        env.setdefault(target.id, set()).update(vals)
-            elif isinstance(node, (ast.For, ast.comprehension)) and isinstance(node.target, ast.Name):
-                vals = _string_values(node.iter, env)
-                if vals:
-                    env.setdefault(node.target.id, set()).update(vals)
-    cols: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == raw_name:
-            cols |= _string_values(node.slice, env)
-        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-              and isinstance(node.func.value, ast.Name) and node.func.value.id == raw_name
-              and node.func.attr == "get" and node.args):
-            cols |= _string_values(node.args[0], env)
-    return cols - RAW_META_KEYS
+    return _raw_columns(ast.parse(spec["source"]), spec["params"], strict=False)
 
 
 def factor_values(panel: pd.DataFrame, factor: Any) -> pd.Series:
@@ -138,6 +170,7 @@ def factor_values(panel: pd.DataFrame, factor: Any) -> pd.Series:
     expr = factor_expression(factor)
     if is_tensor(expr):
         spec = tensor_record(expr)
+        _raw_columns(ast.parse(spec["source"]), spec["params"], strict=True)
         fn = compile_function(spec["source"], spec["function"])
         raw, t_codes, p_codes = panel_to_raw(panel)
         values = np.asarray(fn(raw, OPS, **spec["params"]), dtype=np.float64)
@@ -607,6 +640,7 @@ def check_ast(tree: ast.AST) -> None:
         # prefix-gate runs and the full-panel run
         if isinstance(node, ast.arguments) and (node.defaults or any(d is not None for d in node.kw_defaults)):
             raise UnsafeCode("parameter default values are not allowed: pass every value in params")
+    _raw_columns(tree, strict=True)
 
 
 def compile_function(source: str, name: str):
@@ -764,6 +798,7 @@ def run_variant(source: str, function: str, params: Mapping[str, Any], raw: Mapp
     shape = (len(raw["dates"]), len(raw["pairs"]))
     try:
         params = check_params(params)
+        _raw_columns(ast.parse(source), params, strict=True)
         compile_function(source, function)
     except (UnsafeCode, SyntaxError) as exc:
         return None, ["unsafe_code"], str(exc)[:240]

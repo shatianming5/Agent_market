@@ -259,7 +259,7 @@ Each candidate is a top-level `def name(raw, ops, **params)` returning a float64
 T = bar dates (oldest first), N = pairs. Elite-pool and memory entries below may be DSL strings or
 `tensor:{{...}}` records; both are factors.
 
-`raw` (read-only): `raw["<column>"]` is a (T, N) float64 matrix (NaN where a pair has no bar) for
+`raw` (read-only; read only as `raw["<column>"]` or `raw[p]` for an unmodified string param `p`): each column is a (T, N) float64 matrix (NaN where a pair has no bar) for
 open, high, low, close, volume, {feats};
 plus `raw["pairs"]` (tuple of N names), `raw["btc_idx"]` / `raw["eth_idx"]` (column index or None), `raw["dates"]`.
 Labels and forward returns are not in `raw`. `cg_taker_buy_usd` / `cg_taker_sell_usd` are Binance taker volume

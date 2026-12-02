@@ -121,19 +121,25 @@ def book(panel, cfg, factors: list[SelectedFactor], start: str, end: str) -> dic
 
 
 def self_check(panel, cfg, frozen: dict, wdir: Path) -> dict:
-    """Reproduce workflow val_factor_pnl (VAL3 bill on the PRE-prune selection) before trusting any number."""
+    """Reproduce workflow val_factor_pnl (VAL3 bill on the kept selection, or the rejected bill when empty)."""
     bill = frozen.get("val_factor_pnl") or {}
     if not bill:
         return {"ran": False, "reason": "frozen_selection.json has no val_factor_pnl bill"}
-    latest = json.loads((wdir.parent / "latest.json").read_text(encoding="utf-8"))
-    by_expr = {r["expression"]: r for r in latest["survivors"]}
-    pruned = sorted(frozen.get("val_pruned") or [])
-    pre = [CandidateRecord(**{k: v for k, v in by_expr[e].items() if k in CandidateRecord.__dataclass_fields__})
-           for e in [c["expression"] for c in frozen["selected"]] + pruned]
-    val = factor_pnl.mining_window_dollars(panel, pre, cfg, start=cfg.val3[0], end=cfg.val3[1])
+    if not frozen.get("selected"):
+        val_file = wdir / "val_factor_pnl.json"
+        if not val_file.exists():
+            return {"ran": False, "reason": "empty selected without val_factor_pnl.json"}
+        saved = json.loads(val_file.read_text(encoding="utf-8"))
+        got = float((saved.get("kept_portfolio") or saved["portfolio"])["net_pnl_usd"])
+        want = float(bill["net_pnl_usd"])
+        assert abs(got - want) < 1e-6, f"self-check failed: saved {got} vs bill {want}"
+        return {"ran": True, "reproduced_net_usd": got, "bill_net_usd": want, "n_selected": 0}
+    recs = [CandidateRecord(**{k: v for k, v in c.items() if k in CandidateRecord.__dataclass_fields__})
+            for c in frozen["selected"]]
+    val = factor_pnl.mining_window_dollars(panel, recs, cfg, start=cfg.val3[0], end=cfg.val3[1])
     got, want = float(val["portfolio"]["net_pnl_usd"]), float(bill["net_pnl_usd"])
     assert abs(got - want) < 1e-6, f"self-check failed: reproduced {got} vs bill {want}"
-    return {"ran": True, "reproduced_net_usd": got, "bill_net_usd": want, "n_pre_prune": len(pre)}
+    return {"ran": True, "reproduced_net_usd": got, "bill_net_usd": want, "n_selected": len(recs)}
 
 
 def run_compare(wdir: Path, out_dir: Path) -> None:

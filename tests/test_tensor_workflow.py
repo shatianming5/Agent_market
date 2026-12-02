@@ -91,6 +91,11 @@ def test_stop_before_holdout_freezes_after_val_pruning(env: dict, market: dict, 
     direct = factor_pnl.mining_window_dollars(panel, selected, _cfg(market), start=WINDOWS["val3"][0],
                                               end=WINDOWS["val3"][1])
     assert direct["portfolio"]["net_pnl_usd"] == pytest.approx(kept_net)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "experiments"))
+    import exp2_dual_track
+
+    check = exp2_dual_track.self_check(panel, _cfg(market), frozen, env["state"] / "workflow")
+    assert check["ran"] is True and check["reproduced_net_usd"] == pytest.approx(kept_net)
 
 
 def _no_look(env: dict, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -153,6 +158,26 @@ def test_kept_ensemble_with_non_positive_val3_net_is_emptied(
     assert report["val_net_pnl_failed"] and report["kept_portfolio"]["net_pnl_usd"] == 0.0
     assert frozen["selected"] == [] and sorted(frozen["val_pruned"]) == sorted([GOOD, CHURN])
     assert frozen["val_factor_pnl"]["net_pnl_usd"] == 0.0
+    panel = agent_probe.load_panel(agent_probe.run_panel_path(env["state"]))
+    import exp2_dual_track
+
+    check = exp2_dual_track.self_check(panel, _cfg(market), frozen, env["state"] / "workflow")
+    assert check == {"ran": True, "reproduced_net_usd": 0.0, "bill_net_usd": 0.0, "n_selected": 0}
+
+
+def test_val3_filter_clearing_all_survivors_fails_closed_without_holdout_look(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENT_MARKET_FAKE_AGENT_PLAN", json.dumps({"1": [GOOD], "repair": REPAIR}))
+    calls, looks = _no_holdout(monkeypatch), _no_look(env, monkeypatch)
+    monkeypatch.setattr(workflow, "_val3_filter", lambda *a, **k: [])
+
+    with pytest.raises(RuntimeError, match="val3_filter"):
+        workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
+
+    summary = json.loads((env["state"] / "workflow_summary.json").read_text())
+    assert summary["failed_gates"] == ["val3_filter"] and summary["n_survivors"] == 1 and summary["n_val3_passed"] == 0
+    assert not calls and not looks.exists() and not env["expressions"].exists()
 
 
 def test_tensor_mode_loop_gates_variants_and_stops_before_holdout(

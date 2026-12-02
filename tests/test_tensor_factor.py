@@ -331,30 +331,45 @@ def test_lookback_covers_iir_tails_on_a_wide_16_pair_panel(body: str) -> None:
     assert np.nanmax(np.abs(a - b)) <= 1e-9 * max(1.0, scale)
 
 
-def test_referenced_columns_resolves_string_params_and_loop_vars_for_lookback_warmup_and_coverage() -> None:
+def test_referenced_columns_resolves_unmodified_string_params_and_rejects_dynamic_raw_keys() -> None:
     from agent_market.factor_lab import mining
+    from agent_market.factor_lab.agent_probe import lookahead_detail
     from agent_market.factor_lab.rank_portfolio_signals import factor_warmup_bars
 
     src = (
-        "def vol_term(raw, ops, a, b, w):\n"
-        "    a = raw[a]\n"
-        "    acc = raw.get(b)\n"
-        "    for c in ('cg_oi_high', 'cg_oi_low'):\n"
-        "        acc = acc + 0.0 * raw[c]\n"
-        "    return ops.xs_rank(ops.roll_mean(np.log((a + 1e-9) / (np.abs(acc) + 1e-9)), w))\n"
+        "def vol_term(r, ops, a, b, w):\n"
+        "    x = r[a]\n"
+        "    y = r.get(b, r['close'])\n"
+        "    return ops.xs_rank(ops.roll_mean(np.log((x + 1e-9) / (np.abs(y) + 1e-9)), w))\n"
     )
     expr = tf.encode(src, "vol_term", {"a": "feat_realized_vol_12", "b": "feat_realized_vol_96", "w": 24})
-    assert tf.referenced_columns(expr) == {"feat_realized_vol_12", "feat_realized_vol_96", "cg_oi_high", "cg_oi_low"}
+    assert tf.referenced_columns(expr) == {"feat_realized_vol_12", "feat_realized_vol_96", "close"}
     assert tf.lookback_bars(expr) == 23
     assert factor_warmup_bars(expr) == 23 + 96
+    assert lookahead_detail(expr) == ""
     cfg = mining.MiningConfig(llm_filter_low_coverage=True, llm_min_feature_coverage=0.6, llm_min_feature_rows=300)
     stats = {
         "feat_realized_vol_12": {"coverage": 0.99, "finite_count": 1000, "std": 1.0},
         "feat_realized_vol_96": {"coverage": 0.20, "finite_count": 1000, "std": 1.0},
-        "cg_oi_high": {"coverage": 0.99, "finite_count": 1000, "std": 1.0},
-        "cg_oi_low": {"coverage": 0.99, "finite_count": 1000, "std": 1.0},
+        "close": {"coverage": 1.0, "finite_count": 1000, "std": 1.0},
     }
     reason, detail = mining._feature_rejection_detail(  # noqa: SLF001
         expr, allowed_columns=set(stats), feature_stats=stats, cfg=cfg,
     )
     assert reason == "low_feature_coverage" and "feat_realized_vol_96" in detail
+
+    raw, _, _ = tf.panel_to_raw(_panel(60))
+    for bad_src, bad_params in (
+        ("def f(raw, ops, a, b):\n    out = raw['close'] * 0.0\n    for c, w in ((a, 12), (b, 96)):\n        out = out + raw[c]\n    return out\n",
+         {"a": "close", "b": "volume"}),
+        ("def f(raw, ops, a):\n    c = a\n    c += '_12'\n    return raw[c]\n", {"a": "feat_realized_vol"}),
+        ("def f(raw, ops, a):\n    a = raw[a]\n    return a\n", {"a": "close"}),
+        ("def f(raw, ops, a):\n    return raw.get(a + '_30', raw['close'])\n", {"a": "rv"}),
+        ("def f(raw, ops):\n    d = raw\n    return d['close']\n", {}),
+        ("def f(raw, ops):\n    g = lambda k: raw[k]\n    return g('close')\n", {}),
+        ("def f(raw, ops, a):\n    return raw[a]\n", {"a": 12}),
+        ("def f(raw, ops, a):\n    return raw[a]\n", {"a": "__fwd_ret__"}),
+    ):
+        values, reasons, _ = _run(bad_src, raw, bad_params)
+        assert values is None and reasons == ["unsafe_code"], bad_src
+        assert lookahead_detail(tf.encode(bad_src, "f", bad_params)).startswith("tensor factor rejected:")
