@@ -1019,7 +1019,8 @@ def _llm_generate(
         print(f"[llm] import/setup failed: {exc!s:.200}")
         return []
 
-    llm = LLMConfig()
+    # Pinned: LLM_PROVIDER could otherwise select freqai.llm's agent provider, which gets the repository as its workspace.
+    llm = LLMConfig(provider="openai_compatible")
     llm.timeout = cfg.llm_timeout
     max_token_default = 20000 if str(cfg.llm_reasoning_effort or "").strip().lower() == "max" else 4096
     llm.max_tokens = int(cfg.llm_max_tokens or os.environ.get("LLM_MAX_TOKENS", str(max_token_default)))

@@ -63,7 +63,7 @@ python scripts/factor_lab.py data coinglass --timeframe 4h --exchange Binance
 python scripts/factor_lab.py lsr-collect --mode trader                          # LSR 聪明钱/巨鲸自选池快照落盘
 python scripts/factor_lab.py features all
 python scripts/factor_lab.py features cg lsr                                    # 严格无前视合并 Coinglass (含4h MTF) 与 LSR 特征
-python scripts/factor_lab.py mine --tag exp1 --rounds 5   # 5 阶段 Agentic workflow，默认 --agent auto = 本机 claude CLI（opencode / hermes 须加 --allow-unsandboxed-agent）
+python scripts/factor_lab.py mine --tag exp1 --rounds 5   # 5 阶段 Agentic workflow，默认 --agent auto = 本机 claude CLI（也可 --agent openai）
 python scripts/factor_lab.py mine --tag exp1 --rounds 50 --legacy-loop   # 旧的进程内 LLM / 搜索循环
 python scripts/factor_lab.py validate user_data/freqai_expressions_exp1.json
 python scripts/factor_lab.py rank-backtest --tag exp1 --venue okx --top-k 3 --gross-cap 10
@@ -75,12 +75,12 @@ python scripts/factor_lab.py shadow-step --shadow-id okx_4h_shadow --refresh-ohl
 python scripts/factor_lab.py shadow-reconcile --shadow-id okx_4h_shadow --fail-on-drift  # 影子盘虚拟净值 vs factor-pnl 预期对账
 ```
 
-`mine` 默认走 Agentic workflow：`--agent auto` 就是本机的 `claude` CLI（无头 `claude -p`，权限仅限循环目录内文件读写和 probe 命令），也可以用 `--agent openai`；`opencode` 和 `hermes` 没有沙箱，能读到磁盘上的 REAL_TEST3 数据，须加 `--allow-unsandboxed-agent` 才运行，结果里记 `agent_sandboxed: false`。没有可用的 agent 时在加载数据前报错；REAL_TEST3 的组合 gate 是 FMZ 云回测（本地算目标权重，FMZ 撮合记账；需要 `~/.config/fmz/mcp.json` 和空闲回测槽，缺任何一个都按失败处理）；REAL_TEST3 gate 不过时不导出、不同步 Factor Hub，退出码非 0。冻结前在 VAL3 上按美元账单剔除 `fee_vampire` / `loser` 因子（`--no-prune-vampires` 关闭），REAL_TEST3 美元账单（`workflow/holdout_factor_pnl.md`）只导出、不参与筛选。详见 [Factor Lab 说明](docs/features/factor_lab/README.md#agentic-mine-workflow)。
+`mine` 默认走 Agentic workflow：`--agent auto` 就是本机的 `claude` CLI（无头 `claude -p`：文件工具限制在循环目录内，Bash 只放行 probe 命令，子进程环境是白名单），也可以用 `--agent openai`（单次 API 调用，没有任何工具）。`mine` 能启动的 agent 只有这两个通道，都受限运行；这是权限限制，不是操作系统沙箱。`--legacy-loop --llm` 的 LLM 调用固定走 OpenAI 兼容 API，不读 `LLM_PROVIDER`。没有可用的 agent 时在加载数据前报错；REAL_TEST3 的组合 gate 是 FMZ 云回测（本地算目标权重，FMZ 撮合记账；需要 `~/.config/fmz/mcp.json` 和空闲回测槽，缺任何一个都按失败处理）；REAL_TEST3 gate 不过时不导出、不同步 Factor Hub，退出码非 0。冻结前在 VAL3 上按美元账单剔除 `fee_vampire` / `loser` 因子（`--no-prune-vampires` 关闭），REAL_TEST3 美元账单（`workflow/holdout_factor_pnl.md`）只导出、不参与筛选。详见 [Factor Lab 说明](docs/features/factor_lab/README.md#agentic-mine-workflow)。
 
 ## 测试
 
 ```bash
-make test        # tests/ 下 19 个测试文件（factor_lab + factor_hub，共 351 个用例）
+make test        # tests/ 下 20 个测试文件（factor_lab + factor_hub，共 360 个用例）
 make compile     # AST 编译检查
 make cli-help    # factor_lab CLI --help
 ```

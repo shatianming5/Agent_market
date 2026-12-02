@@ -285,18 +285,10 @@ def build_parser():
     # Agentic workflow (default). --legacy-loop restores the previous batch miner.
     m.add_argument("--legacy-loop", action="store_true",
                     help="run the legacy seed/py/LLM batch loop instead of the 5-stage agentic workflow")
-    m.add_argument("--agent", choices=["auto", "opencode", "hermes", "claude", "openai"], default="auto",
-                    help="[agentic] external agent; auto is the `claude` CLI and fails closed without it. "
-                         "opencode and hermes run without a sandbox and need --allow-unsandboxed-agent")
-    m.add_argument("--allow-unsandboxed-agent", action="store_true",
-                    help="[agentic] let --agent opencode / hermes run although nothing stops their terminal and file "
-                         "tools from reading REAL_TEST3 data; the run is recorded with agent_sandboxed: false")
-    m.add_argument("--model", default="", help="[agentic] agent model (opencode provider/model, Hermes or Claude model)")
-    m.add_argument("--opencode-mode", choices=["auto", "cli", "sdk"], default="cli")
-    m.add_argument("--hermes-provider", default="")
-    m.add_argument("--hermes-reasoning-effort", default="")
-    m.add_argument("--hermes-toolsets", default="terminal,file")
-    m.add_argument("--hermes-yolo", action="store_true")
+    m.add_argument("--agent", choices=["auto", "claude", "openai"], default="auto",
+                    help="[agentic] external agent; auto is the `claude` CLI and fails closed without it. claude is "
+                         "confined by tool permissions to its loop directory and the probe command; openai has no tools")
+    m.add_argument("--model", default="", help="[agentic] agent model (Claude model, or the OpenAI-compatible model)")
     m.add_argument("--max-turns", type=int, default=16)
     m.add_argument("--stale-timeout", type=float, default=300.0)
     m.add_argument("--export-n", type=int, default=30, help="[agentic] max factors sent to the holdout audit/export")
