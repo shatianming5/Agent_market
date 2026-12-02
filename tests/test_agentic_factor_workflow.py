@@ -331,7 +331,7 @@ def test_probe_does_not_call_same_sign_zero_or_unmeasured_ic_a_flip(
     (-0.03, 0.05, ["train_oos_sign_flip"]), (0.03, -0.05, ["train_oos_sign_flip"]),
     (0.01, 0.05, ["low_train_ic"]), (0.0, 0.05, ["low_train_ic"]),  # |train_ic| < 0.6 * ic_gate, or zero
     (float("nan"), 0.05, ["low_train_ic"]), (None, 0.05, ["low_train_ic"]),
-    (0.03, float("nan"), ["low_neutralized_ic"]),
+    (0.03, float("nan"), ["low_neutralized_ic"]), (0.03, 0.0, ["low_neutralized_ic"]), (0.03, None, ["low_neutralized_ic"]),
 ])
 def test_probe_requires_a_train_ic_of_the_validation_sign(
     train_ic, oos_ic, reasons: list, monkeypatch: pytest.MonkeyPatch,
@@ -340,9 +340,16 @@ def test_probe_requires_a_train_ic_of_the_validation_sign(
 
     assert res["passes"] == (not reasons) and res["rejection_reasons"] == reasons
     assert res["near_miss"] is False  # an edge only the validation window shows is not worth a repair turn
-    json.dumps({k: res[k] for k in ("train_ic", "repair_hints")}, allow_nan=False)  # NaN never reaches the JSON
+    json.dumps(res, allow_nan=False)  # NaN never reaches the JSON
     if reasons in (["train_oos_sign_flip"], ["low_train_ic"]):
         assert f"train_ic={res['train_ic']:+.4f}" in res["repair_hints"]["mutation_hints"][-1]
+
+
+def test_probe_sanitizes_nan_metrics_for_json_and_near_miss(monkeypatch: pytest.MonkeyPatch) -> None:
+    near = _probe_with_metrics(monkeypatch, raw_ic=float("nan"), oos_ic=0.05, fitness=float("nan"))
+
+    assert near["rejection_reasons"] == ["nonpositive_fitness"] and near["near_miss"] is True
+    json.dumps(near, allow_nan=False)
 
 
 def test_val3_filter_drops_a_survivor_whose_train3_and_val3_ic_disagree(

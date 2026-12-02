@@ -81,10 +81,15 @@ TRAIN_IC_GATE_RATIO = 0.6
 NEAR_MISS_REASONS = frozenset({"high_exposure_r2", "low_residual_ratio", "nonpositive_fitness", "ic_sign_flip"})
 
 
+def _finite(value: Any, default: float = 0.0) -> float:
+    v = default if value is None else float(value)
+    return v if np.isfinite(v) else default
+
+
 def ic_sign_flip(raw_ic: float, neutralized_ic: float) -> bool:
     """Both search-period ICs are non-zero and point opposite ways: the measured edge sits in the neutralized
     residual, against the raw series that is traded, so the factor has no well-defined trade direction."""
-    return bool(np.sign(raw_ic) * np.sign(neutralized_ic) < 0)
+    return bool(np.isfinite(raw_ic) and np.isfinite(neutralized_ic) and np.sign(raw_ic) * np.sign(neutralized_ic) < 0)
 
 
 def config_from_dict(raw: Mapping[str, Any]) -> MiningConfig:
@@ -161,9 +166,8 @@ def pool_collision(expr: str, oos_series: Any, pool_ranks: Mapping[str, np.ndarr
 def repair_hints(reasons: Sequence[str], metrics: Mapping[str, Any]) -> Dict[str, List[str]]:
     memory_reasons = sorted({_MEMORY_REASON.get(r, "gate_fail") for r in reasons})
     recipe = _repair_recipe_from_failure_reasons(memory_reasons)
-    values = {k: float(metrics.get(k, 0.0) or 0.0) for k in
+    values = {k: _finite(metrics.get(k)) for k in
               ("exposure_r2", "max_exposure_corr", "residual_ic_ratio", "raw_ic", "neutralized_ic", "train_ic", "oos_ic")}
-    values = {k: v if np.isfinite(v) else 0.0 for k, v in values.items()}
     for reason in reasons:
         if reason in _EXPOSURE_HINTS:
             recipe["mutation_hints"].append(_EXPOSURE_HINTS[reason].format(**values))
@@ -270,12 +274,12 @@ def gate_metrics(out: Dict[str, Any], panel: pd.DataFrame, cfg: MiningConfig, me
         return out
 
     if "max_corr_to_pool" in metrics:  # the tensor kernel already compared against the pool
-        max_corr, collision = float(metrics["max_corr_to_pool"]), str(metrics["collision_expression"])
+        max_corr, collision = _finite(metrics["max_corr_to_pool"]), str(metrics["collision_expression"])
     else:
         max_corr, collision = pool_collision(expr, metrics.get("oos_series", []), pool_ranks)
-    oos_ic = float(metrics.get("oos_ic", 0.0) or 0.0)
+    oos_ic = float("nan") if metrics.get("oos_ic") is None else float(metrics.get("oos_ic", 0.0))
     reasons = list(metrics.get("reject_reasons") or [])
-    if not (np.isfinite(oos_ic) and abs(oos_ic) >= float(cfg.ic_gate)):
+    if not (np.isfinite(oos_ic) and abs(oos_ic) > 0.0 and abs(oos_ic) >= float(cfg.ic_gate)):
         reasons.append("low_neutralized_ic")
     # Partial-dict test mocks omit train_ic; every real evaluator sets it.
     train_ic = float("nan") if metrics.get("train_ic") is None else float(metrics["train_ic"])
@@ -283,19 +287,20 @@ def gate_metrics(out: Dict[str, Any], panel: pd.DataFrame, cfg: MiningConfig, me
         if not (np.isfinite(train_ic) and abs(train_ic) > 0.0
                 and abs(train_ic) >= TRAIN_IC_GATE_RATIO * float(cfg.ic_gate)):
             reasons.append("low_train_ic")
-        if np.isfinite(train_ic) and np.isfinite(oos_ic) and (
-                ic_sign_flip(train_ic, oos_ic) or (train_ic != 0.0 and oos_ic == 0.0)):
+        if np.isfinite(train_ic) and np.isfinite(oos_ic) and ic_sign_flip(train_ic, oos_ic):
             reasons.append("train_oos_sign_flip")
-    if int(metrics.get("sign_agree", 0) or 0) < mining._effective_purify_sign_gate(panel, cfg):  # noqa: SLF001
+    if int(_finite(metrics.get("sign_agree"))) < mining._effective_purify_sign_gate(panel, cfg):  # noqa: SLF001
         reasons.append("sign_instability")
-    if float(metrics.get("fitness", 0.0) or 0.0) <= 0.0:
+    fitness = float("nan") if metrics.get("fitness") is None else float(metrics.get("fitness", 0.0))
+    if not (np.isfinite(fitness) and fitness > 0.0):
         reasons.append("nonpositive_fitness")
     reasons += [
         r for r in mining._pure_residual_rejection_reasons(metrics, cfg)  # noqa: SLF001
         if r in {"low_residual_ratio", "high_exposure_r2"}
     ]
-    raw_ic = float(metrics.get("raw_ic", oos_ic) or 0.0)
-    neutralized_ic = float(metrics.get("neutralized_ic", 0.0) or 0.0)
+    oos_ic_f = _finite(oos_ic)
+    raw_ic = _finite(metrics.get("raw_ic", oos_ic))
+    neutralized_ic = _finite(metrics.get("neutralized_ic"))
     # `raw_ic` above falls back to `oos_ic` when the evaluation measured none: only a measured raw IC can disagree.
     if "raw_ic" in metrics and ic_sign_flip(raw_ic, neutralized_ic):
         reasons.append("ic_sign_flip")
@@ -306,27 +311,27 @@ def gate_metrics(out: Dict[str, Any], panel: pd.DataFrame, cfg: MiningConfig, me
     out.update({
         "status": "ok",
         "passes": not reasons,
-        "train_ic": train_ic if np.isfinite(train_ic) else 0.0,
-        "oos_ic": oos_ic,
-        "val_ic": oos_ic,
+        "train_ic": _finite(train_ic),
+        "oos_ic": oos_ic_f,
+        "val_ic": oos_ic_f,
         "raw_ic": raw_ic,
-        "clean_ic": float(metrics.get("clean_ic", 0.0) or 0.0),
+        "clean_ic": _finite(metrics.get("clean_ic")),
         "neutralized_ic": neutralized_ic,
-        "residual_ic_ratio": float(metrics.get("residual_ic_ratio", 0.0) or 0.0),
-        "exposure_r2": float(metrics.get("exposure_r2", 0.0) or 0.0),
-        "max_exposure_corr": float(metrics.get("max_exposure_corr", 0.0) or 0.0),
-        "exposure_count": int(metrics.get("exposure_count", 0) or 0),
-        "sign_agree": int(metrics.get("sign_agree", 0) or 0),
-        "n_pairs": int(metrics.get("n_pairs", 0) or 0),
-        "turnover": float(metrics.get("turnover", 0.0) or 0.0),
-        "xs_ic": float(metrics.get("xs_ic", 0.0) or 0.0),
-        "cost_mult": float(metrics.get("cost_mult", 1.0) or 1.0),
-        "fitness": float(metrics.get("fitness", 0.0) or 0.0),
+        "residual_ic_ratio": _finite(metrics.get("residual_ic_ratio")),
+        "exposure_r2": _finite(metrics.get("exposure_r2")),
+        "max_exposure_corr": _finite(metrics.get("max_exposure_corr")),
+        "exposure_count": int(_finite(metrics.get("exposure_count"))),
+        "sign_agree": int(_finite(metrics.get("sign_agree"))),
+        "n_pairs": int(_finite(metrics.get("n_pairs"))),
+        "turnover": _finite(metrics.get("turnover")),
+        "xs_ic": _finite(metrics.get("xs_ic")),
+        "cost_mult": _finite(metrics.get("cost_mult"), 1.0),
+        "fitness": _finite(fitness),
         "max_corr_to_pool": max_corr,
         "collision_expression": collision,
         "rejection_reasons": reasons,
         "repair_hints": repair_hints(reasons, metrics),
-        "near_miss": bool(reasons) and max(abs(raw_ic), abs(oos_ic)) >= float(cfg.ic_gate)
+        "near_miss": bool(reasons) and max(abs(raw_ic), abs(oos_ic_f)) >= float(cfg.ic_gate)
         and set(reasons) <= NEAR_MISS_REASONS,
     })
     return out
@@ -399,7 +404,7 @@ class Prober:
             scored = self._kernel.score([v for _, v in keep], [o["expression"] for o, _ in keep], self.pool_ranks)
             for (out, _), metrics in zip(keep, scored):
                 gate_metrics(out, self.panel, self.cfg, metrics, self.pool_ranks)
-                out.update(active_frac=float(metrics.get("active_frac", 0.0)), kernel_path=metrics["kernel_path"],
+                out.update(active_frac=_finite(metrics.get("active_frac")), kernel_path=metrics["kernel_path"],
                            near_miss=False)  # shortcut: no directed repair for tensor variants yet
         return outs
 
