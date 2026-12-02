@@ -172,6 +172,7 @@ def lookahead_detail(expr: str) -> str:
     if tensor_factor.is_tensor(expr):
         try:
             spec = tensor_factor.tensor_record(expr)
+            tensor_factor._raw_columns(ast.parse(spec["source"]), spec["params"], strict=True)  # noqa: SLF001
             tensor_factor.compile_function(spec["source"], spec["function"])
         except (ValueError, SyntaxError, KeyError, TypeError) as exc:  # UnsafeCode is a ValueError
             return f"tensor factor rejected: {exc}"[:240]
