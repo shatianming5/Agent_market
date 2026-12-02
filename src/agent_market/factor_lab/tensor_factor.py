@@ -88,14 +88,45 @@ def factor_expression(factor: Any) -> str:
     return str(getattr(factor, "expression", "") or "").strip()
 
 
+def _string_values(node: ast.AST, env: Mapping[str, set[str]]) -> set[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return {node.value}
+    if isinstance(node, ast.Name):
+        return set(env.get(node.id, ()))
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return {s for elt in node.elts for s in _string_values(elt, env)}
+    if isinstance(node, ast.IfExp):
+        return _string_values(node.body, env) | _string_values(node.orelse, env)
+    return set()
+
+
 def referenced_columns(expr: str) -> set[str]:
-    """Panel columns a tensor factor reads as ``raw["col"]`` literals (for the feature/coverage gate)."""
-    tree = ast.parse(tensor_record(expr)["source"])
-    return {
-        node.slice.value for node in ast.walk(tree)
-        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "raw"
-        and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str)
-    } - RAW_META_KEYS
+    """Panel columns a tensor factor reads via ``raw[...]`` or ``raw.get(...)`` (literals, string params, loop vars)."""
+    spec = tensor_record(expr)
+    tree = ast.parse(spec["source"])
+    fn = tree.body[0] if tree.body and isinstance(tree.body[0], ast.FunctionDef) else None
+    raw_name = fn.args.args[0].arg if fn and fn.args.args else "raw"
+    env: Dict[str, set[str]] = {k: {v} for k, v in spec["params"].items() if isinstance(v, str)}
+    for _ in range(2):  # propagates string params / tuple literals into loop or local alias variables
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                vals = _string_values(node.value, env)
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and vals:
+                        env.setdefault(target.id, set()).update(vals)
+            elif isinstance(node, (ast.For, ast.comprehension)) and isinstance(node.target, ast.Name):
+                vals = _string_values(node.iter, env)
+                if vals:
+                    env.setdefault(node.target.id, set()).update(vals)
+    cols: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == raw_name:
+            cols |= _string_values(node.slice, env)
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and isinstance(node.func.value, ast.Name) and node.func.value.id == raw_name
+              and node.func.attr == "get" and node.args):
+            cols |= _string_values(node.args[0], env)
+    return cols - RAW_META_KEYS
 
 
 def factor_values(panel: pd.DataFrame, factor: Any) -> pd.Series:

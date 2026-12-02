@@ -329,3 +329,32 @@ def test_lookback_covers_iir_tails_on_a_wide_16_pair_panel(body: str) -> None:
     assert (np.isnan(a) == np.isnan(b)).all()
     scale = np.nanmax(np.abs(a)) or 1.0
     assert np.nanmax(np.abs(a - b)) <= 1e-9 * max(1.0, scale)
+
+
+def test_referenced_columns_resolves_string_params_and_loop_vars_for_lookback_warmup_and_coverage() -> None:
+    from agent_market.factor_lab import mining
+    from agent_market.factor_lab.rank_portfolio_signals import factor_warmup_bars
+
+    src = (
+        "def vol_term(raw, ops, a, b, w):\n"
+        "    a = raw[a]\n"
+        "    acc = raw.get(b)\n"
+        "    for c in ('cg_oi_high', 'cg_oi_low'):\n"
+        "        acc = acc + 0.0 * raw[c]\n"
+        "    return ops.xs_rank(ops.roll_mean(np.log((a + 1e-9) / (np.abs(acc) + 1e-9)), w))\n"
+    )
+    expr = tf.encode(src, "vol_term", {"a": "feat_realized_vol_12", "b": "feat_realized_vol_96", "w": 24})
+    assert tf.referenced_columns(expr) == {"feat_realized_vol_12", "feat_realized_vol_96", "cg_oi_high", "cg_oi_low"}
+    assert tf.lookback_bars(expr) == 23
+    assert factor_warmup_bars(expr) == 23 + 96
+    cfg = mining.MiningConfig(llm_filter_low_coverage=True, llm_min_feature_coverage=0.6, llm_min_feature_rows=300)
+    stats = {
+        "feat_realized_vol_12": {"coverage": 0.99, "finite_count": 1000, "std": 1.0},
+        "feat_realized_vol_96": {"coverage": 0.20, "finite_count": 1000, "std": 1.0},
+        "cg_oi_high": {"coverage": 0.99, "finite_count": 1000, "std": 1.0},
+        "cg_oi_low": {"coverage": 0.99, "finite_count": 1000, "std": 1.0},
+    }
+    reason, detail = mining._feature_rejection_detail(  # noqa: SLF001
+        expr, allowed_columns=set(stats), feature_stats=stats, cfg=cfg,
+    )
+    assert reason == "low_feature_coverage" and "feat_realized_vol_96" in detail
