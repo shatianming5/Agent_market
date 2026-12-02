@@ -13,7 +13,8 @@
 
 FactorMemory only ever receives search-period (TRAIN3 + VAL3) information: Stage 3 failure cards, and the
 factor cards of the frozen ``selected``, written before REAL_TEST3 is read and the same whether the
-holdout then passes or fails.
+holdout then passes or fails. The knowledge page (``knowledge``) is filed in Stage 3 and holds only what the agent
+wrote there.
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ from typing import Any, Dict, List, Mapping, Sequence
 from agent_market import paths as repo_paths
 from agent_market.factor_memory import FactorMemoryStore, _factor_signature
 
-from . import agent_miner, agent_probe, factor_pnl, holdout_audit, mining
+from . import agent_miner, agent_probe, factor_pnl, holdout_audit, knowledge, mining
 from .cache import stable_hash
 from .mining_state import CandidateRecord, MiningConfig
 from .paths import USER_DATA
@@ -97,12 +98,17 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
               rejection_stats: Mapping[str, int]) -> Counter:
     ldir = agent_miner.loop_dir(root, loop)
     cpath = ldir / "candidates.json"
+    kpath = ldir / "knowledge.md"
+    seed = knowledge.seed(agent_miner.loop_dir(root, loop - 1) / "knowledge.md", cfg)
     ctx = agent_miner.write_context(
         ldir, tag=tag, loop=loop, cfg=cfg, survivors=survivors,
-        memory=agent_miner.memory_examples(store, cfg), rejection_stats=rejection_stats, **prepared,
+        memory=agent_miner.memory_examples(store, cfg), rejection_stats=rejection_stats, knowledge=seed, **prepared,
     )
+    resumed = cpath.exists()  # the agent's turn is not run again: keep the page it left
+    if not resumed:
+        kpath.write_text(seed, encoding="utf-8")
     run_id = f"{tag}_loop{loop:04d}"
-    text = "" if cpath.exists() else agent_miner.run_agent(agent, ldir, (ldir / "prompt.md").read_text(encoding="utf-8"),
+    text = "" if resumed else agent_miner.run_agent(agent, ldir, (ldir / "prompt.md").read_text(encoding="utf-8"),
                                                            cfg, run_id=run_id)
     try:
         rows = agent_miner.read_candidates(cpath, response_text=text)
@@ -123,6 +129,13 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
         if repaired and repaired["expression"] not in evaluated:
             evaluated.add(repaired["expression"])
             pending.append((repaired, prober.probe(repaired["expression"])))
+    # The only write into the knowledge store, and it copies what the agent wrote: this run has read no REAL_TEST3
+    # row yet, and nothing from the holdout stage is ever added to a page. It relies on every agent `mine` can
+    # start being confined to its loop directory or having no tools (agent_miner.run_agent): the page of an agent
+    # that can read the disk must not be filed.
+    # shortcut: the `openai` agent has no tools, so it reads the page in prompt.md but cannot update it, upgrade
+    # (take the page from its reply) if that channel becomes the main one
+    knowledge.file_page(kpath, seed, cfg, tag=tag, loop=loop, resumed=resumed)
 
     origin = f"agent:{agent}:loop{loop}"
     stats: Counter = Counter()
