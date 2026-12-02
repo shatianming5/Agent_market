@@ -399,11 +399,11 @@ def audit() -> None:
     idxs = [i for i, c in enumerate(meta) if c["src"] in {"arm3", "opus16", "tensor_proto", "claude16"}]
     evs = dict(zip(idxs, kernel.score([z[f"f{i}"] for i in idxs], [meta[i]["expr"] for i in idxs])))
     raw_tp = json.loads((OPUS / "tensor_proto_opus_20261130/workflow/frozen_selection.json").read_text())["selected"]
-    tp_default_rejected = sum(agent_probe.lookahead_detail(r["expression"]) is not None for r in raw_tp)
+    tp_default_rejected = sum(bool(agent_probe.lookahead_detail(r["expression"])) for r in raw_tp)
     out = {}
     for src in ("arm3", "opus16", "tensor_proto", "claude16"):
         src_ids = [i for i in idxs if meta[i]["src"] == src]
-        lookahead = sum(agent_probe.lookahead_detail(meta[i]["expr"]) is not None for i in src_ids)
+        lookahead = sum(bool(agent_probe.lookahead_detail(meta[i]["expr"])) for i in src_ids)
         flips = [meta[i]["name"] for i in src_ids if agent_probe.ic_sign_flip(evs[i].get("raw_ic"), evs[i].get("neutralized_ic"))]
         entry = {"n": len(src_ids), "lookahead": lookahead, "ic_sign_flip": len(flips), "flip_names": flips}
         if src == "tensor_proto":
