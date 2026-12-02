@@ -66,7 +66,17 @@ _EXPOSURE_HINTS = {
         "flips both and fixes nothing. Drop or residualize the exposure-driven term (market/volatility/momentum) "
         "so that the raw series itself carries the residual's sign."
     ),
+    "low_train_ic": (
+        "train_ic={train_ic:+.4f} on the first two-thirds of TRAIN3 is too weak: an edge that shows up only in the "
+        "validation third is noise; find a driver that holds over the whole search period."
+    ),
+    "train_oos_sign_flip": (
+        "train_ic={train_ic:+.4f} and oos_ic={oos_ic:+.4f} point opposite ways: the edge reversed between the train "
+        "and validation windows, so neither sign can be traded; negating the expression fixes nothing."
+    ),
 }
+# |train_ic| must reach this share of ic_gate (0.015 at the default 0.025).
+TRAIN_IC_GATE_RATIO = 0.6
 # A candidate with a strong raw or residual signal that failed only these gates is worth one repair attempt.
 NEAR_MISS_REASONS = frozenset({"high_exposure_r2", "low_residual_ratio", "nonpositive_fitness", "ic_sign_flip"})
 
@@ -151,8 +161,9 @@ def pool_collision(expr: str, oos_series: Any, pool_ranks: Mapping[str, np.ndarr
 def repair_hints(reasons: Sequence[str], metrics: Mapping[str, Any]) -> Dict[str, List[str]]:
     memory_reasons = sorted({_MEMORY_REASON.get(r, "gate_fail") for r in reasons})
     recipe = _repair_recipe_from_failure_reasons(memory_reasons)
-    values = {k: float(metrics.get(k, 0.0) or 0.0)
-              for k in ("exposure_r2", "max_exposure_corr", "residual_ic_ratio", "raw_ic", "neutralized_ic")}
+    values = {k: float(metrics.get(k, 0.0) or 0.0) for k in
+              ("exposure_r2", "max_exposure_corr", "residual_ic_ratio", "raw_ic", "neutralized_ic", "train_ic", "oos_ic")}
+    values = {k: v if np.isfinite(v) else 0.0 for k, v in values.items()}
     for reason in reasons:
         if reason in _EXPOSURE_HINTS:
             recipe["mutation_hints"].append(_EXPOSURE_HINTS[reason].format(**values))
@@ -264,8 +275,17 @@ def gate_metrics(out: Dict[str, Any], panel: pd.DataFrame, cfg: MiningConfig, me
         max_corr, collision = pool_collision(expr, metrics.get("oos_series", []), pool_ranks)
     oos_ic = float(metrics.get("oos_ic", 0.0) or 0.0)
     reasons = list(metrics.get("reject_reasons") or [])
-    if abs(oos_ic) < float(cfg.ic_gate):
+    if not (np.isfinite(oos_ic) and abs(oos_ic) >= float(cfg.ic_gate)):
         reasons.append("low_neutralized_ic")
+    # Partial-dict test mocks omit train_ic; every real evaluator sets it.
+    train_ic = float("nan") if metrics.get("train_ic") is None else float(metrics["train_ic"])
+    if "train_ic" in metrics:
+        if not (np.isfinite(train_ic) and abs(train_ic) > 0.0
+                and abs(train_ic) >= TRAIN_IC_GATE_RATIO * float(cfg.ic_gate)):
+            reasons.append("low_train_ic")
+        if np.isfinite(train_ic) and np.isfinite(oos_ic) and (
+                ic_sign_flip(train_ic, oos_ic) or (train_ic != 0.0 and oos_ic == 0.0)):
+            reasons.append("train_oos_sign_flip")
     if int(metrics.get("sign_agree", 0) or 0) < mining._effective_purify_sign_gate(panel, cfg):  # noqa: SLF001
         reasons.append("sign_instability")
     if float(metrics.get("fitness", 0.0) or 0.0) <= 0.0:
@@ -286,7 +306,7 @@ def gate_metrics(out: Dict[str, Any], panel: pd.DataFrame, cfg: MiningConfig, me
     out.update({
         "status": "ok",
         "passes": not reasons,
-        "train_ic": float(metrics.get("train_ic", 0.0) or 0.0),
+        "train_ic": train_ic if np.isfinite(train_ic) else 0.0,
         "oos_ic": oos_ic,
         "val_ic": oos_ic,
         "raw_ic": raw_ic,

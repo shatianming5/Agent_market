@@ -191,6 +191,7 @@ def render_prompt(ctx: Mapping[str, Any], knowledge: str = "") -> str:
 You are a quantitative researcher. Propose up to {ctx['request_count']} NEW, orthogonal alpha factors.
 Data ends at {ctx['panel_max_date']} (search cut {ctx['search_cut']}); the validation window (VAL3) and the holdout are not available to you.
 Labels are {ctx['label_period']}-bar forward returns. Evaluation is locked to TRAIN3 composite IC with exposure neutralization, validated on the last third of TRAIN3.
+The probe requires train_ic (first two-thirds of TRAIN3) and val_ic (last third) to share a sign, with |train_ic| >= 0.6 x ic_gate and |val_ic| >= ic_gate (0.015 and 0.025 at the default ic_gate).
 
 ## Allowed columns
 open, high, low, close, volume, {feats}
