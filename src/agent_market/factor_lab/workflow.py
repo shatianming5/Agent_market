@@ -317,9 +317,10 @@ def _summary_md(summary: Mapping[str, Any]) -> str:
         lines.append(f"- failed gates: {', '.join(summary['failed_gates'])}")
     if summary.get("expressions_file"):
         lines.append(f"- expressions: `{summary['expressions_file']}`")
-    if summary.get("resume_dropped_lookahead"):
-        lines.append(f"- dropped from the checkpoint as look-ahead: "
-                     f"{', '.join(f'`{e}`' for e in summary['resume_dropped_lookahead'])}")
+    for key, why in (("resume_dropped_lookahead", "look-ahead"),
+                     ("resume_dropped_ic_sign_flip", "IC sign flip (raw against neutralized)")):
+        if summary.get(key):
+            lines.append(f"- dropped from the checkpoint as {why}: {', '.join(f'`{e}`' for e in summary[key])}")
     if summary.get("val_pruned"):
         lines.append(f"- VAL3 pruned (fee_vampire / loser): {', '.join(f'`{e}`' for e in summary['val_pruned'])}")
     for key, label in (("val_factor_pnl", "VAL3"), ("holdout_factor_pnl", "REAL_TEST3")):
@@ -377,14 +378,18 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     evaluated: set = set()
     start = 1
     resume_dropped: List[str] = []
+    resume_flipped: List[str] = []
     state = mining.load_state(tag) if resume else None
     if state:
         start, evaluated = state[0] + 1, state[2]
-        # A checkpoint from an older run can hold survivors the probe now rejects as look-ahead.
+        # A checkpoint from an older run can hold survivors the probe now rejects: as look-ahead, or because their
+        # raw and neutralized IC, both stored in the checkpoint, have opposite signs.
         survivors = [c for c in state[1] if not agent_probe.lookahead_detail(c.expression)]
         resume_dropped = [c.expression for c in state[1] if c not in survivors]
+        resume_flipped = [c.expression for c in survivors if agent_probe.ic_sign_flip(c.raw_ic, c.neutralized_ic)]
+        survivors = [c for c in survivors if c.expression not in resume_flipped]
         print(f"[workflow] resumed after loop {start - 1}: {len(survivors)} survivors, "
-              f"{len(resume_dropped)} dropped as look-ahead", flush=True)
+              f"{len(resume_dropped)} dropped as look-ahead, {len(resume_flipped)} as IC sign flip", flush=True)
     stats: Mapping[str, int] = {}
     for loop in range(start, int(cfg.rounds) + 1):
         stats = _run_loop(loop, root=root, agent=agent, tag=tag, cfg=cfg, panel=panel,
@@ -445,6 +450,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         "status": "passed" if not failed_gates else "gate_failed",
         "real_test3": list(cfg.real_test3), "pre_holdout_cut": cut, "loops": int(cfg.rounds),
         "n_survivors": len(survivors), "resume_dropped_lookahead": resume_dropped, "n_selected": len(selected), "n_audit_passed": audit["n_passed"],
+        "resume_dropped_ic_sign_flip": resume_flipped,
         "portfolio_gate_mode": gate["mode"], "portfolio_gate_status": gate["status"],
         "failed_gates": failed_gates, "workflow_dir": str(wdir), "expressions_file": "",
         "val_pruned": val_pnl.get("pruned", []), "val_factor_pnl": _bill(val_pnl),

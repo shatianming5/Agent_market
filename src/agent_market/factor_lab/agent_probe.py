@@ -51,9 +51,21 @@ _EXPOSURE_HINTS = {
         "Only {residual_ic_ratio:.2f} of the clean IC survives neutralization; the signal is mostly "
         "exposure beta. Replace the dominant price-momentum/volatility term with an orthogonal driver."
     ),
+    "ic_sign_flip": (
+        "raw_ic={raw_ic:+.4f} and neutralized_ic={neutralized_ic:+.4f} have opposite signs: the raw series is what "
+        "gets traded, and it points the other way from its exposure-neutralized residual. Negating the expression "
+        "flips both and fixes nothing. Drop or residualize the exposure-driven term (market/volatility/momentum) "
+        "so that the raw series itself carries the residual's sign."
+    ),
 }
 # A candidate with a strong raw or residual signal that failed only these gates is worth one repair attempt.
-NEAR_MISS_REASONS = frozenset({"high_exposure_r2", "low_residual_ratio", "nonpositive_fitness"})
+NEAR_MISS_REASONS = frozenset({"high_exposure_r2", "low_residual_ratio", "nonpositive_fitness", "ic_sign_flip"})
+
+
+def ic_sign_flip(raw_ic: float, neutralized_ic: float) -> bool:
+    """Both search-period ICs are non-zero and point opposite ways: the measured edge sits in the neutralized
+    residual, against the raw series that is traded, so the factor has no well-defined trade direction."""
+    return bool(np.sign(raw_ic) * np.sign(neutralized_ic) < 0)
 
 
 def config_from_dict(raw: Mapping[str, Any]) -> MiningConfig:
@@ -97,7 +109,8 @@ def pool_rank_cache(panel: pd.DataFrame, expressions: Iterable[str], cfg: Mining
 def repair_hints(reasons: Sequence[str], metrics: Mapping[str, Any]) -> Dict[str, List[str]]:
     memory_reasons = sorted({_MEMORY_REASON.get(r, "gate_fail") for r in reasons})
     recipe = _repair_recipe_from_failure_reasons(memory_reasons)
-    values = {k: float(metrics.get(k, 0.0) or 0.0) for k in ("exposure_r2", "max_exposure_corr", "residual_ic_ratio")}
+    values = {k: float(metrics.get(k, 0.0) or 0.0)
+              for k in ("exposure_r2", "max_exposure_corr", "residual_ic_ratio", "raw_ic", "neutralized_ic")}
     for reason in reasons:
         if reason in _EXPOSURE_HINTS:
             recipe["mutation_hints"].append(_EXPOSURE_HINTS[reason].format(**values))
@@ -210,11 +223,15 @@ def probe_expression(
         r for r in mining._pure_residual_rejection_reasons(metrics, cfg)  # noqa: SLF001
         if r in {"low_residual_ratio", "high_exposure_r2"}
     ]
+    raw_ic = float(metrics.get("raw_ic", oos_ic) or 0.0)
+    neutralized_ic = float(metrics.get("neutralized_ic", 0.0) or 0.0)
+    # `raw_ic` above falls back to `oos_ic` when the evaluation measured none: only a measured raw IC can disagree.
+    if "raw_ic" in metrics and ic_sign_flip(raw_ic, neutralized_ic):
+        reasons.append("ic_sign_flip")
     if max_corr >= float(cfg.hard_corr_gate):
         reasons.append("duplicate_corr")
     reasons = _unique(reasons)
 
-    raw_ic = float(metrics.get("raw_ic", oos_ic) or 0.0)
     out.update({
         "status": "ok",
         "passes": not reasons,
@@ -223,7 +240,7 @@ def probe_expression(
         "val_ic": oos_ic,
         "raw_ic": raw_ic,
         "clean_ic": float(metrics.get("clean_ic", 0.0) or 0.0),
-        "neutralized_ic": float(metrics.get("neutralized_ic", 0.0) or 0.0),
+        "neutralized_ic": neutralized_ic,
         "residual_ic_ratio": float(metrics.get("residual_ic_ratio", 0.0) or 0.0),
         "exposure_r2": float(metrics.get("exposure_r2", 0.0) or 0.0),
         "max_exposure_corr": float(metrics.get("max_exposure_corr", 0.0) or 0.0),

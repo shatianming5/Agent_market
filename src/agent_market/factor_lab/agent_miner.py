@@ -326,7 +326,8 @@ def repair_near_miss(
         "overfit_risk": "low" if int(probe.get("sign_agree", 0)) >= int(cfg.sign_gate) else "medium",
         "redundancy_with_library": f"max_corr_to_pool={float(probe.get('max_corr_to_pool', 0.0)):.2f}",
         "one_line_verdict": "strong raw signal rejected by " + ", ".join(probe.get("rejection_reasons") or []),
-        "revision_suggestion": " ".join(list(hints.get("mutation_hints") or [])[:3]),
+        # 4 = one generic hint + one per specific near-miss reason (exposure R2, residual ratio, IC sign flip)
+        "revision_suggestion": " ".join(list(hints.get("mutation_hints") or [])[:4]),
     }
     glossary = ", ".join(f["name"] for f in ctx["feature_dictionary"][:200])
     prompt = build_refinement_prompt(factor=factor, critique=critique, feature_glossary=glossary)
