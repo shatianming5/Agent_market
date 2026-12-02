@@ -47,9 +47,10 @@ from .mining_state import (  # noqa: F401
     _hub_event,
     MiningConfig,
     CandidateRecord,
-    FUTURES_LEAN_VENUES,
-    _effective_lean_gate_venue,
-    _lean_gate_rank_kwargs,
+    current_config_keys,
+    FUTURES_PORTFOLIO_GATE_VENUES,
+    _effective_portfolio_gate_venue,
+    _portfolio_gate_rank_kwargs,
     REJECTION_REASON_ORDER,
     _new_rejection_summary,
     _normalize_rejection_reason,
@@ -986,7 +987,7 @@ def load_state_config(tag: str) -> Dict[str, Any]:
     except Exception:
         return {}
     cfg = d.get("config")
-    return cfg if isinstance(cfg, dict) else {}
+    return current_config_keys(cfg) if isinstance(cfg, dict) else {}
 
 
 def load_state(tag: str) -> Optional[Tuple[int, List[CandidateRecord], set]]:

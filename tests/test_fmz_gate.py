@@ -50,8 +50,8 @@ def panel() -> pd.DataFrame:
 
 
 def _cfg(**overrides) -> mining.MiningConfig:
-    base = dict(timeframe="4h", data_venue="okx", real_test3=(START, END), lean_gate_side_mode="both",
-                lean_gate_score_threshold=0.5, lean_gate_min_trades=5)
+    base = dict(timeframe="4h", data_venue="okx", real_test3=(START, END), portfolio_gate_side_mode="both",
+                portfolio_gate_score_threshold=0.5, portfolio_gate_min_trades=5)
     base.update(overrides)
     return mining.MiningConfig(**base)
 
@@ -169,7 +169,7 @@ def test_source_embeds_the_pack_and_compiles() -> None:
 
 def test_request_follows_the_mining_config(panel) -> None:
     risk_cfg = RiskConfig.from_profile("aggressive", timeframe="4h")
-    req = fmz_gate.build_request("SRC", _cfg(lean_gate_venue="binance", capital_usd=2500.0), risk_cfg)
+    req = fmz_gate.build_request("SRC", _cfg(portfolio_gate_venue="binance", capital_usd=2500.0), risk_cfg)
     assert req == {"begin": "2024-02-10T00:00:00Z", "end": "2024-03-10T00:00:00Z", "period": "1h", "slippage": 0,
                    "source": "SRC", "language": "python",
                    "exchanges": [{"exchange": "Futures_Binance", "pair": "BTC_USDT", "balance": 2500.0,
@@ -348,9 +348,9 @@ def test_gate_accepts_a_point_that_fmz_logs_late_in_its_own_bar(panel, tmp_path:
 
 
 @pytest.mark.parametrize("cfg, expect", [
-    ({"lean_gate_min_final_equity": 50.0}, "final_equity_ratio="),
-    ({"lean_gate_max_drawdown_pct": 0.0}, "max_drawdown_pct="),
-    ({"lean_gate_min_trades": 10**6}, "trades="),
+    ({"portfolio_gate_min_final_equity": 50.0}, "final_equity_ratio="),
+    ({"portfolio_gate_max_drawdown_pct": 0.0}, "max_drawdown_pct="),
+    ({"portfolio_gate_min_trades": 10**6}, "trades="),
 ])
 def test_gate_fails_each_threshold(panel, tmp_path: Path, cfg: dict, expect: str) -> None:
     gate, _ = _run(panel, tmp_path, **cfg)
@@ -377,7 +377,7 @@ def test_gate_fails_without_calling_fmz_when_a_factor_does_not_evaluate_or_the_v
     assert gate["status"] == "failed" and "f002" in gate["reason"] and "failed to evaluate" in gate["reason"]
     assert fmz.calls == [] and "result" not in gate
 
-    gate, fmz = _run(panel, tmp_path, lean_gate_venue="bybit")
+    gate, fmz = _run(panel, tmp_path, portfolio_gate_venue="bybit")
     assert gate["status"] == "failed" and "supports venues ['binance', 'okx'], got 'bybit'" in gate["reason"]
     assert fmz.calls == []
 

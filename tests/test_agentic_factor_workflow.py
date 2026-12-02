@@ -43,6 +43,12 @@ WINDOWS = {
 REMOVED_AGENT_FIELDS = {"opencode_mode": "cli", "hermes_provider": "", "hermes_reasoning_effort": "",
                         "hermes_toolsets": "terminal,file", "hermes_yolo": False, "allow_unsandboxed_agent": True}
 
+# MiningConfig's portfolio_gate_* fields by suffix, none at its default. Until the rename the prefix was lean_gate_.
+GATE_SETTINGS = {"venue": "binance", "min_final_equity": 1.2, "max_drawdown_pct": 11.0, "min_trades": 7, "rank_top_k": 3,
+                 "gross_cap": 1.5, "net_cap": 1.25, "single_pair_cap": 0.75, "side_mode": "both", "score_threshold": 0.5,
+                 "hold_score_threshold": 0.25, "hold_buffer_k": 2, "stop_mode": "none", "rebalance_hours": 4,
+                 "rebalance_minutes": 30, "risk_per_trade": 0.05, "leverage_cap": 3.0}
+
 # Installed as `claude`: that channel passes an allowlisted environment, hence the AGENT_MARKET_ names.
 FAKE_AGENT = """#!{python}
 import json, os, subprocess, sys
@@ -319,14 +325,14 @@ def test_near_miss_repair_prompt_tells_the_agent_about_the_sign_flip(
     assert res["near_miss"] and res["rejection_reasons"] == ["low_residual_ratio", "high_exposure_r2", "ic_sign_flip"]
     prompts = []
 
-    def agent(agent, workdir, prompt, cfg, *, run_id):
+    def agent(agent, workdir, prompt, cfg):
         workdir.mkdir(parents=True)
         prompts.append(prompt)
         return ""
 
     monkeypatch.setattr(agent_miner, "run_agent", agent)
     agent_miner.repair_near_miss("claude", tmp_path, res, {"name": "c0"}, {"feature_dictionary": [], "probe_command": "probe"},
-                                 mining.MiningConfig(), run_id="unit_repair")
+                                 mining.MiningConfig())
 
     assert "have opposite signs" in prompts[0] and "ic_sign_flip" in prompts[0]
 
@@ -394,7 +400,7 @@ def test_workflow_fails_closed_without_export(env: dict, market: dict, monkeypat
 
     # One agent round, then resume=True re-runs only the holdout stages for each way the FMZ gate fails.
     cases = [
-        ({"lean_gate_min_final_equity": 10.0}, env["fmz"], "final_equity_ratio="),  # 10x in eight weeks: unreachable
+        ({"portfolio_gate_min_final_equity": 10.0}, env["fmz"], "final_equity_ratio="),  # 10x in eight weeks: unreachable
         ({}, refuse, "HTTP 503 on list_backtests"),  # FMZ cannot be reached
         ({}, FakeFmz(market["fmz_bars"], edit=lambda r: {**r, "errors": 1, "error_lines": ["boom"]}), "1 error(s)"),
     ]
@@ -606,9 +612,12 @@ def test_frozen_selection_passes_or_fails_as_a_whole_and_memory_keeps_search_per
     examples_after_failure = agent_miner.memory_examples(FactorMemoryStore(_memory_path(env)), _cfg(market))
 
     # The tag as a run before the opencode / hermes channels were removed left it: their fields in both saved
-    # configs, and the mark of an agent that ran without confinement.
+    # configs, the gate fields under the lean_gate_* names they had then, and the mark of an agent that ran without
+    # confinement.
     for path, mark in ((env["state"] / "latest.json", {}), (wdir / "prepare.json", {"agent_sandboxed": False})):
         saved = json.loads(path.read_text())
+        saved["config"] = {k.replace("portfolio_gate_", "lean_gate_"): v for k, v in saved["config"].items()}
+        assert sum(k.startswith("lean_gate_") for k in saved["config"]) == len(GATE_SETTINGS)
         saved["config"].update(REMOVED_AGENT_FIELDS)
         path.write_text(json.dumps({**saved, **mark}), encoding="utf-8")
 
@@ -651,14 +660,14 @@ def test_no_resume_moves_older_loops_aside_and_the_unsandboxed_mark_outlives_it(
     assert not (env["state"] / "latest.json").exists()
     turns = []
 
-    def claude_turn(agent, ldir, prompt, cfg, *, run_id):
-        turns.append(run_id)
+    def claude_turn(agent, ldir, prompt, cfg):
+        turns.append(ldir.name)
         return json.dumps({"candidates": [{"name": "g", "expression": GOOD}]})
 
     monkeypatch.setattr(agent_miner, "run_agent", claude_turn)
     workflow.run_agentic_factor_workflow(_cfg(market, rounds=2), tag="unit", resume=True)
 
-    assert turns == ["unit_loop0001", "unit_loop0002"]  # both loops ran again: nothing of the earlier run was reused
+    assert turns == ["loop_0001", "loop_0002"]  # both loops ran again: nothing of the earlier run was reused
     # The mark is per tag, --no-resume included: this result is still not recorded as a sandboxed one.
     summary = json.loads((env["state"] / "workflow_summary.json").read_text())
     assert (summary["agent"], summary["agent_sandboxed"]) == ("claude", False)
@@ -726,16 +735,16 @@ def test_holdout_look_ledger_counts_distinct_fingerprints_per_window(
     assert look("a", cfg, [up]) == (1, 2)  # the same look again: one more row, no new fingerprint
     assert look("b", cfg, [up]) == (1, 3)  # a new tag does not reset the count for the window
     assert look("b", cfg, [down]) == (2, 4)  # same expression, opposite direction
-    loose = mining.MiningConfig(real_test3=("2024-03-25 00:00", "2024-05-20"), lean_gate_min_trades=1)
+    loose = mining.MiningConfig(real_test3=("2024-03-25 00:00", "2024-05-20"), portfolio_gate_min_trades=1)
     assert look("b", loose, [down]) == (3, 5)  # a changed gate threshold; the window is the same instant
-    changes = ({"lean_gate_rank_top_k": 7}, {"timeframe": "4h"}, {"purify_exposures": "market"},
+    changes = ({"portfolio_gate_rank_top_k": 7}, {"timeframe": "4h"}, {"purify_exposures": "market"},
                {"pair_reference": "ETH/USDT"}, {"llm_min_feature_coverage": 0.9})
     for n, other in enumerate(changes, start=1):
-        changed = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"), lean_gate_min_trades=1, **other)
+        changed = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"), portfolio_gate_min_trades=1, **other)
         assert look("b", changed, [down]) == (3 + n, 5 + n), other  # another portfolio, data or audit: a new look
     assert look("b", loose, [down], pairs=("BTC/USDT",)) == (9, 11)  # other pairs read
     # The same verdict inputs from another machine or with the pairs listed in another order: not a new look.
-    elsewhere = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"), lean_gate_min_trades=1,
+    elsewhere = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"), portfolio_gate_min_trades=1,
                                     cache_dir="/x/cache", llm_timeout=600, stale_timeout=600)
     assert look("b", elsewhere, [down], pairs=("ETH/USDT", "BTC/USDT")) == (9, 12)
 
@@ -853,7 +862,7 @@ def test_removed_agent_channels_are_refused_and_auto_means_claude(tmp_path: Path
         with pytest.raises(ValueError, match="unsupported --agent"):
             resolve(name)
         with pytest.raises(ValueError, match="unsupported agent"):  # no default branch to fall through to
-            agent_miner.run_agent(name, tmp_path / "loop", "PROMPT", mining.MiningConfig(), run_id="r")
+            agent_miner.run_agent(name, tmp_path / "loop", "PROMPT", mining.MiningConfig())
     with pytest.raises(RuntimeError, match="(?s)--agent openai.*--legacy-loop"):
         resolve("auto")
     with pytest.raises(RuntimeError, match="`claude` on PATH"):
@@ -878,6 +887,43 @@ def test_configs_saved_with_the_removed_agent_fields_still_load(tmp_path: Path, 
     assert loaded == mining.MiningConfig(**plain) and not set(REMOVED_AGENT_FIELDS) & set(asdict(loaded))
 
 
+def test_configs_saved_under_the_old_gate_names_load_with_their_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import asdict
+
+    from agent_market.factor_lab import rank_portfolio_selection
+
+    def gate(cfg: mining.MiningConfig) -> dict:
+        return {k: getattr(cfg, f"portfolio_gate_{k}") for k in GATE_SETTINGS}
+
+    assert all(gate(mining.MiningConfig())[k] != v for k, v in GATE_SETTINGS.items())  # a dropped key would show
+    plain = json.loads(json.dumps(asdict(mining.MiningConfig(timeframe="4h", **WINDOWS))))
+    new = {f"portfolio_gate_{k}": v for k, v in GATE_SETTINGS.items()}
+    # As a build before the rename saved it: every gate field under its old name, none under the new one.
+    old = {**{k: v for k, v in plain.items() if k not in new}, **{f"lean_gate_{k}": v for k, v in GATE_SETTINGS.items()}}
+    monkeypatch.setattr(mining, "LAB_STATE", tmp_path)
+    checkpoint = tmp_path / "mining" / "old" / "latest.json"
+    checkpoint.parent.mkdir(parents=True)
+    candidate_state = tmp_path / "holdout_candidates.json"
+
+    def from_checkpoint(saved: dict) -> mining.MiningConfig:
+        checkpoint.write_text(json.dumps({"config": saved}), encoding="utf-8")
+        return rank_portfolio_selection._mining_config_from_tag("old")  # noqa: SLF001
+
+    def from_candidate_state(saved: dict) -> mining.MiningConfig:
+        candidate_state.write_text(json.dumps({"config": saved, "survivors": []}), encoding="utf-8")
+        return rank_portfolio_selection._mining_config_from_candidate_state(candidate_state, tag="absent")  # noqa: SLF001
+
+    # config_from_dict reads a loop's context/prepare.json.
+    for load in (agent_probe.config_from_dict, from_checkpoint, from_candidate_state):
+        assert gate(load(old)) == GATE_SETTINGS, load
+        # Saved under both names, the new key first so that a last-key-wins loader would fail here: the new one counts.
+        assert gate(load({"portfolio_gate_min_trades": 3, **old})) == {**GATE_SETTINGS, "min_trades": 3}, load
+    checkpoint.write_text(json.dumps({"config": old}), encoding="utf-8")
+    assert mining.load_state_config("old") == {**plain, **new}  # what the export and the resume check read
+
+
 def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls = []
 
@@ -890,7 +936,7 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
     monkeypatch.setenv("OPENAI_API_KEY", "x")
     monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(tmp_path))
     cfg = mining.MiningConfig(agent="claude", max_turns=7)
-    assert agent_miner.run_agent("claude", tmp_path, "PROMPT", cfg, run_id="r") == "turn 1"
+    assert agent_miner.run_agent("claude", tmp_path, "PROMPT", cfg) == "turn 1"
     cmd, kwargs = calls[0]
     assert cmd[:3] == ["claude", "-p", "PROMPT"] and kwargs["cwd"] == str(tmp_path)
     assert "HOME" in kwargs["env"] and kwargs["env"]["AGENT_MARKET_USER_DATA_ROOT"] == str(tmp_path)
@@ -907,7 +953,7 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
     assert (tmp_path / "agent_response.txt").read_text(encoding="utf-8") == "turn 1"
 
     with pytest.raises(RuntimeError, match="exit code 1"):
-        agent_miner.run_agent("claude", tmp_path, "PROMPT", mining.MiningConfig(agent_model="sonnet"), run_id="r")
+        agent_miner.run_agent("claude", tmp_path, "PROMPT", mining.MiningConfig(agent_model="sonnet"))
     cmd = calls[1][0]
     assert cmd[cmd.index("--model") + 1] == "sonnet"
     assert (tmp_path / "agent_response.txt").read_text(encoding="utf-8") == "turn 2"
@@ -920,7 +966,7 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
             c, 1, stdout='{"results": [{"passes": false}]}\nError: Reached max turns (20)\n'
         ),
     )
-    max_out = agent_miner.run_agent("claude", tmp_path, "PROMPT", cfg, run_id="r_max")
+    max_out = agent_miner.run_agent("claude", tmp_path, "PROMPT", cfg)
     assert "Reached max turns" in max_out
     monkeypatch.setattr(mining, "LAB_STATE", tmp_path / "lab_state_max")
     p_df = pd.DataFrame({

@@ -31,7 +31,7 @@ from agent_market.factor_memory import _repair_recipe_from_failure_reasons
 
 from . import mining
 from .cache import panel_fingerprint
-from .mining_state import MiningConfig
+from .mining_state import MiningConfig, current_config_keys
 
 PROBE_VERSION = "factor-agent-probe-v1"
 _TUPLE_FIELDS = {"train", "oos", "train3", "val3", "real_test3", "label_horizons"}
@@ -71,7 +71,7 @@ def ic_sign_flip(raw_ic: float, neutralized_ic: float) -> bool:
 def config_from_dict(raw: Mapping[str, Any]) -> MiningConfig:
     allowed = {f.name for f in fields(MiningConfig)}
     kwargs: Dict[str, Any] = {}
-    for key, value in raw.items():
+    for key, value in current_config_keys(raw).items():
         if key not in allowed:
             continue
         if key in _TUPLE_FIELDS and isinstance(value, list):

@@ -254,33 +254,33 @@ def build_parser():
                     help="persistent FactorLab cache directory")
     m.add_argument("--no-cache", action="store_true",
                     help="disable persistent panel/exposure/eval cache")
-    m.add_argument("--lean-gate-venue", default="auto", choices=["auto", *FUTURES_VENUE_CHOICES],
+    m.add_argument("--portfolio-gate-venue", default="auto", choices=["auto", *FUTURES_VENUE_CHOICES],
                     help="[FMZ gate] execution venue; auto follows futures --data-venue; the agentic FMZ gate "
                          "runs on okx or binance only")
-    m.add_argument("--lean-gate-min-final-equity", type=float, default=1.0,
+    m.add_argument("--portfolio-gate-min-final-equity", type=float, default=1.0,
                     help="[FMZ gate] final equity / initial equity must be above this")
-    m.add_argument("--lean-gate-max-drawdown-pct", type=float, default=25.0,
+    m.add_argument("--portfolio-gate-max-drawdown-pct", type=float, default=25.0,
                     help="[FMZ gate] maximum drawdown percent")
-    m.add_argument("--lean-gate-min-trades", type=int, default=80,
+    m.add_argument("--portfolio-gate-min-trades", type=int, default=80,
                     help="[FMZ gate] minimum trade count; the agentic FMZ gate counts entries from flat")
-    m.add_argument("--lean-gate-rank-top-k", type=int, default=2,
+    m.add_argument("--portfolio-gate-rank-top-k", type=int, default=2,
                     help="[FMZ gate] rank portfolio active factor count")
-    m.add_argument("--lean-gate-gross-cap", type=float, default=2.0)
-    m.add_argument("--lean-gate-net-cap", type=float, default=2.0)
-    m.add_argument("--lean-gate-single-pair-cap", type=float, default=2.0)
-    m.add_argument("--lean-gate-side-mode", default="short", choices=["both", "long", "short"])
-    m.add_argument("--lean-gate-score-threshold", type=float, default=1.5)
-    m.add_argument("--lean-gate-hold-score-threshold", type=float, default=None,
+    m.add_argument("--portfolio-gate-gross-cap", type=float, default=2.0)
+    m.add_argument("--portfolio-gate-net-cap", type=float, default=2.0)
+    m.add_argument("--portfolio-gate-single-pair-cap", type=float, default=2.0)
+    m.add_argument("--portfolio-gate-side-mode", default="short", choices=["both", "long", "short"])
+    m.add_argument("--portfolio-gate-score-threshold", type=float, default=1.5)
+    m.add_argument("--portfolio-gate-hold-score-threshold", type=float, default=None,
                     help="[FMZ gate] minimum same-side score z to retain an already-held pair")
-    m.add_argument("--lean-gate-hold-buffer-k", type=int, default=0,
+    m.add_argument("--portfolio-gate-hold-buffer-k", type=int, default=0,
                     help="[FMZ gate] rank buffer beyond top-k within which held pairs are retained")
-    m.add_argument("--lean-gate-stop-mode", default="stateful", choices=["stateful", "none"],
+    m.add_argument("--portfolio-gate-stop-mode", default="stateful", choices=["stateful", "none"],
                     help="[FMZ gate] stateful (flat until next rebalance after stop) or none (rebalance-only)")
-    m.add_argument("--lean-gate-rebalance-hours", type=int, default=8)
-    m.add_argument("--lean-gate-rebalance-minutes", type=int, default=0,
+    m.add_argument("--portfolio-gate-rebalance-hours", type=int, default=8)
+    m.add_argument("--portfolio-gate-rebalance-minutes", type=int, default=0,
                     help="[FMZ gate] wall-clock rebalance minutes; 0 uses hours")
-    m.add_argument("--lean-gate-risk-per-trade", type=float, default=0.08)
-    m.add_argument("--lean-gate-leverage-cap", type=float, default=5.0)
+    m.add_argument("--portfolio-gate-risk-per-trade", type=float, default=0.08)
+    m.add_argument("--portfolio-gate-leverage-cap", type=float, default=5.0)
     m.add_argument("--no-resume", dest="resume", action="store_false", default=True)
     # Agentic workflow (default). --legacy-loop restores the previous batch miner.
     m.add_argument("--legacy-loop", action="store_true",

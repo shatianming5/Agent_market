@@ -107,9 +107,7 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
     resumed = cpath.exists()  # the agent's turn is not run again: keep the page it left
     if not resumed:
         kpath.write_text(seed, encoding="utf-8")
-    run_id = f"{tag}_loop{loop:04d}"
-    text = "" if resumed else agent_miner.run_agent(agent, ldir, (ldir / "prompt.md").read_text(encoding="utf-8"),
-                                                           cfg, run_id=run_id)
+    text = "" if resumed else agent_miner.run_agent(agent, ldir, (ldir / "prompt.md").read_text(encoding="utf-8"), cfg)
     try:
         rows = agent_miner.read_candidates(cpath, response_text=text)
     except (RuntimeError, ValueError, json.JSONDecodeError):
@@ -125,7 +123,7 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
     near = [p for p in pending if p[1].get("near_miss")]
     if near:
         row, res = max(near, key=lambda p: abs(float(p[1].get("raw_ic", 0.0))))
-        repaired = agent_miner.repair_near_miss(agent, ldir, res, row, ctx, cfg, run_id=f"{run_id}_repair")
+        repaired = agent_miner.repair_near_miss(agent, ldir, res, row, ctx, cfg)
         if repaired and repaired["expression"] not in evaluated:
             evaluated.add(repaired["expression"])
             pending.append((repaired, prober.probe(repaired["expression"])))
@@ -207,7 +205,7 @@ LOOK_FIELDS = (
     "holdout_min_lift", "holdout_min_pass_rate", "pure_residual_exposure_r2_gate",
     "purify_winsor", "purify_standardize", "purify_neutralize", "purify_exposures", "purify_ridge_alpha",
     "llm_filter_low_coverage", "llm_min_feature_coverage", "llm_min_feature_rows",
-    "lean_gate_venue", "lean_gate_min_final_equity", "lean_gate_max_drawdown_pct", "lean_gate_min_trades",
+    "portfolio_gate_venue", "portfolio_gate_min_final_equity", "portfolio_gate_max_drawdown_pct", "portfolio_gate_min_trades",
     "capital_usd", "min_notional_usd",
 )
 
@@ -230,7 +228,7 @@ def _record_holdout_look(tag: str, cfg: MiningConfig, selected: Sequence[Candida
             # The three search-period IC signs fix every direction rule the audit applies.
             "selection": [[c.expression, sign(c.raw_ic), sign(c.neutralized_ic), sign(c.oos_ic)] for c in selected],
             # What the gate replays: its factors' directions and weights (from |IC|, sign_agree, residual ratio and
-            # fitness) under its risk settings, which are the lean_gate_* portfolio fields plus the RP_* variables
+            # fitness) under its risk settings, which are the portfolio_gate_* risk fields plus the RP_* variables
             # those fields do not override.
             "gate_factors": [[f.expression, f.direction, round(f.weight, 12)]
                              for f in factor_pnl.factors_from_candidates(selected)],
