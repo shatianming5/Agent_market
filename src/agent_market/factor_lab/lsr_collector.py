@@ -132,6 +132,9 @@ def parse_lsr_signal_row(row: Mapping[str, Any], *, default_updated_at: Any = No
         "fresh_vs_stock_log_ratio": fresh_log, "delta_30m": delta_30m, "delta_4h": _to_float(row.get("delta_4h")),
         "long_notional": long_notional, "short_notional": short_notional,
         "long_traders": _to_float(row.get("long_traders")), "short_traders": _to_float(row.get("short_traders")),
+        # Average entry prices (cost cushion vs. current price), not current prices.
+        "long_avg_entry": _to_float(row.get("long_avg_entry")), "short_avg_entry": _to_float(row.get("short_avg_entry")),
+        "whale_long_avg_entry": _to_float(row.get("whale_long_avg_entry")), "whale_short_avg_entry": _to_float(row.get("whale_short_avg_entry")),
         "oi_mcap_ratio": _to_float(row.get("oi_mcap_ratio")), "whale_ratio": whale_ratio,
         "whale_long_qty": whale_lq, "whale_short_qty": whale_sq, "whale_ratio_30m_ago": _to_float(row.get("whale_ratio_30m_ago")),
         "whale_delta_30m": _to_float(row.get("whale_delta_30m")), "whale_delta_4h": _to_float(row.get("whale_delta_4h")),

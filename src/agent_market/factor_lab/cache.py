@@ -20,7 +20,7 @@ from .paths import LAB_STATE
 
 
 DEFAULT_CACHE_DIR = LAB_STATE / "cache"
-CACHE_VERSION = 2
+CACHE_VERSION = 3  # 3: tensor W(f) static+IIR bounds, derived-column warmup, cg_taker in USD
 
 
 def stable_hash(payload: Any) -> str:

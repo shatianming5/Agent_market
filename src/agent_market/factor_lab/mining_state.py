@@ -141,6 +141,8 @@ class MiningConfig:
     capital_usd: float = 10000.0  # dollar ledger (factor_pnl) account size
     min_notional_usd: float = 10.0  # orders below this notional are skipped in the ledger
     prune_vampire_factors: bool = True  # drop VAL3 fee_vampire / loser factors before freezing
+    factor_kind: str = "dsl"  # "dsl" | "tensor" (restricted-Python (T, N) functions, agentic workflow only)
+    stop_before_holdout: bool = False  # stop after VAL3 pruning: no REAL_TEST3 audit, bill or export
 
 
 # The portfolio_gate_* fields were lean_gate_* until the LEAN backtest gate was removed. Without this map a loader

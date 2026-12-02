@@ -5,6 +5,7 @@ Split out of rank_portfolio.py; rank_portfolio re-exports every name here.
 from __future__ import annotations
 
 import ast
+import re
 import json
 import time
 from dataclasses import asdict
@@ -13,8 +14,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 from agent_market import paths as repo_paths
-from agent_market.freqai.expression_engine import safe_eval_expression
 from agent_market.freqai.features import apply_configured_features
+from . import tensor_factor
 from .paths import DEFAULT_PAIRS, FEATURE_FILE, KUCOIN_DIR, OKX_FUTURES_DIR, feather_for_pair, resolve_feature_file
 from .timeframes import bars_for_hours, normalize_timeframe, timeframe_minutes
 from .rank_portfolio_models import (
@@ -140,12 +141,7 @@ def load_venue_ohlcv(
 
 
 def _eval_expression_by_pair(panel: pd.DataFrame, expression: str) -> pd.Series:
-    out = pd.Series(np.nan, index=panel.index, dtype="float64")
-    for _, idx in panel.groupby("__pair__", sort=False).groups.items():
-        sub = panel.loc[idx]
-        values = safe_eval_expression(expression, sub)
-        out.loc[idx] = np.asarray(values, dtype=np.float64)
-    return out.replace([np.inf, -np.inf], np.nan)
+    return tensor_factor.factor_values(panel, expression)  # DSL per pair or tensor (T, N), one evaluator
 
 
 def _xs_z(values: pd.Series, dates: pd.Series) -> pd.Series:
@@ -585,11 +581,13 @@ def _coerce_utc_timestamp(value: Any) -> Optional[pd.Timestamp]:
 _WINDOW_ARG = {**dict.fromkeys(("shift", "diff", "pct_change", "roll_mean", "roll_std", "rolling_mean", "rolling_std",
                                 "rolling_sum", "rolling_max", "rolling_min", "decay_linear", "robust_z", "ts_z",
                                 "zscore", "ema"), 1), "impact_proxy": 0}
-EMA_SPANS = 3  # an ema has no hard window: the weight left beyond 3 spans is about e^-6
 
 
 def expression_lookback_bars(expression: str) -> int:
-    """Bars of history ``expression`` reads before the bar it scores; nested windows add up."""
+    """Bars of history ``expression`` reads before the bar it scores; nested windows add up. A tensor factor
+    reports its measured W(f) (``tensor_factor.lookback_bars``)."""
+    if tensor_factor.is_tensor(expression):
+        return tensor_factor.lookback_bars(expression)
     def walk(node: ast.AST) -> int:
         inner = max((walk(child) for child in ast.iter_child_nodes(node)), default=0)
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _WINDOW_ARG):
@@ -605,12 +603,70 @@ def expression_lookback_bars(expression: str) -> int:
             window = abs(int(eval(compile(ast.Expression(arg), "<window>", "eval"), {"__builtins__": {}})))
         except (ArithmeticError, TypeError, ValueError):
             return inner
-        return inner + window * (EMA_SPANS if name == "ema" else 1)
+        if name == "ema":  # no hard window: count bars until the weight left on older history is below 1e-12
+            return inner + tensor_factor._iir_bars(1.0 - 2.0 / (window + 1.0))  # noqa: SLF001
+        return inner + window
 
     try:
         return walk(ast.parse(expression, mode="eval"))
     except SyntaxError:  # the evaluation reports it
         return 0
+
+
+OHLCV_COLUMNS = frozenset({"open", "high", "low", "close", "volume"})
+DERIVED_WARMUP_BARS = 72  # longest rolling window of the in-memory derived features (rv_72, vol_z_72, amihud_72)
+_IIR_COLUMN_MARKS = ("ema", "rsi", "atr", "adx", "_di_")  # EMA / Wilder smoothed derived features
+
+
+def derived_column_warmup_bars(column: str) -> int:
+    """Bars a derived panel column needs before its first exact value when it is computed from the loaded window
+    (live, ``enrich_pair_ohlcv_in_memory``): its trailing ``_<n>`` window, the IIR tail to 1e-12 of smoothed /
+    multi-stage indicators, and DERIVED_WARMUP_BARS for a column whose name carries no window."""
+    # shortcut: read from the column name (and cumulative feat_obv_delta_* divides by OBV from bar 0 when TA-Lib /
+    # pandas_ta is installed), upgrade to a per-feature registry if a feature's window stops matching its name
+    if column in OHLCV_COLUMNS:
+        return 0
+    m = re.search(r"_(\d+)$", column)
+    n = int(m.group(1)) if m else DERIVED_WARMUP_BARS
+    if "vwap_slope" in column:
+        return 2 * n  # n-bar rolling VWAP -> 1-bar diff -> n-bar rolling mean
+    if "t3_" in column:
+        return 6 * tensor_factor._iir_bars(1.0 - 2.0 / (n + 1.0))  # noqa: SLF001
+    if "tema" in column:
+        return 3 * tensor_factor._iir_bars(1.0 - 2.0 / (n + 1.0))  # noqa: SLF001
+    if "dema" in column:
+        return 2 * tensor_factor._iir_bars(1.0 - 2.0 / (n + 1.0))  # noqa: SLF001
+    if any(mark in column for mark in ("adx", "dx", "stochrsi")):
+        return 2 * tensor_factor._iir_bars(1.0 - 1.0 / max(n, 2)) + 8  # noqa: SLF001
+    if "kama" in column:
+        return n + tensor_factor._iir_bars(1.0 - (2.0 / 31.0) ** 2)  # noqa: SLF001 - slowest KAMA sc=(2/31)^2
+    if "macd" in column or "ppo" in column:
+        return tensor_factor._iir_bars(1.0 - 2.0 / 27.0) + tensor_factor._iir_bars(1.0 - 2.0 / 10.0)  # noqa: SLF001
+    if any(mark in column for mark in ("psar", "mama", "fama", "ht_")):
+        return tensor_factor._iir_bars(0.98)  # noqa: SLF001 - slowest PSAR af=0.02 / MAMA slowlimit=0.05
+    if any(mark in column for mark in _IIR_COLUMN_MARKS):
+        return tensor_factor._iir_bars(1.0 - 1.0 / max(n, 2))  # noqa: SLF001 - Wilder alpha 1/n bounds an EMA's 2/(n+1)
+    if "stoch_" in column:
+        return n + 6  # fastk(n) -> slowk(3) -> slowd(3)
+    return n
+
+
+def _expression_columns(expression: str) -> set[str]:
+    if tensor_factor.is_tensor(expression):
+        return tensor_factor.referenced_columns(expression)
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except SyntaxError:
+        return set()
+    called = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    return {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id not in called}
+
+
+def factor_warmup_bars(expression: str) -> int:
+    """Bars of raw OHLCV a factor needs before the bar it scores when its derived columns are built from the same
+    window: its own look-back plus the longest warmup of the derived columns it reads."""
+    derived = max((derived_column_warmup_bars(c) for c in _expression_columns(expression)), default=0)
+    return expression_lookback_bars(expression) + derived
 
 
 def _warmup_start_for_rank_signals(start: Optional[str], cfg: RiskConfig, expressions: Sequence[str] = ()
@@ -630,6 +686,7 @@ def _warmup_start_for_rank_signals(start: Optional[str], cfg: RiskConfig, expres
             int(getattr(cfg, "edge_lookback_hours", 0) or 0),
             int(getattr(cfg, "edge_min_periods", 0) or 0),
         ))
+    # precomputed feature panels are sliced here, so derived columns are already warm; live adds factor_warmup_bars
     expression_bars = max((expression_lookback_bars(e) for e in expressions), default=0)
     # Round trip through bars so non-1h timeframes request enough whole candles.
     warmup_bars = int(max(

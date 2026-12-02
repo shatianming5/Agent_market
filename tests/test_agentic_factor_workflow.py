@@ -33,7 +33,7 @@ REPAIR = "noise_a"  # the fake agent's "repair": honest noise, must be rejected 
 FLIP = "flip_sig"  # weaker edge than GOOD before real_test3[0], sign-flipped inside REAL_TEST3
 # 4h lane (horizon 3 bars, embargo 2) keeps the suite fast; every window holds >= 200 bars per pair.
 WINDOWS = {
-    "train3": ("2023-12-01", "2024-02-10"),
+    "train3": ("2023-09-01", "2024-02-10"),
     "val3": ("2024-02-10", "2024-03-25"),
     "val_windows": (("2024-02-10", "2024-03-25"),),
     "real_test3": ("2024-03-25", "2024-05-20"),  # each 3-slice needs >= 100 bars per pair
@@ -80,21 +80,27 @@ print("wrote", len(rows), "candidates")
 
 def _write_market(root: Path) -> Path:
     rng = np.random.default_rng(7)
-    dates = pd.date_range("2023-12-01", "2024-05-22", freq="4h", tz="UTC", inclusive="left")
+    # Sep-Nov history (own generators) in front of the Dec-May series, whose values stay what they were: the
+    # agent's probe scores on TRAIN3 alone, and the evaluators skip pairs with < 500 rows.
+    dates = pd.date_range("2023-09-01", "2024-05-22", freq="4h", tz="UTC", inclusive="left")
+    n = int((dates >= "2023-12-01").sum())
     out = root / "data" / "okx" / "futures"
     out.mkdir(parents=True)
     for i, token in enumerate(TOKENS):
-        close = 100 * (1 + i * 0.1) * np.exp(np.cumsum(rng.normal(0, 0.004, len(dates))))
+        pre = np.random.default_rng(1000 + i)
+        draw = lambda f, *a: np.concatenate([f(pre)(*a, len(dates) - n), f(rng)(*a, n)])  # noqa: E731
+        steps = draw(lambda g: g.normal, 0, 0.004)
+        close = 100 * (1 + i * 0.1) * np.exp(np.cumsum(steps) - steps[:len(dates) - n].sum())
         fwd = pd.Series(close).shift(-3).to_numpy() / close - 1.0
         pd.DataFrame({
             "date": dates, "open": close, "high": close * 1.001, "low": close * 0.999, "close": close,
-            "volume": rng.uniform(1e3, 2e3, len(dates)),
+            "volume": draw(lambda g: g.uniform, 1e3, 2e3),
             # Synthetic genuine edge: noisy view of the 3-bar forward return (the label horizon).
-            "alpha_sig": np.nan_to_num(fwd / 0.007) + rng.normal(0, 2.0, len(dates)),
-            **{f"noise_{c}": rng.normal(size=len(dates)) for c in "abcdefgh"},
+            "alpha_sig": np.nan_to_num(fwd / 0.007) + draw(lambda g: g.normal, 0, 2.0),
+            **{f"noise_{c}": draw(lambda g: g.normal, 0, 1) for c in "abcdefgh"},
             # Own generator so the columns above keep their values.
             FLIP: np.nan_to_num(fwd / 0.007) * np.where(dates >= WINDOWS["real_test3"][0], -1.0, 1.0)
-            + np.random.default_rng(100 + i).normal(0, 4.0, len(dates)),
+            + np.concatenate([pre.normal(0, 4.0, len(dates) - n), np.random.default_rng(100 + i).normal(0, 4.0, n)]),
         }).to_feather(out / f"{token}_USDT_USDT-4h-futures.feather")
     return out
 
@@ -208,6 +214,7 @@ def _probe_run(env: dict, market: dict) -> tuple:
     panel_path = env["tmp"] / "run" / "workflow" / "pre_holdout_panel.feather"
     panel_path.parent.mkdir(parents=True)
     holdout_audit.pre_holdout_panel(big, cfg).to_feather(panel_path)
+    (panel_path.parent / "prepare.json").write_text(json.dumps({"config": asdict(cfg)}), encoding="utf-8")
     context = {"config": asdict(cfg), "panel_path": str(panel_path), "pool": [],
                "allowed_columns": base_cols + ["close"],
                "feature_stats": mining._feature_quality_stats(big, base_cols)}  # noqa: SLF001
@@ -255,7 +262,9 @@ def test_agent_probe_cli_scores_on_pre_holdout_panel_only(env: dict, market: dic
     payload = json.loads(proc.stdout)
     good, bad, missing = payload["results"]
 
-    assert pd.Timestamp(payload["panel_max_date"]) < pd.Timestamp(cfg.real_test3[0], tz="UTC")
+    # search on TRAIN3 only: the agent never sees a VAL3 bar or a label that reaches into VAL3
+    assert pd.Timestamp(payload["panel_max_date"]) < pd.Timestamp(cfg.val3[0], tz="UTC")
+    assert pd.Timestamp(payload["validation"][1], tz="UTC") <= pd.Timestamp(cfg.val3[0], tz="UTC")
     assert good["passes"] and good["oos_ic"] > 0.1 and good["exposure_r2"] < 0.9
     assert not bad["passes"] and "high_exposure_r2" in bad["rejection_reasons"]
     assert bad["repair_hints"]["mutation_hints"]
@@ -682,7 +691,7 @@ def test_resume_refuses_a_checkpoint_the_legacy_loop_wrote(env: dict, market: di
     legacy.workflow_mode, legacy.eval_mode = False, "legacy"
     mining.save_state("unit", 1, [mining.CandidateRecord(expression=GOOD, origin="legacy", oos_ic=0.5)], {GOOD}, legacy)
 
-    with pytest.raises(ValueError, match=r"other or unrecorded workflow_mode than this run.*--no-resume"):
+    with pytest.raises(ValueError, match=r"other or unrecorded workflow_mode(, search_view)? than this run.*--no-resume"):
         workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=True)
 
     assert not _calls(env["log"]) and (env["state"] / "latest.json").exists()  # refused before any work
@@ -769,9 +778,9 @@ EARLY_CUT = "2024-01-01 00:00:00+00:00"  # before the default REAL_TEST3, so the
 def test_prompt_uses_only_cards_whose_data_ends_by_this_runs_cut(tmp_path: Path) -> None:
     from agent_market.factor_memory import FactorMemoryStore
 
-    cfg = mining.MiningConfig(timeframe="4h", real_test3=("2024-03-25", "2024-05-20"))  # cut: 2024-03-25 00:00 UTC
-    cuts = {"earlier": EARLY_CUT, "equal": "2024-03-25 00:00:00+00:00", "later": "2024-03-25 04:00:00+00:00",
-            "unrecorded": None}
+    cfg = mining.MiningConfig(timeframe="4h", real_test3=("2024-03-25", "2024-05-20"))
+    cut = holdout_audit.search_cut(cfg)  # val3[0] minus the embargo: a card made after VAL3 was seen stays out
+    cuts = {"earlier": EARLY_CUT, "equal": str(cut), "later": str(cut + pd.Timedelta(hours=4)), "unrecorded": None}
     store = FactorMemoryStore(tmp_path / "memory.json")
     store.merge_payload({
         "factor_cards": [{"card_id": f"t:{k}", "name": k, "expression": f"f_{k}", "timeframe": "4h",
@@ -984,6 +993,7 @@ def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: py
         agent="claude",
         tag="tmax",
         cfg=cfg,
+        search_cfg=cfg,
         panel=p_df,
         prepared={
             "panel_path": p_file,
@@ -1142,7 +1152,8 @@ def test_val3_dollar_ledger_prunes_fee_vampire_before_freeze_and_holdout_bill_is
     selected = workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
 
     assert [c.expression for c in selected] == [GOOD]
-    cut = pd.Timestamp(json.loads((wdir / "prepare.json").read_text())["cut"])
+    cut = holdout_audit.pre_holdout_cut(_cfg(market))
+    assert pd.Timestamp(json.loads((wdir / "prepare.json").read_text())["cut"]) < cut  # the agent's view: search cut
     val, holdout = seen
     # VAL3 pruning only ever touched rows before the pre-holdout cut (features and prices alike).
     assert val["start"] == WINDOWS["val3"][0] and sorted(val["exprs"]) == sorted([GOOD, CHURN])
@@ -1267,3 +1278,34 @@ def test_holdout_lift_check_fails_when_no_random_expression_evaluates(env: dict,
     assert row["holdout_ic"] > 0.1 and row["ic_lift_vs_random"] == 0.0
     assert row["failed_checks"] == ["random_lift"] and report["status"] == "failed"
     assert json.loads((env["tmp"] / "holdout_validation.json").read_text())["n_random_valid"] == 0
+
+
+def test_search_rounds_and_near_miss_repair_never_see_val3(env: dict, market: dict) -> None:
+    """Two rounds plus a near-miss repair: every file the agent or FactorMemory gets ends at the search cut."""
+    import re
+
+    cfg = _cfg(market, rounds=2, stop_before_holdout=True)
+    workflow.run_agentic_factor_workflow(cfg, tag="unit", resume=False)
+
+    cut = holdout_audit.search_cut(cfg)
+    it = env["state"] / "iterations"
+    texts = {p: p.read_text() for p in [*it.glob("loop_*/context/prepare.json"), *it.glob("loop_*/prompt.md"),
+                                        *it.glob("loop_*/repair/refinement_prompt.md")]}
+    assert any("refinement_prompt" in str(p) for p in texts) and len([p for p in texts if "prompt.md" == p.name]) == 2
+    for path, text in texts.items():
+        for day in re.findall(r"20\d\d-\d\d-\d\d(?:[ T]\d\d:\d\d(?::\d\d)?)?", text):
+            assert pd.Timestamp(day, tz="UTC") <= cut, (path, day)
+    for ctx in it.glob("loop_*/context/prepare.json"):
+        data = json.loads(ctx.read_text())
+        assert pd.Timestamp(data["panel_max_date"], tz="UTC") < cut and data["search_cut"] == str(cut)
+    # The pool and the cards carry search-view metrics: the same numbers as the agent's own loop evaluation.
+    search = {r["expression"]: r for p in it.glob("loop_*/evaluation.json")
+              for r in json.loads(p.read_text())["candidates"] if r["status"] == "accepted"}
+    memory = _memory(env)
+    for card in memory["factor_cards"]:
+        assert pd.Timestamp(card["search_cut"]) <= holdout_audit.pre_holdout_cut(cfg)
+        if card["expression"] in search:
+            assert card["metrics"]["oos_ic"] == pytest.approx(search[card["expression"]]["probe"]["oos_ic"])
+    for card in memory["failure_cards"]:
+        assert pd.Timestamp(card["search_cut"]) <= cut
+    assert json.loads((env["state"] / "workflow" / "val3_filter.json").read_text())["n_survivors"] >= 1

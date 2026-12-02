@@ -27,6 +27,7 @@ from .paths import (BINANCE_FUTURES_DIR, BYBIT_FUTURES_DIR, KUCOIN_DIR, OKX_FUTU
                     DEFAULT_LABEL_PERIOD, LAB_STATE,
                     TIMEFRAME_LABEL_BARS, feather_for_pair, resolve_feature_file, resolve_pairs)
 from . import fitness as F
+from . import tensor_factor
 from .cache import CACHE_VERSION, DEFAULT_CACHE_DIR, file_fingerprint, get_cache, panel_fingerprint, stable_hash
 from .purification import DEFAULT_EXPOSURE_GROUPS, apply_purification
 from .timeframes import (
@@ -515,8 +516,9 @@ def _eval_legacy(big: pd.DataFrame, expr: str, cfg: MiningConfig,
         return _eval_legacy_purified(big, expr, cfg, return_oos_series)
     ics_tr, ics_oo = [], []
     oos_chunks: List[np.ndarray] = []
-    for _, _, sub in _iter_pair_frames(big):
-        series = safe_eval_expression(expr, sub)
+    whole = tensor_factor.factor_values(big, expr) if tensor_factor.is_tensor(expr) else None  # (T, N): once
+    for _, indexer, sub in _iter_pair_frames(big):
+        series = safe_eval_expression(expr, sub) if whole is None else whole.iloc[indexer]
         m_tr = ((sub["date"] >= pd.Timestamp(cfg.train[0], tz="UTC"))
                 & (sub["date"] < pd.Timestamp(cfg.train[1], tz="UTC")))
         m_oo = ((sub["date"] >= pd.Timestamp(cfg.oos[0], tz="UTC"))
@@ -547,21 +549,37 @@ def _eval_composite_purified(big: pd.DataFrame, expr: str, cfg: MiningConfig,
     raw_m = _eval_composite_series(big, versions["raw"], cfg, return_oos_series=False)
     clean_m = _eval_composite_series(big, versions["clean"], cfg, return_oos_series=False)
     neutral_m = _eval_composite_series(big, versions["neutralized"], cfg, return_oos_series=return_oos_series)
+    out = merge_composite_versions(big, cfg, raw_m, clean_m, neutral_m, versions["diagnostics"])
+    if "eval_mode" not in out:  # early insufficient result, returned as before without cache keys
+        return out
+    mode = _effective_purify_mode(cfg)
+    if return_oos_series and "oos_series" not in out:
+        selected_series = versions["selected"] if mode != "clean" else versions["clean"]
+        selected_m = _eval_composite_series(big, selected_series, cfg, return_oos_series=True)
+        if "oos_series" in selected_m:
+            out["oos_series"] = selected_m["oos_series"]
+    out["factor_cache_key"] = str(versions.get("cache_key", ""))
+    out["factor_cache_hit"] = bool(versions.get("cache_hit", False))
+    return out
 
+
+def merge_composite_versions(big: pd.DataFrame, cfg: MiningConfig, raw_m: Dict, clean_m: Dict,
+                             neutral_m: Dict, diagnostics: Dict) -> Dict:
+    """Combine raw/clean/neutralized composite metrics into the purified result (shared with tensor_kernel)."""
     mode = _effective_purify_mode(cfg)
     if _pure_residual_enabled(cfg):
-        out = _merge_purification_metrics(neutral_m, raw_m, clean_m, neutral_m, versions["diagnostics"], "neutralized")
+        out = _merge_purification_metrics(neutral_m, raw_m, clean_m, neutral_m, diagnostics, "neutralized")
         out["eval_mode"] = "composite"
         out = _apply_pure_residual_objective(out, cfg)
     elif mode == "blend":
         if clean_m.get("status") != "ok" and neutral_m.get("status") != "ok":
             return {"status": "insufficient"}
-        out = _blend_selected_metrics(raw_m, clean_m, neutral_m, versions["diagnostics"])
+        out = _blend_selected_metrics(raw_m, clean_m, neutral_m, diagnostics)
     else:
         selected = neutral_m if mode == "neutralized" else clean_m
         if selected.get("status") != "ok":
             return selected
-        out = _merge_purification_metrics(selected, raw_m, clean_m, neutral_m, versions["diagnostics"], mode)
+        out = _merge_purification_metrics(selected, raw_m, clean_m, neutral_m, diagnostics, mode)
 
     if not _pure_residual_enabled(cfg):
         out["eval_mode"] = "composite"
@@ -571,13 +589,6 @@ def _eval_composite_purified(big: pd.DataFrame, expr: str, cfg: MiningConfig,
             and int(out.get("sign_agree", 0) or 0) >= _effective_purify_sign_gate(big, cfg)
             and float(out.get("fitness", out.get("combined", 0.0)) or 0.0) > 0.0
         )
-    if return_oos_series and "oos_series" not in out:
-        selected_series = versions["selected"] if mode != "clean" else versions["clean"]
-        selected_m = _eval_composite_series(big, selected_series, cfg, return_oos_series=True)
-        if "oos_series" in selected_m:
-            out["oos_series"] = selected_m["oos_series"]
-    out["factor_cache_key"] = str(versions.get("cache_key", ""))
-    out["factor_cache_hit"] = bool(versions.get("cache_hit", False))
     return out
 
 
@@ -604,10 +615,11 @@ def _eval_composite(big: pd.DataFrame, expr: str, cfg: MiningConfig,
     ts_val   = pd.Timestamp(cfg.val3[0],   tz="UTC")
     te_val   = pd.Timestamp(cfg.val3[1],   tz="UTC")
 
-    for pair, _, sub in _iter_pair_frames(big):
+    whole = tensor_factor.factor_values(big, expr) if tensor_factor.is_tensor(expr) else None  # (T, N): once
+    for pair, indexer, sub in _iter_pair_frames(big):
         if len(sub) < 500:
             continue
-        series = safe_eval_expression(expr, sub)
+        series = safe_eval_expression(expr, sub) if whole is None else whole.iloc[indexer]
         s_arr = np.asarray(series, dtype=np.float64)
         fwd = np.asarray(sub["__fwd_ret__"].values, dtype=np.float64)
         dates = sub["date"].values
@@ -724,6 +736,8 @@ _DSL_FUNCTION_NAMES = {
 
 
 def _expression_feature_names(expr: str) -> set[str]:
+    if tensor_factor.is_tensor(expr):
+        return tensor_factor.referenced_columns(expr)
     try:
         tree = ast.parse(str(expr or "").strip(), mode="eval")
     except SyntaxError:
