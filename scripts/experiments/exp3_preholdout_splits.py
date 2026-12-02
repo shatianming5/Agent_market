@@ -388,30 +388,24 @@ def analyze() -> None:
 
 def audit() -> None:
     """Read-only hygiene audit of historic factor artifacts on the pre-holdout panel (raw vs neutralized IC flip)."""
-    from agent_market.factor_lab import agent_probe, mining
+    from agent_market.factor_lab import agent_probe
     from agent_market.factor_lab.tensor_kernel import TensorKernel
 
-    panel, cfg = preholdout_panel.load()
-    kernel = TensorKernel.build(panel, cfg)
-    raw, _, _ = tf.panel_to_raw(panel)
-    out = {}
+    panel, _ = preholdout_panel.load()
+    cfg = preholdout_panel.config()
+    kernel = TensorKernel.load(panel, cfg, preholdout_panel.RUN / "workflow" / "tensor_kernel_cache")
+    z = np.load(OUT / "values.npz")
+    meta = json.loads((OUT / "candidates.json").read_text())
+    idxs = [i for i, c in enumerate(meta) if c["src"] in {"arm3", "opus16", "tensor_proto", "claude16"}]
+    evs = dict(zip(idxs, kernel.score([z[f"f{i}"] for i in idxs], [meta[i]["expr"] for i in idxs])))
     raw_tp = json.loads((OPUS / "tensor_proto_opus_20261130/workflow/frozen_selection.json").read_text())["selected"]
     tp_default_rejected = sum(agent_probe.lookahead_detail(r["expression"]) is not None for r in raw_tp)
+    out = {}
     for src in ("arm3", "opus16", "tensor_proto", "claude16"):
-        rows = [c for c in candidates() if c["src"] == src]
-        lookahead, flips = 0, []
-        for c in rows:
-            if agent_probe.lookahead_detail(c["expr"]) is not None:
-                lookahead += 1
-            if tf.is_tensor(c["expr"]):
-                spec = tf.tensor_record(c["expr"])
-                mat = tf.compile_function(spec["source"], spec["function"])(raw, tf.OPS, **spec["params"])
-                ev = kernel.score_many([mat])[0]
-            else:
-                ev = mining.eval_ic(panel, c["expr"], cfg)
-            if agent_probe.ic_sign_flip(ev.get("raw_ic"), ev.get("neutralized_ic")):
-                flips.append(c["name"])
-        entry = {"n": len(rows), "lookahead": lookahead, "ic_sign_flip": len(flips), "flip_names": flips}
+        src_ids = [i for i in idxs if meta[i]["src"] == src]
+        lookahead = sum(agent_probe.lookahead_detail(meta[i]["expr"]) is not None for i in src_ids)
+        flips = [meta[i]["name"] for i in src_ids if agent_probe.ic_sign_flip(evs[i].get("raw_ic"), evs[i].get("neutralized_ic"))]
+        entry = {"n": len(src_ids), "lookahead": lookahead, "ic_sign_flip": len(flips), "flip_names": flips}
         if src == "tensor_proto":
             entry["rejected_with_default_args_before_move"] = tp_default_rejected
         out[src] = entry
