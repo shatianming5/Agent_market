@@ -29,20 +29,25 @@ def _dir(cfg: MiningConfig) -> Path:
 
 def _cut(cfg: MiningConfig, *, writing: bool) -> str:
     # names carry whole seconds: a writer rounds its cut up and a reader down, so a cut inside a second is never
-    # read by a run that ends earlier in that second (such a run does not read its own cut's versions back)
+    # read by a run that ends earlier in that second (such a run does not read its own cut's versions back, so its
+    # resumed loops can save a page twice)
     cut = holdout_audit.pre_holdout_cut(cfg)
     return (cut.ceil("s") if writing else cut.floor("s")).strftime(STAMP)
 
 
+def _readable(cfg: MiningConfig) -> list:
+    """The saved versions this run may open, oldest first: same timeframe, cut at or before this run's."""
+    cut = _cut(cfg, writing=False)
+    return sorted(p for p in _dir(cfg).glob("*.md") if (m := _VERSION.fullmatch(p.name)) and m.group(1) <= cut)
+
+
 def latest(cfg: MiningConfig) -> str:
-    """Text of the last saved version this run may read: same timeframe, cut at or before this run's."""
+    """Text of the last saved version this run may read."""
     # shortcut: versions form one line ordered by (cut, save time), so lessons an earlier-cut run saves after a
     # later-cut run has saved are not merged into later-cut pages, upgrade when runs with different cuts interleave
     # regularly
-    cut = _cut(cfg, writing=False)
-    names = sorted(p.name for p in _dir(cfg).glob("*.md")
-                   if (m := _VERSION.fullmatch(p.name)) and m.group(1) <= cut)
-    return read_page(_dir(cfg) / names[-1]) if names else ""
+    versions = _readable(cfg)
+    return read_page(versions[-1]) if versions else ""
 
 
 def read_page(path: Path) -> str:
@@ -67,12 +72,13 @@ def file_page(path: Path, seed_text: str, cfg: MiningConfig, *, tag: str, loop: 
     """Save the loop's page as a new version when the agent changed it; returns the version's path.
 
     ``resumed``: the agent's turn was not run again, and ``seed_text`` was worked out again, so it need not be the
-    page that agent got. A page whose text the store already holds (this loop filed it, or the agent left its seed
-    as it was) is then not saved: saved again it would sort above versions other runs have saved since."""
+    page that agent got. A page whose text a version this run may read already holds (this loop filed it, or the
+    agent left its seed as it was) is then not saved: saved again it would sort above versions other runs have
+    saved since."""
     text = read_page(path)
     if not text or text.strip() == seed_text.strip():
         return None
-    if resumed and any(read_page(p) == text for p in _dir(cfg).glob("*.md")):
+    if resumed and any(read_page(p) == text for p in _readable(cfg)):
         return None
     safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", tag)[:64]  # the whole name has to fit a 255-byte file name
     out = (_dir(cfg) / f"{_cut(cfg, writing=True)}__{time.strftime(STAMP, time.gmtime())}__{safe_tag}"
