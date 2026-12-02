@@ -51,14 +51,30 @@ def is_tensor(expr: Any) -> bool:
     return isinstance(expr, str) and expr.startswith(TENSOR_PREFIX)
 
 
+_PARAM_TYPES = (bool, int, float, str, type(None))
+
+
+def check_params(params: Any) -> Dict[str, Any]:
+    """Params must be a flat dict of scalars: a list or dict value is one object shared by the prefix-gate runs
+    and the full-panel run, so a function could carry state from one run to the next through it."""
+    if not isinstance(params, Mapping):
+        raise UnsafeCode("params must be a dict")
+    for key, value in params.items():
+        if not isinstance(key, str) or not isinstance(value, _PARAM_TYPES):
+            raise UnsafeCode(f"param {key!r} must be bool, int, float, str or None, got {type(value).__name__}")
+    return dict(params)
+
+
 def encode(source: str, function: str, params: Mapping[str, Any]) -> str:
-    payload = {"function": str(function), "params": dict(params), "source": str(source)}
+    payload = {"function": str(function), "params": check_params(params), "source": str(source)}
     return TENSOR_PREFIX + json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
 def tensor_record(expr: str) -> Dict[str, Any]:
     """Export form of a tensor factor: ``kind`` plus function name, params and source."""
-    return {"kind": "tensor", **json.loads(expr[len(TENSOR_PREFIX):])}
+    spec = json.loads(expr[len(TENSOR_PREFIX):])
+    spec["params"] = check_params(spec.get("params") or {})
+    return {"kind": "tensor", **spec}
 
 
 def factor_expression(factor: Any) -> str:
@@ -90,7 +106,7 @@ def factor_values(panel: pd.DataFrame, factor: Any) -> pd.Series:
     """
     expr = factor_expression(factor)
     if is_tensor(expr):
-        spec = json.loads(expr[len(TENSOR_PREFIX):])
+        spec = tensor_record(expr)
         fn = compile_function(spec["source"], spec["function"])
         raw, t_codes, p_codes = panel_to_raw(panel)
         values = np.asarray(fn(raw, OPS, **spec["params"]), dtype=np.float64)
@@ -108,38 +124,146 @@ def factor_values(panel: pd.DataFrame, factor: Any) -> pd.Series:
 
 LOOKBACK_PROBE_ROWS = 4000
 LOOKBACK_PROBE_CUT = 1000  # W(f) is measured up to LOOKBACK_PROBE_ROWS - LOOKBACK_PROBE_CUT bars
+LOOKBACK_PROBE_PAIRS = 16  # enough pairs that cross-sectional z-scores reach the thresholds real panels do
 LOOKBACK_TOL = 1e-9  # relative and absolute
+IIR_TAIL = 1e-12  # an ewm / event_ewm counts the bars until the weight left on older history is below this
+STATIC_PROBE_ROWS = 64
 
 
 def _probe_raw(columns: set[str], seed: int, positive: bool) -> Mapping[str, Any]:
-    """Fixed synthetic (T, N) panel: OHLCV as random walks, other columns heavy-tailed signed noise
-    (``positive``: every column a positive random walk instead)."""
+    """Fixed synthetic (T, N) panel: OHLCV as random walks, other columns heavy-tailed signed noise on scales from
+    1e-6 to 1e9 (``positive``: every column a positive random walk instead)."""
     rng = np.random.default_rng(seed)
-    shape = (LOOKBACK_PROBE_ROWS, 4)
+    shape = (LOOKBACK_PROBE_ROWS, LOOKBACK_PROBE_PAIRS)
     walk = lambda: 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.02, shape), axis=0))  # noqa: E731
     raw: Dict[str, Any] = {}
     for col in sorted(columns | {"open", "high", "low", "close", "volume"}):
-        raw[col] = _frozen(walk() if positive or col in {"open", "high", "low", "close", "volume"}
-                           else rng.standard_t(3, shape))
-    raw["pairs"] = ("BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT", "XRP/USDT:USDT")
+        if positive or col in {"open", "high", "low", "close", "volume"}:
+            raw[col] = _frozen(walk())
+        else:
+            raw[col] = _frozen(rng.standard_t(2, shape) * 10.0 ** rng.uniform(-6.0, 9.0, (1, shape[1])))
+    raw["pairs"] = ("BTC/USDT:USDT", "ETH/USDT:USDT", *(f"P{i}/USDT:USDT" for i in range(2, shape[1])))
     raw["btc_idx"], raw["eth_idx"] = 0, 1
     raw["dates"] = tuple(pd.date_range("2020-01-01", periods=LOOKBACK_PROBE_ROWS, freq="4h", tz="UTC"))
     return types.MappingProxyType(raw)
+
+
+def _iir_bars(per_bar_decay: float) -> int:
+    """Bars until ``per_bar_decay ** k`` falls below IIR_TAIL."""
+    return int(np.ceil(np.log(IIR_TAIL) / np.log(per_bar_decay))) if 0.0 < per_bar_decay < 1.0 else 0
+
+
+class _Lagged(np.ndarray):
+    """An array that carries ``lb``, a bound on the bars of history behind its values, through numpy calls."""
+
+    lb = 0
+
+    def __array_finalize__(self, obj: Any) -> None:
+        self.lb = getattr(obj, "lb", 0)
+
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        lb = _lb((inputs, kwargs))
+        return _tag(getattr(ufunc, method)(*_plain(inputs), **_plain(kwargs)), lb)
+
+    def __array_function__(self, func, types_, args, kwargs):
+        lb = _lb((args, kwargs))
+        return _tag(func(*_plain(args), **_plain(kwargs)), lb)
+
+
+def _lb(x: Any) -> int:
+    if isinstance(x, _Lagged):
+        return int(x.lb)
+    if isinstance(x, (list, tuple)):
+        return max((_lb(v) for v in x), default=0)
+    if isinstance(x, Mapping):
+        return max((_lb(v) for v in x.values()), default=0)
+    return 0
+
+
+def _plain(x: Any) -> Any:
+    if isinstance(x, _Lagged):
+        return x.view(np.ndarray)
+    if isinstance(x, tuple):
+        return tuple(_plain(v) for v in x)
+    if isinstance(x, list):
+        return [_plain(v) for v in x]
+    if isinstance(x, dict):
+        return {k: _plain(v) for k, v in x.items()}
+    return x
+
+
+def _tag(x: Any, lb: int) -> Any:
+    if isinstance(x, np.ndarray) and x.ndim > 0:
+        out = x.view(_Lagged)
+        out.lb = int(lb)
+        return out
+    if isinstance(x, tuple):
+        return tuple(_tag(v, lb) for v in x)
+    return x
+
+
+def _static_ops() -> types.SimpleNamespace:
+    """OPS whose results carry ``lb`` = the inputs' ``lb`` plus the op's own window (an ewm's IIR tail included)."""
+    import inspect
+
+    window = lambda a: int(a["w"]) - 1  # noqa: E731
+    lag = lambda a: int(a["n"])  # noqa: E731
+    extra = {
+        **dict.fromkeys(("roll_mean", "roll_std", "roll_sum", "roll_max", "roll_min", "decay_linear", "ts_z",
+                         "robust_z"), window),
+        "shift": lag, "diff": lag, "pct_change": lag,
+        "ewm": lambda a: _iir_bars(1.0 - 2.0 / (float(a["span"]) + 1.0)),
+        "event_ewm": lambda a: _iir_bars(0.5 ** (1.0 / float(a["halflife"]))),
+        "btc_lead_resid": lambda a: int(a["w"]) - 1 + int(a["lag"]),
+    }
+
+    def wrap(name: str, fn: Callable) -> Callable:
+        sig = inspect.signature(fn)
+
+        def run(*args, **kwargs):
+            bound = sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            own = extra.get(name, lambda a: 0)({k: _plain(v) for k, v in bound.arguments.items()})
+            return _tag(fn(*_plain(args), **_plain(kwargs)), _lb(bound.arguments) + max(0, own))
+
+        return run
+
+    return types.SimpleNamespace(**{name: wrap(name, fn) for name, fn in vars(OPS).items()})
+
+
+def static_lookback_bars(expr: str) -> Optional[int]:
+    """W(f) bound from the ops it calls: nested windows add up, an ewm counts its IIR tail to IIR_TAIL. None when
+    the function cannot run on the small probe. Blind to history read by hand (slicing, Python loops):
+    :func:`lookback_bars` adds the measured W for those."""
+    spec = tensor_record(expr)
+    raw = _probe_raw(referenced_columns(expr), TAMPER_SEED, False)
+    tagged = {k: (_tag(np.asarray(v[:STATIC_PROBE_ROWS]), 0) if isinstance(v, np.ndarray) else v)
+              for k, v in raw.items()}
+    tagged["dates"] = raw["dates"][:STATIC_PROBE_ROWS]
+    try:
+        with warnings.catch_warnings(), np.errstate(all="ignore"):
+            warnings.simplefilter("ignore", RuntimeWarning)
+            out = compile_function(spec["source"], spec["function"])(
+                types.MappingProxyType(tagged), _static_ops(), **spec["params"])
+    except Exception:  # noqa: BLE001 - agent code may raise anything; the measured W still applies
+        return None
+    return _lb(out)
 
 
 def lookback_bars(expr: str) -> int:
     """W(f): bars of history a tensor factor reads before the bar it scores, so that evaluating it on
     ``[t0 - W, T]`` gives the same values from ``t0`` on as evaluating it on the full history.
 
-    Deterministic: ``f`` runs on two fixed synthetic panels and on the same panels without their first
-    ``LOOKBACK_PROBE_CUT`` rows; W is the number of rows after the cut where the two still differ (relative
-    and absolute tolerance 1e-9, or a different NaN mask). Memory that never dies out (cumsum, state since
-    the first row) returns the probe length, ``LOOKBACK_PROBE_ROWS - LOOKBACK_PROBE_CUT``.
+    The larger of :func:`static_lookback_bars` (op windows and IIR tails, summed through nesting) and a measured
+    W: ``f`` runs on two fixed synthetic 16-pair panels and on the same panels without their first
+    ``LOOKBACK_PROBE_CUT`` rows; the measured W is the number of rows after the cut where the two still differ
+    (relative and absolute tolerance 1e-9, or a different NaN mask). Memory that never dies out (cumsum, state
+    since the first row) returns the probe length, ``LOOKBACK_PROBE_ROWS - LOOKBACK_PROBE_CUT``.
     """
-    # shortcut: measured on synthetic data, so memory that only shows on real values (an event filter the
-    # synthetic noise trips far more often than real data) can be underestimated; the truncation test on the
-    # real pre-holdout panel (tests + experiments) is the check, upgrade to a per-panel measurement if it fails
-    spec = json.loads(expr[len(TENSOR_PREFIX):])
+    # shortcut: the measured part runs on synthetic data, so history read by hand that only shows on real values
+    # can be underestimated; the truncation check on the real pre-holdout panel (exp3 `lookback_check`) is the
+    # test, upgrade to a per-panel measurement if it fails
+    spec = tensor_record(expr)
     cols = referenced_columns(expr)
     worst = 0
     for seed, positive in ((TAMPER_SEED, False), (TAMPER_SEED + 1, True)):
@@ -153,7 +277,7 @@ def lookback_bars(expr: str) -> int:
         differs = ~np.isclose(full, cut, rtol=LOOKBACK_TOL, atol=LOOKBACK_TOL, equal_nan=True).all(axis=1)
         if differs.any():
             worst = max(worst, int(np.flatnonzero(differs)[-1]) + 1)
-    return worst
+    return max(worst, static_lookback_bars(expr) or 0)
 
 
 def panel_to_raw(panel: pd.DataFrame) -> Tuple[Mapping[str, Any], np.ndarray, np.ndarray]:
@@ -499,6 +623,7 @@ def load_candidates(path: str | Path) -> List[Dict[str, Any]]:
         for j, params in enumerate(grid):
             if not isinstance(params, dict):
                 raise ValueError(f"{path}: CANDIDATES[{i}] params must be a dict or a list of dicts")
+            check_params(params)
             rows.append({
                 "name": name if len(grid) == 1 else f"{name}_{j}",
                 "family": str(info.get("family") or ""), "hypothesis": str(info.get("hypothesis") or ""),
@@ -607,6 +732,7 @@ def run_variant(source: str, function: str, params: Mapping[str, Any], raw: Mapp
     """
     shape = (len(raw["dates"]), len(raw["pairs"]))
     try:
+        params = check_params(params)
         compile_function(source, function)
     except (UnsafeCode, SyntaxError) as exc:
         return None, ["unsafe_code"], str(exc)[:240]

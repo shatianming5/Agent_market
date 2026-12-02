@@ -1,8 +1,10 @@
 """Experiment 1: one-shot batch probe vs a resident Unix-socket probe daemon (prototype lives only here).
 
-Runs on the saved real pre-holdout panel (rows strictly before the pre-holdout cut) with 100 tensor
-variants (10 functions x 10 windows) and writes raw numbers to artifacts/tensor_proto/exp1_probe_bench.json.
+Runs on the fresh real pre-holdout panel (``preholdout_panel.py``: rows <= 2026-06-12 20:00 UTC, scored on the
+TRAIN3-only search view like the agent's probe) with 100 tensor variants (10 functions x 10 windows) and writes raw
+numbers to artifacts/tensor_proto/exp1_probe_bench.json.
 
+    PYTHONPATH=src python scripts/experiments/preholdout_panel.py   # once
     PYTHONPATH=src python scripts/experiments/exp1_probe_bench.py [--runs 5]
 
 (a) one-shot: ``python -m agent_market.factor_lab.agent_probe --context ... --tensor-file ...`` per batch
@@ -23,10 +25,11 @@ import tempfile
 import time
 from pathlib import Path
 
+import preholdout_panel
+
 REPO = Path(__file__).resolve().parents[2]
-WORKFLOW = REPO / "artifacts/factor_lab/mining/opus16_4h_2yr_20261130/workflow"  # read-only saved run
 OUT_DIR = REPO / "artifacts/tensor_proto"
-EXP_DIR = OUT_DIR / "exp1"
+EXP_DIR = preholdout_panel.RUN / "iterations" / "loop_0001"  # the probe CLI serves only a run's own loop dirs
 
 # 10 functions x 10 windows; every column has >= 0.9 coverage on the saved panel, so all variants reach the kernel.
 TEMPLATES = [
@@ -65,13 +68,15 @@ def candidates_source(bodies: dict[str, str], windows: list[int] | None) -> str:
 
 def write_inputs(cold_cache: bool) -> tuple[Path, Path, Path]:
     EXP_DIR.mkdir(parents=True, exist_ok=True)
-    saved = json.loads((WORKFLOW / "prepare.json").read_text(encoding="utf-8"))
+    _, saved = preholdout_panel.load()
     cache = EXP_DIR / "kernel_cache"
     if cold_cache and cache.exists():
         for f in cache.iterdir():
             f.unlink()
-    ctx = {**saved, "pool": [], "kernel_cache_dir": str(cache)}
-    ctx_path = EXP_DIR / "prepare.json"
+    ctx = {k: saved[k] for k in ("panel_path", "panel_max_date", "allowed_columns", "feature_stats")}
+    ctx.update(pool=[], kernel_cache_dir=str(cache))
+    ctx_path = EXP_DIR / "context" / "prepare.json"
+    ctx_path.parent.mkdir(parents=True, exist_ok=True)
     ctx_path.write_text(json.dumps(ctx, default=str), encoding="utf-8")
     batch = EXP_DIR / "candidates.py"
     batch.write_text(candidates_source(dict(TEMPLATES), WINDOWS), encoding="utf-8")
@@ -87,7 +92,7 @@ def _env() -> dict:
 def one_shot(ctx_path: Path, cand: Path) -> tuple[float, dict]:
     tic = time.perf_counter()
     proc = subprocess.run([sys.executable, "-m", "agent_market.factor_lab.agent_probe", "--context", str(ctx_path),
-                           "--tensor-file", str(cand)], capture_output=True, text=True, env=_env())
+                           "--tensor-file", str(cand)], capture_output=True, text=True, env=_env(), cwd=EXP_DIR)
     wall = time.perf_counter() - tic
     payload = json.loads(proc.stdout) if proc.stdout.strip() else {"returncode": proc.returncode, "stderr": proc.stderr[-400:]}
     return wall, payload
@@ -99,7 +104,11 @@ def serve(ctx_path: str, sock_path: str) -> None:
     from agent_market.factor_lab import tensor_factor
     from agent_market.factor_lab.agent_probe import TENSOR_TABLE_KEYS, Prober
 
-    prober = Prober(json.loads(Path(ctx_path).read_text(encoding="utf-8")))
+    from agent_market.factor_lab.agent_probe import config_from_dict, search_view
+
+    panel, saved = preholdout_panel.load()
+    panel, cfg = search_view(panel, config_from_dict(saved["config"]))  # what the CLI scores on
+    prober = Prober(json.loads(Path(ctx_path).read_text(encoding="utf-8")), panel=panel, cfg=cfg)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(sock_path)
     srv.listen(1)
@@ -153,7 +162,7 @@ def main() -> int:
         return 0
 
     ctx_path, batch, bad = write_inputs(cold_cache=True)
-    out: dict = {"panel": str(WORKFLOW / "pre_holdout_panel.feather"), "variants": 100, "runs": args.runs}
+    out: dict = {"panel": str(preholdout_panel.PANEL), "variants": 100, "runs": args.runs}
 
     # (a) one-shot: first run builds and saves the kernel cache (cold), the rest load it (warm).
     cold_wall, cold_payload = one_shot(ctx_path, batch)

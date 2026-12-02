@@ -22,7 +22,7 @@ import pandas as pd
 
 from agent_market.factor_lab import agent_miner, agent_probe, factor_pnl
 from agent_market.factor_lab.agent_probe import config_from_dict
-from agent_market.factor_lab.mining_state import CandidateRecord, _lean_gate_rank_kwargs
+from agent_market.factor_lab.mining_state import CandidateRecord, _portfolio_gate_rank_kwargs
 from agent_market.factor_lab.rank_portfolio import (
     RISK_PROFILE_AGGRESSIVE, RiskConfig, SelectedFactor, _coerce_utc_timestamp, _warmup_start_for_rank_signals)
 
@@ -84,9 +84,9 @@ def selftest() -> None:
 
 def window_ledger(panel: pd.DataFrame, factors: list[SelectedFactor], cfg, start: str, end: str) -> dict:
     """Same ledger as ``factor_pnl.mining_window_dollars``, for an explicit factor list (weights kept as given)."""
-    kwargs = {k: v for k, v in _lean_gate_rank_kwargs(cfg).items() if k != "recompute_corr"}
+    kwargs = {k: v for k, v in _portfolio_gate_rank_kwargs(cfg).items() if k != "recompute_corr"}
     risk_cfg = RiskConfig.from_profile(RISK_PROFILE_AGGRESSIVE, timeframe=cfg.timeframe, **kwargs)
-    load_start, _ = _warmup_start_for_rank_signals(str(start), risk_cfg)
+    load_start, _ = _warmup_start_for_rank_signals(str(start), risk_cfg, [f.expression for f in factors])
     dates = pd.to_datetime(panel["date"], utc=True)
     sub = panel.loc[(dates >= _coerce_utc_timestamp(load_start)) & (dates < _coerce_utc_timestamp(end))]
     venue = sub[["date", "__pair__", "open", "high", "low", "close", "volume"]]

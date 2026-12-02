@@ -1,20 +1,22 @@
 """Five-stage agentic factor-mining workflow (default for ``factor_lab.py mine``).
 
-1. prepare   - lane/window checks, agent resolution, pre-holdout panel (REAL_TEST3 cut off).
+1. prepare   - lane/window checks, agent resolution, pre-holdout panel (REAL_TEST3 cut off) and its search
+               view (``agent_probe.search_view``: rows before val3[0] minus the embargo, TRAIN3 only).
 2. generate  - per loop, an external agent reads prepare.json/prompt.md, probes, writes candidates.json.
-3. evaluate  - candidates are re-probed in-process (agent claims are ignored); near-misses get one
-               directed repair; rejections become FactorMemory failure cards for the next loop.
-4. holdout   - diverse export (TRAIN3 + VAL3 only), then VAL3 dollar-ledger pruning of fee_vampire / loser
-               factors on the pre-holdout panel, freezes ``selected``; the whole selection then passes
+3. evaluate  - candidates are re-probed in-process on the search view (agent claims are ignored); near-misses get
+               one directed repair; rejections become FactorMemory failure cards for the next loop.
+4. holdout   - one in-process VAL3 look: survivors re-scored on TRAIN3 + VAL3 must pass the same gates with the
+               same IC sign on both; diverse export and VAL3 dollar-ledger pruning of fee_vampire / loser
+               factors freeze ``selected``; the whole selection then passes
                or fails the REAL_TEST3 factor audit and portfolio gate (FMZ backtest). A REAL_TEST3
                dollar bill (holdout_factor_pnl) is exported for reading only.
 5. publish   - only when every gate passes, all of ``selected``: freqai_expressions_<tag>.json and
                FactorHub. Otherwise run-local diagnostics, status gate_failed, RuntimeError.
 
-FactorMemory only ever receives search-period (TRAIN3 + VAL3) information: Stage 3 failure cards, and the
-factor cards of the frozen ``selected``, written before REAL_TEST3 is read and the same whether the
-holdout then passes or fails. The knowledge page (``knowledge``) is filed in Stage 3 and holds only what the agent
-wrote there.
+FactorMemory only ever receives search-period (TRAIN3) numbers: Stage 3 failure cards, and the factor cards of
+the frozen ``selected`` (dated at the pre-holdout cut, since being selected is a VAL3 outcome), written before
+REAL_TEST3 is read and the same whether the holdout then passes or fails. The knowledge page (``knowledge``) is
+filed in Stage 3 and holds only what the agent wrote there.
 """
 from __future__ import annotations
 
@@ -89,20 +91,22 @@ def _failure_card(tag: str, cfg: MiningConfig, pairs: Sequence[str], *, expressi
                                 if k in metrics}},
         "repair_recipe": dict(metrics.get("repair_hints") or agent_probe.repair_hints(reasons, metrics)),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "search_cut": str(holdout_audit.pre_holdout_cut(cfg)),  # the run saw no data from this instant on
+        "search_cut": str(holdout_audit.search_cut(cfg)),  # the search saw no data from this instant on
     }
 
 
-def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig, panel, prepared: Dict[str, Any],
-              pairs: Sequence[str], survivors: List[CandidateRecord], evaluated: set, store: FactorMemoryStore,
-              rejection_stats: Mapping[str, int]) -> Counter:
+def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig, search_cfg: MiningConfig, panel,
+              prepared: Dict[str, Any], pairs: Sequence[str], survivors: List[CandidateRecord], evaluated: set,
+              store: FactorMemoryStore, rejection_stats: Mapping[str, int]) -> Counter:
+    """One agent round on the search view (``panel`` and ``search_cfg`` from ``agent_probe.search_view``): every
+    number the agent, the repair prompt, the pool and FactorMemory get from here is TRAIN3-only."""
     ldir = agent_miner.loop_dir(root, loop)
     tensor = cfg.factor_kind == "tensor"
     cpath = ldir / ("candidates.py" if tensor else "candidates.json")
     kpath = ldir / "knowledge.md"
     seed = knowledge.seed(agent_miner.loop_dir(root, loop - 1) / "knowledge.md", cfg)
     ctx = agent_miner.write_context(
-        ldir, tag=tag, loop=loop, cfg=cfg, survivors=survivors,
+        ldir, tag=tag, loop=loop, cfg=search_cfg, survivors=survivors,
         memory=agent_miner.memory_examples(store, cfg), rejection_stats=rejection_stats, knowledge=seed, **prepared,
     )
     resumed = cpath.exists()  # the agent's turn is not run again: keep the page it left
@@ -119,7 +123,7 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
         print(f"[workflow] loop {loop}: hit max_turns before writing valid candidates.json; continuing with 0 candidates",
               flush=True)
         rows = []
-    prober = agent_probe.Prober(ctx, panel=panel, cfg=cfg)
+    prober = agent_probe.Prober(ctx, panel=panel, cfg=search_cfg)
     fresh = [row for row in rows if row["expression"] not in evaluated]
     if tensor:  # one batch: AST + prefix gate per variant, then the kernel; no directed repair (near_miss is False)
         pending = list(zip(fresh, prober.probe_tensor(fresh)))
@@ -146,7 +150,7 @@ def _run_loop(loop: int, *, root: Path, agent: str, tag: str, cfg: MiningConfig,
     failures, report = [], []
     for row, res in pending:
         if res["passes"]:
-            ranks = agent_probe.pool_rank_cache(panel, [res["expression"]], cfg)
+            ranks = agent_probe.pool_rank_cache(panel, [res["expression"]], search_cfg)
             dup = any(abs(mining._rank_corr(r, o)) >= float(cfg.hard_corr_gate)  # noqa: SLF001
                       for r in ranks.values() for o in prober.pool_ranks.values() if len(o) == len(r))
             if not dup:
@@ -251,11 +255,47 @@ def _record_holdout_look(tag: str, cfg: MiningConfig, selected: Sequence[Candida
             "ledger": str(path)}
 
 
+def _sign(x: float) -> int:
+    return (x > 0) - (x < 0)
+
+
+def _val3_filter(survivors: Sequence[CandidateRecord], *, panel, cfg: MiningConfig, prepared: Mapping[str, Any],
+                 wdir: Path) -> List[CandidateRecord]:
+    """Re-score the search survivors once on TRAIN3 + VAL3; keep those that pass the composite gates with the same
+    IC sign on both. The records it returns carry TRAIN3 + VAL3 metrics and stay in this process (and in
+    ``workflow/val3_filter.json``, outside every agent directory)."""
+    if not survivors:
+        return []
+    prober = agent_probe.Prober({"allowed_columns": prepared["allowed_columns"], "pool": [],
+                                 "feature_stats": prepared["feature_stats"]}, panel=panel, cfg=cfg)
+    rows = [{"expression": c.expression, "name": f"survivor_{i}", "hypothesis": c.hypothesis,
+             "orthogonality_claim": c.orthogonality_claim} for i, c in enumerate(survivors)]
+    results = (prober.probe_tensor(rows) if cfg.factor_kind == "tensor"
+               else [prober.probe(r["expression"]) for r in rows])
+    kept, report = [], []
+    for cand, row, res in zip(survivors, rows, results):
+        reasons = list(res.get("rejection_reasons") or [])
+        train_ic, val_ic = float(res.get("train_ic", 0.0) or 0.0), float(res.get("oos_ic", 0.0) or 0.0)
+        if res.get("passes") and _sign(train_ic) * _sign(val_ic) != 1:
+            reasons.append("val3_sign_flip")
+        if res.get("passes") and not reasons:
+            kept.append(_record(row, res, cand.origin, cand.loop_found))
+        report.append({"expression": cand.expression, "kept": bool(res.get("passes")) and not reasons,
+                       "reasons": reasons, "train_ic": train_ic, "val3_ic": val_ic})
+    _write_json(wdir / "val3_filter.json", {"n_survivors": len(survivors), "n_kept": len(kept), "factors": report})
+    print(f"[workflow] VAL3 filter: {len(kept)}/{len(survivors)} survivors kept", flush=True)
+    return kept
+
+
+# Loops and checkpoints written before the search moved to the TRAIN3-only view carry VAL3 numbers.
+SEARCH_VIEW = "train3_only_v1"
+
+
 # What decides which rows the search sees and how they are scored: a resume reuses loops and survivors only
 # when they were produced under the same values. `workflow_mode`: a --legacy-loop checkpoint was scored by another
-# miner, by default on an OOS window that covers REAL_TEST3.
+# miner, by default on an OOS window that covers REAL_TEST3. `factor_kind`: DSL and tensor loops write different candidates.
 RESUME_FIELDS = ("train3", "val3", "val_windows", "real_test3", "embargo_bars", "label_period", "timeframe", "pairs",
-                 "data_venue", "workflow_mode")
+                 "data_venue", "workflow_mode", "factor_kind")
 
 
 def _check_resume(tag: str, root: Path, cfg: MiningConfig) -> None:
@@ -270,6 +310,10 @@ def _check_resume(tag: str, root: Path, cfg: MiningConfig) -> None:
         stored.append(json.loads(prepare.read_text(encoding="utf-8")).get("config") or {} if prepare.exists() else {})
     now = json.loads(json.dumps(asdict(cfg), default=str))
     changed = sorted({k for old in stored for k in RESUME_FIELDS if old.get(k) != now[k]})
+    prepare = root / "workflow" / "prepare.json"
+    if stored and (not prepare.exists()
+                   or json.loads(prepare.read_text(encoding="utf-8")).get("search_view") != SEARCH_VIEW):
+        changed.append("search_view")
     if changed:
         raise ValueError(
             f"cannot resume `{tag}`: its checkpoint or loops in {root} were written with other or unrecorded "
@@ -360,12 +404,16 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     panel_path = agent_probe.run_panel_path(root)
     holdout_audit.pre_holdout_panel(big, cfg).to_feather(panel_path)
     panel = agent_probe.load_panel(panel_path)  # identical bytes to what the agent's probe reads
-    feature_stats = mining._feature_quality_stats(panel, base_cols)  # noqa: SLF001
+    # Search (agent loops, repair, pool, memory, context) sees only this view: rows before val3[0] minus the
+    # embargo, validated on the last third of TRAIN3. VAL3 is scored once, in-process, after the last loop.
+    search_panel, search_cfg = agent_probe.search_view(panel, cfg)
+    feature_stats = mining._feature_quality_stats(search_panel, base_cols)  # noqa: SLF001
     usable = mining._llm_usable_feature_cols(base_cols, feature_stats, cfg)  # noqa: SLF001
     pairs = sorted(str(p) for p in big["__pair__"].unique())
     cut = str(holdout_audit.pre_holdout_cut(cfg))
     prepared = {
-        "panel_path": panel_path, "panel_max_date": str(panel["date"].max()), "cut": cut,
+        "panel_path": panel_path, "panel_max_date": str(search_panel["date"].max()),
+        "cut": str(holdout_audit.search_cut(cfg)),
         "allowed_columns": sorted(set(base_cols) | {"open", "high", "low", "close", "volume"}),
         "feature_stats": feature_stats, "usable_features": usable,
     }
@@ -375,8 +423,11 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     # existed names only the last agent, not every one that wrote loops: also `false`.
     earlier = json.loads((wdir / "prepare.json").read_text(encoding="utf-8")) if (wdir / "prepare.json").exists() else {}
     sandboxed = earlier.get("agent_sandboxed", not earlier)
+    # `config` is the run's own (the probe reads it from here, outside the agent's loop directory); every other
+    # field is the search view's.
     _write_json(wdir / "prepare.json", {"tag": tag, "agent": agent, "agent_sandboxed": sandboxed, "pairs": pairs,
-                                        "rows": int(len(panel)), "config": asdict(cfg), **prepared})
+                                        "rows": int(len(search_panel)), "search_view": SEARCH_VIEW,
+                                        "config": asdict(cfg), **prepared})
     store = FactorMemoryStore(repo_paths.global_factor_memory_path())
 
     # Stages 2-3: agent generation + deterministic re-evaluation, checkpointed per loop.
@@ -398,17 +449,22 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
               f"{len(resume_dropped)} dropped as look-ahead, {len(resume_flipped)} as IC sign flip", flush=True)
     stats: Mapping[str, int] = {}
     for loop in range(start, int(cfg.rounds) + 1):
-        stats = _run_loop(loop, root=root, agent=agent, tag=tag, cfg=cfg, panel=panel,
+        stats = _run_loop(loop, root=root, agent=agent, tag=tag, cfg=cfg, search_cfg=search_cfg, panel=search_panel,
                           prepared=prepared, pairs=pairs, survivors=survivors, evaluated=evaluated,
                           store=store, rejection_stats=stats)
 
-    # Stage 4: diverse selection on the pre-holdout panel, then frozen: REAL_TEST3 results never filter
+    # Stage 4a: the one VAL3 look, in-process. Each search survivor is re-scored on the pre-holdout panel (TRAIN3 +
+    # VAL3) and kept only if it passes the same composite gates there with the same IC sign on TRAIN3 and VAL3.
+    # Nothing from it reaches a prompt, the checkpoint or FactorMemory.
+    validated = _val3_filter(survivors, panel=panel, cfg=cfg, prepared=prepared, wdir=wdir)
+
+    # Stage 4b: diverse selection on VAL3, then frozen: REAL_TEST3 results never filter
     # or reorder `selected`, they only pass or fail it as a whole.
     selected: List[CandidateRecord] = []
-    if survivors:
-        rank_cache = agent_probe.pool_rank_cache(panel, [c.expression for c in survivors], cfg)
+    if validated:
+        rank_cache = agent_probe.pool_rank_cache(panel, [c.expression for c in validated], cfg)
         selected, _ = mining._select_diverse_export(  # noqa: SLF001
-            survivors, rank_cache, n=int(cfg.export_n), corr_gate=float(cfg.export_corr_gate), score_mode="portfolio",
+            validated, rank_cache, n=int(cfg.export_n), corr_gate=float(cfg.export_corr_gate), score_mode="portfolio",
             family_max=mining._family_limit_for_top_n(int(cfg.max_same_family_in_top40), int(cfg.export_n)),  # noqa: SLF001
         )
         holdout_audit.freeze_directions(selected)  # the VAL3 pruning ledger below already trades it
@@ -418,6 +474,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     if cfg.stop_before_holdout:
         _write_json(wdir / "frozen_selection.json", {
             "tag": tag, "stopped_before_holdout": True, "pre_holdout_cut": cut, "n_survivors": len(survivors),
+            "n_val3_passed": len(validated),
             "selected": [asdict(c) for c in selected], "val_pruned": val_pnl.get("pruned", []),
             "val_factor_pnl": _bill(val_pnl),
         })
@@ -430,14 +487,18 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
     look: Dict[str, Any] = {}
     if selected:
         # The frozen selection goes to memory before REAL_TEST3 is read, whatever the holdout then says: a card
-        # that existed only after a pass would carry the REAL_TEST3 verdict into the next run's prompt.
+        # that existed only after a pass would carry the REAL_TEST3 verdict into the next run's prompt. Its metrics
+        # are the search-period (TRAIN3) ones; being selected is a VAL3 outcome, so the card is dated at the
+        # pre-holdout cut and only runs whose search ends after it see it.
+        search_rec = {c.expression: c for c in survivors}
         store.merge_payload({"factor_cards": [
             {"card_id": f"{tag}:{row['name']}", "name": row["name"], "expression": cand.expression,
              "hypothesis": cand.hypothesis, "timeframe": cfg.timeframe, "universe": pairs, "target_col": TARGET_COL,
-             "metrics": {"weighted_score": row["fitness"], "oos_ic": row["oos_ic"],  # TRAIN3 + VAL3 metrics only
+             "metrics": {"weighted_score": row["fitness"], "oos_ic": row["oos_ic"],
                          "neutralized_ic": row["neutralized_ic"], "exposure_r2": row["exposure_r2"]},
              "run_id": tag, "category_tags": list(row["family_tags"]), "search_cut": cut}
-            for cand, row in ((c, mining._candidate_export_row(c, i)) for i, c in enumerate(selected))  # noqa: SLF001
+            for cand, row in ((c, mining._candidate_export_row(search_rec[c.expression], i))  # noqa: SLF001
+                              for i, c in enumerate(selected))
         ]})
         store.save()
         look = _record_holdout_look(tag, cfg, selected, pairs)
@@ -464,7 +525,7 @@ def run_agentic_factor_workflow(cfg: MiningConfig, *, tag: str = "default", resu
         "tag": tag, "agent": agent, "agent_sandboxed": sandboxed,
         "status": "passed" if not failed_gates else "gate_failed",
         "real_test3": list(cfg.real_test3), "pre_holdout_cut": cut, "loops": int(cfg.rounds),
-        "n_survivors": len(survivors), "resume_dropped_lookahead": resume_dropped, "n_selected": len(selected), "n_audit_passed": audit["n_passed"],
+        "n_survivors": len(survivors), "n_val3_passed": len(validated), "resume_dropped_lookahead": resume_dropped, "n_selected": len(selected), "n_audit_passed": audit["n_passed"],
         "resume_dropped_ic_sign_flip": resume_flipped,
         "portfolio_gate_mode": gate["mode"], "portfolio_gate_status": gate["status"],
         "failed_gates": failed_gates, "workflow_dir": str(wdir), "expressions_file": "",

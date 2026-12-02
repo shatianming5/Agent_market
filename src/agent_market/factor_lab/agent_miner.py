@@ -68,7 +68,8 @@ def probe_command(context_path: Path) -> str:
     return f'{PROBE_PREFIX} --context {context_path} --expr="<EXPR>"'
 
 
-# Everything a factor card may show an agent. All of it is TRAIN3 + VAL3: `gate_pass` (written by older runs only
+# Everything a factor card may show an agent. Cards a run may show are dated no later than its search cut
+# (`val3[0]` minus the embargo), so their metrics are search-period ones: `gate_pass` (written by older runs only
 # after REAL_TEST3 passed), `metrics.holdout_ic` and anything else a card carries never selects, orders or
 # appears in a prompt.
 PROMPT_CARD_FIELDS = ("card_id", "name", "expression", "hypothesis", "timeframe", "universe", "category_tags")
@@ -80,13 +81,14 @@ def tensor_probe_command(context_path: Path) -> str:
 
 
 def memory_examples(store: FactorMemoryStore, cfg: MiningConfig) -> Dict[str, List[Dict[str, Any]]]:
-    def score(card: Mapping[str, Any]) -> float:  # TRAIN3 + VAL3 fitness
+    def score(card: Mapping[str, Any]) -> float:  # search-period fitness
         value = (card.get("metrics") or {}).get("weighted_score")
         return float(value) if isinstance(value, (int, float)) else 0.0
 
-    # Only cards from runs whose data ended no later than this run's: another tag's search period can cover this
-    # run's REAL_TEST3. A card without `search_cut` (written before it existed) says nothing, so it is left out.
-    cut = holdout_audit.pre_holdout_cut(cfg)
+    # Only cards dated no later than this run's search cut (`val3[0]` minus the embargo): another tag's search
+    # period can cover this run's VAL3 or REAL_TEST3, and a card that a VAL3 selection wrote is dated at the
+    # pre-holdout cut. A card without `search_cut` (written before it existed) says nothing, so it is left out.
+    cut = holdout_audit.search_cut(cfg)
 
     def before_cut(card: Mapping[str, Any]) -> bool:
         return bool(card.get("search_cut")) and pd.Timestamp(card["search_cut"]) <= cut
@@ -129,7 +131,6 @@ def write_context(
     rejection_stats: Mapping[str, int],
     knowledge: str = "",
 ) -> Dict[str, Any]:
-    from dataclasses import asdict
 
     ctx_path = ldir / "context" / "prepare.json"
     elites = sorted(survivors, key=lambda c: mining._portfolio_key(c, "portfolio"), reverse=True)[:10]  # noqa: SLF001
@@ -141,11 +142,12 @@ def write_context(
         "loop": loop,
         "panel_path": str(panel_path),
         "panel_max_date": panel_max_date,
-        "pre_holdout_cut": cut,
-        "real_test3_start": cfg.real_test3[0],
+        "search_cut": cut,
         "label_period": int(cfg.label_period),
         "embargo_bars": int(cfg.embargo_bars),
-        "config": asdict(cfg),
+        # No run config here: the probe reads it from the prepare stage's file, and VAL3 / REAL_TEST3 dates stay out.
+        "train3": list(cfg.train3),
+        "validation_windows": [list(w) for w in cfg.val_windows],  # inner TRAIN3 windows (the search view)
         "allowed_columns": sorted(allowed_columns),
         "allowed_functions": sorted(allowed_expression_functions() - _PER_PAIR_EXCLUDED_FUNCS),
         "feature_stats": {k: dict(v) for k, v in feature_stats.items()},
@@ -187,8 +189,8 @@ def render_prompt(ctx: Mapping[str, Any], knowledge: str = "") -> str:
     return f"""# Factor mining loop {ctx['loop']} (tag {ctx['tag']})
 
 You are a quantitative researcher. Propose up to {ctx['request_count']} NEW, orthogonal alpha factors.
-Data ends at {ctx['panel_max_date']} (pre-holdout cut {ctx['pre_holdout_cut']}); the holdout window is not available to you.
-Labels are {ctx['label_period']}-bar forward returns. Evaluation is locked to TRAIN3 + VAL3 composite IC with exposure neutralization.
+Data ends at {ctx['panel_max_date']} (search cut {ctx['search_cut']}); the validation window (VAL3) and the holdout are not available to you.
+Labels are {ctx['label_period']}-bar forward returns. Evaluation is locked to TRAIN3 composite IC with exposure neutralization, validated on the last third of TRAIN3.
 
 ## Allowed columns
 open, high, low, close, volume, {feats}
@@ -228,7 +230,7 @@ It prints JSON with passes, rejection_reasons, repair_hints, max_corr_to_pool an
 ## Deliverable
 Write {ctx['candidates_path']} with exactly this JSON shape:
 {json.dumps(ctx['candidates_schema'], indent=2)}
-Then, with candidates.json written, update knowledge.md in this directory: the current best short set of lessons for future loops and runs (which mechanisms and feature families worked or failed on TRAIN3 + VAL3 and why, DSL and data quirks). Revise and merge, do not append; at most 80 lines; no secrets, no file paths.
+Then, with candidates.json written, update knowledge.md in this directory: the current best short set of lessons for future loops and runs (which mechanisms and feature families worked or failed on TRAIN3 and why, DSL and data quirks). Revise and merge, do not append; at most 80 lines; no secrets, no file paths.
 Optionally write analysis.md next to them. Do not write any other files.
 """
 
@@ -293,7 +295,7 @@ Edit candidates.py and probe again as often as you need.
 ## Deliverable
 Leave {ctx['candidates_path']} holding at most {ctx['request_count']} variants in total. Then update
 knowledge.md in this directory: the current best short set of lessons for future loops and runs (which
-mechanisms and feature families worked or failed on TRAIN3 + VAL3 and why, tensor and data quirks). Revise and
+mechanisms and feature families worked or failed on TRAIN3 and why, tensor and data quirks). Revise and
 merge, do not append; at most 80 lines; no secrets, no file paths. Optionally write analysis.md next to them.
 Do not write any other files.
 """

@@ -13,8 +13,10 @@ wherever they would look past the cut, so REAL_TEST3 cannot leak into agent
 search. The command line goes one step further (``search_view``): it scores on
 TRAIN3 only, the last third of TRAIN3 standing in for VAL3, so no VAL3 bar or
 label reaches the agent. The workflow re-runs this same code in-process on the
-locked TRAIN3 + VAL3/val_windows composite (the one selection look); an agent's
-own claims about metrics are never trusted.
+same view during search, and once on the locked TRAIN3 + VAL3/val_windows
+composite after the last loop (the one selection look); an agent's own claims
+about metrics are never trusted. The window dates come from the run's
+``workflow/prepare.json``, which is outside the agent's loop directory.
 """
 from __future__ import annotations
 
@@ -33,7 +35,7 @@ from agent_market.factor_memory import _repair_recipe_from_failure_reasons
 
 from . import mining, tensor_factor
 from .cache import panel_fingerprint
-from .holdout_audit import _cut_panel
+from .holdout_audit import _cut_panel, search_cut
 from .timeframes import timeframe_minutes
 from .mining_state import MiningConfig, current_config_keys
 
@@ -103,7 +105,7 @@ def search_view(panel: pd.DataFrame, cfg: MiningConfig) -> tuple[pd.DataFrame, M
     """
     bar = pd.Timedelta(minutes=timeframe_minutes(cfg.timeframe))
     embargo = int(cfg.embargo_bars or 0)
-    cut = pd.Timestamp(cfg.val3[0], tz="UTC") - bar * embargo
+    cut = search_cut(cfg)
     t0 = pd.Timestamp(cfg.train3[0], tz="UTC")
     split = (t0 + (cut - t0) * 2 / 3).floor(bar)
     edges = pd.date_range(split + bar * (int(cfg.label_period) + embargo), cut, periods=max(1, len(cfg.val_windows)) + 1)
@@ -164,8 +166,16 @@ def lookahead_detail(expr: str) -> str:
     series, and so do ``rank_xs`` / ``zscore_xs`` / ``corr_xs`` / ``neutralize`` on the one-pair series a candidate
     is scored on, whatever their arguments. ``pct_change(x, n)`` reads forward unless ``n`` is a positive whole
     constant. The expression engine still evaluates all of them for saved libraries; a new candidate of the
-    agentic ``mine`` may not.
+    agentic ``mine`` may not. A tensor factor is checked by its own AST whitelist and params rule (its
+    prefix-invariance gate needs a panel and runs in the prober).
     """
+    if tensor_factor.is_tensor(expr):
+        try:
+            spec = tensor_factor.tensor_record(expr)
+            tensor_factor.compile_function(spec["source"], spec["function"])
+        except (ValueError, SyntaxError, KeyError, TypeError) as exc:  # UnsafeCode is a ValueError
+            return f"tensor factor rejected: {exc}"[:240]
+        return ""
     for node in ast.walk(ast.parse(expr, mode="eval")):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
             continue
@@ -425,7 +435,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"agent_probe: refusing --context {ctx_path}: the probe only reads the pre-holdout panel of the run "
               f"the context file belongs to ({panel_path}), not panel_path={named!r}", file=sys.stderr)
         return 2
-    panel, cfg = search_view(load_panel(panel_path), config_from_dict(context["config"]))
+    # The run's own config, from the prepare stage's file outside the loop directory: the loop context carries only
+    # the search view (no VAL3 dates), and the agent can write its loop directory.
+    run_prepare = run_root / "workflow" / "prepare.json"
+    if not run_prepare.is_file():
+        print(f"agent_probe: refusing --context {ctx_path}: {run_prepare} is missing", file=sys.stderr)
+        return 2
+    run_cfg = config_from_dict(json.loads(run_prepare.read_text(encoding="utf-8"))["config"])
+    panel, cfg = search_view(load_panel(panel_path), run_cfg)
     prober = Prober(context, panel=panel, cfg=cfg)
     if args.tensor_file:
         table = [{k: r[k] for k in TENSOR_TABLE_KEYS if k in r} for r in prober.probe_tensor(rows)]

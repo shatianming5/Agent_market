@@ -15,6 +15,7 @@ from .paths import KUCOIN_DIR, FEATURE_FILE, DEFAULT_PAIRS, DEFAULT_REAL_TEST3
 _SRC = str(Path(__file__).resolve().parents[2])
 if _SRC not in sys.path: sys.path.insert(0, _SRC)
 from agent_market.freqai.expression_engine import safe_eval_expression
+from .tensor_factor import factor_expression
 
 from . import tensor_factor
 from agent_market.freqai.features import apply_configured_features
@@ -115,7 +116,7 @@ def validate_panel(
         signs = []
         row = f"{name:<6} "
         for label, (s, eend) in PERIODS.items():
-            ic, _, _ = _eval_period(big, e["expression"], s, eend, label_col)
+            ic, _, _ = _eval_period(big, factor_expression(e), s, eend, label_col)
             per_factor.setdefault(name, {})[label] = ic
             if not np.isnan(ic):
                 signs.append(1 if ic > 0 else -1)
@@ -155,7 +156,7 @@ def validate_panel(
     # (avoids measuring only the first slice — fairer comparison with random).
     factor_ics = []
     for name in per_factor:
-        ic_full, _, _ = _eval_period(big, next(e["expression"] for e in exprs if e["name"] == name), rt_start, rt_end, label_col)
+        ic_full, _, _ = _eval_period(big, next(factor_expression(e) for e in exprs if e["name"] == name), rt_start, rt_end, label_col)
         per_factor[name]["full"] = ic_full
         if not np.isnan(ic_full): factor_ics.append(abs(ic_full))
     factor_ics = [x for x in factor_ics if not np.isnan(x)]

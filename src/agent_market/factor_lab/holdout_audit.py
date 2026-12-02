@@ -59,6 +59,12 @@ def pre_holdout_cut(cfg: MiningConfig) -> pd.Timestamp:
     return _ts(cfg.real_test3[0]) - embargo
 
 
+def search_cut(cfg: MiningConfig) -> pd.Timestamp:
+    """Where the agent's search data ends: ``val3[0]`` minus the embargo. VAL3 is scored once, after the search."""
+    embargo = pd.Timedelta(minutes=timeframe_minutes(cfg.timeframe) * int(cfg.embargo_bars or 0))
+    return _ts(cfg.val3[0]) - embargo
+
+
 def pre_holdout_panel(big: pd.DataFrame, cfg: MiningConfig) -> pd.DataFrame:
     """Rows strictly before the pre-holdout cut, with labels masked where the horizon crosses it."""
     return _cut_panel(big, pre_holdout_cut(cfg), int(cfg.label_period))

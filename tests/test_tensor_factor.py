@@ -267,8 +267,65 @@ def test_history_truncated_at_lookback_matches_full_history(body: str) -> None:
     a, b = full.loc[keep].to_numpy(), cut.loc[keep].to_numpy()
     assert (np.isnan(a) == np.isnan(b)).all()
     assert np.nanmax(np.abs(a - b)) < 1e-9
-    if "event_ewm" in body:  # event memory depends on the data, so W(f) is only an upper bound there
+    if "ewm" in body:  # IIR memory: W(f) is the 1e-12 tail bound, an upper bound rather than exact
         return
     # one bar less history is visibly not enough for these windowed factors
     short = tf.factor_values(panel[panel["date"] >= dates[t0 - w + 1]], expr)
     assert not np.allclose(full.loc[keep], short.loc[keep], rtol=1e-9, atol=1e-9, equal_nan=True)
+
+
+def test_mutable_params_rejected_before_any_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A list/dict param could carry state from the gate runs into the full-panel run: refused before either."""
+    raw, _, _ = tf.panel_to_raw(_panel(120))
+    ran = []
+    monkeypatch.setattr(tf, "compile_function", lambda *a: ran.append(1) or (lambda r, ops, **p: r["close"]))
+    src = "def f(raw, ops, memo):\n    memo.append(raw['close'].shape[0])\n    return raw['close']\n"
+    values, reasons, _ = _run(src, raw, {"memo": []})
+    assert values is None and reasons == ["unsafe_code"] and not ran
+    with pytest.raises(ValueError):
+        tf.encode(src, "f", {"memo": []})
+    for ok in (True, 3, 2.5, "a", None):
+        assert tf.check_params({"x": ok}) == {"x": ok}
+
+
+def test_lookahead_detail_checks_tensor_factors() -> None:
+    from agent_market.factor_lab.agent_probe import lookahead_detail
+
+    assert lookahead_detail(_tensor('ops.ts_z(raw["close"], 20)')) == ""
+    bad = tf.encode("def f(raw, ops):\n    import os\n    return raw['close']\n", "f", {})
+    assert lookahead_detail(bad).startswith("tensor factor rejected")
+
+
+def _wide_panel(n_dates: int, seed: int) -> pd.DataFrame:
+    """16 pairs, heavy-tailed returns and volumes spanning many orders of magnitude, like the real panel."""
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range("2024-01-01", periods=n_dates, freq="4h", tz="UTC")
+    frames = []
+    for j in range(16):
+        close = 10.0 ** rng.uniform(-3, 4) * np.exp(np.cumsum(0.02 * rng.standard_t(2, n_dates)))
+        frames.append(pd.DataFrame({"date": dates, "__pair__": f"P{j}/USDT:USDT", "close": close,
+                                    "volume": 10.0 ** rng.uniform(2, 9) * rng.lognormal(0, 2, n_dates)}))
+    return pd.concat(frames, ignore_index=True)
+
+
+@pytest.mark.parametrize("body", [
+    'ops.ewm(raw["close"], 20) - ops.ewm(raw["close"], 40)',
+    'ops.event_ewm(np.where(ops.xs_zscore(ops.pct_change(raw["close"], 1)) > 2.0, 1.0, 0.0), 6)',
+    'ops.ts_z(ops.ewm(raw["volume"], 10), 48)',
+    'ops.shift(raw["close"], 30) / raw["close"]',  # hand-written lag
+])
+def test_lookback_covers_iir_tails_on_a_wide_16_pair_panel(body: str) -> None:
+    expr = _tensor(body)
+    w = tf.lookback_bars(expr)
+    if "ewm(raw[\"close\"], 40)" in body:
+        assert w >= tf._iir_bars(1 - 2 / 41)  # noqa: SLF001 - the IIR tail, not the 40-bar span
+    panel = _wide_panel(w + 400, seed=21)
+    dates = np.sort(panel["date"].unique())
+    t0 = w + 200
+    full = tf.factor_values(panel, expr)
+    part = panel[panel["date"] >= dates[t0 - w]]
+    keep = part.index[part["date"] >= dates[t0]]
+    a, b = full.loc[keep].to_numpy(), tf.factor_values(part, expr).loc[keep].to_numpy()
+    assert (np.isnan(a) == np.isnan(b)).all()
+    scale = np.nanmax(np.abs(a)) or 1.0
+    assert np.nanmax(np.abs(a - b)) <= 1e-9 * max(1.0, scale)

@@ -124,7 +124,7 @@ def test_warmup_reaches_back_over_the_longest_expression_window(panel, tmp_path)
 @pytest.mark.parametrize("expression, bars", [
     ("sig", 0), ("z(sig) + zscore(sig)", 0), ("roll_mean(sig, 220)", 220), ("zscore(sig, 48) - ts_z(close, 96)", 96),
     ("roll_mean(ts_z(sig, 100), 50)", 150),  # nested windows add up
-    ("shift(pct_change(close, 6), 2) * diff(sig)", 8), ("ema(sig, 20)", 60), ("impact_proxy(30)", 30),
+    ("shift(pct_change(close, 6), 2) * diff(sig)", 8), ("ema(sig, 20)", 277), ("impact_proxy(30)", 30),
     ("roll_mean(sig, int_window)", 0), ("roll_mean(sig,", 0),
     ("roll_mean(sig, 24*7)", 168), ("roll_mean(ts_z(sig, 2 * (6 + 6)), 24*7)", 192),  # constant arithmetic
     ("roll_mean(sig, '9'*3)", 0),  # numbers only

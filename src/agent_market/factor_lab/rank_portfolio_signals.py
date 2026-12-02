@@ -5,6 +5,7 @@ Split out of rank_portfolio.py; rank_portfolio re-exports every name here.
 from __future__ import annotations
 
 import ast
+import re
 import json
 import time
 from dataclasses import asdict
@@ -580,7 +581,6 @@ def _coerce_utc_timestamp(value: Any) -> Optional[pd.Timestamp]:
 _WINDOW_ARG = {**dict.fromkeys(("shift", "diff", "pct_change", "roll_mean", "roll_std", "rolling_mean", "rolling_std",
                                 "rolling_sum", "rolling_max", "rolling_min", "decay_linear", "robust_z", "ts_z",
                                 "zscore", "ema"), 1), "impact_proxy": 0}
-EMA_SPANS = 3  # an ema has no hard window: the weight left beyond 3 spans is about e^-6
 
 
 def expression_lookback_bars(expression: str) -> int:
@@ -603,12 +603,51 @@ def expression_lookback_bars(expression: str) -> int:
             window = abs(int(eval(compile(ast.Expression(arg), "<window>", "eval"), {"__builtins__": {}})))
         except (ArithmeticError, TypeError, ValueError):
             return inner
-        return inner + window * (EMA_SPANS if name == "ema" else 1)
+        if name == "ema":  # no hard window: count bars until the weight left on older history is below 1e-12
+            return inner + tensor_factor._iir_bars(1.0 - 2.0 / (window + 1.0))  # noqa: SLF001
+        return inner + window
 
     try:
         return walk(ast.parse(expression, mode="eval"))
     except SyntaxError:  # the evaluation reports it
         return 0
+
+
+OHLCV_COLUMNS = frozenset({"open", "high", "low", "close", "volume"})
+DERIVED_WARMUP_BARS = 72  # longest rolling window of the in-memory derived features (rv_72, vol_z_72, amihud_72)
+_IIR_COLUMN_MARKS = ("ema", "rsi", "atr", "adx", "_di_")  # EMA / Wilder smoothed derived features
+
+
+def derived_column_warmup_bars(column: str) -> int:
+    """Bars a derived panel column needs before its first exact value when it is computed from the loaded window
+    (live, ``enrich_pair_ohlcv_in_memory``): its trailing ``_<n>`` window, the IIR tail to 1e-12 of an EMA / Wilder
+    smoothing, and DERIVED_WARMUP_BARS for a column whose name carries no window."""
+    # shortcut: read from the column name, upgrade to a per-feature registry if a feature's window stops matching it
+    if column in OHLCV_COLUMNS:
+        return 0
+    m = re.search(r"_(\d+)$", column)
+    n = int(m.group(1)) if m else DERIVED_WARMUP_BARS
+    if any(mark in column for mark in _IIR_COLUMN_MARKS):
+        return tensor_factor._iir_bars(1.0 - 1.0 / max(n, 2))  # noqa: SLF001 - Wilder alpha 1/n bounds an EMA's 2/(n+1)
+    return n
+
+
+def _expression_columns(expression: str) -> set[str]:
+    if tensor_factor.is_tensor(expression):
+        return tensor_factor.referenced_columns(expression)
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except SyntaxError:
+        return set()
+    called = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    return {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id not in called}
+
+
+def factor_warmup_bars(expression: str) -> int:
+    """Bars of raw OHLCV a factor needs before the bar it scores when its derived columns are built from the same
+    window: its own look-back plus the longest warmup of the derived columns it reads."""
+    derived = max((derived_column_warmup_bars(c) for c in _expression_columns(expression)), default=0)
+    return expression_lookback_bars(expression) + derived
 
 
 def _warmup_start_for_rank_signals(start: Optional[str], cfg: RiskConfig, expressions: Sequence[str] = ()
@@ -628,6 +667,7 @@ def _warmup_start_for_rank_signals(start: Optional[str], cfg: RiskConfig, expres
             int(getattr(cfg, "edge_lookback_hours", 0) or 0),
             int(getattr(cfg, "edge_min_periods", 0) or 0),
         ))
+    # precomputed feature panels are sliced here, so derived columns are already warm; live adds factor_warmup_bars
     expression_bars = max((expression_lookback_bars(e) for e in expressions), default=0)
     # Round trip through bars so non-1h timeframes request enough whole candles.
     warmup_bars = int(max(

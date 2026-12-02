@@ -158,3 +158,21 @@ def test_batch_probe_cli_rejects_unsafe_file(tmp_path: Path) -> None:
          "--tensor-file", str(bad)], capture_output=True, text=True,
     )
     assert proc.returncode == 2 and "UnsafeCode" in json.loads(proc.stdout)["error"]
+
+
+def test_tensor_resume_reuses_survivors_and_a_dsl_resume_is_refused(
+    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_tensor_agent(env, monkeypatch)
+    _no_holdout(monkeypatch)
+    cfg = dict(factor_kind="tensor", stop_before_holdout=True)
+    first = workflow.run_agentic_factor_workflow(_cfg(market, **cfg), tag="unit", resume=False)
+    calls = (env["log"]).read_text().count("\n")
+    assert len(first) == 1
+
+    again = workflow.run_agentic_factor_workflow(_cfg(market, **cfg), tag="unit", resume=True)
+
+    assert [c.expression for c in again] == [c.expression for c in first]  # tensor survivors re-probed and kept
+    assert env["log"].read_text().count("\n") == calls  # checkpointed: no new agent turn
+    with pytest.raises(ValueError, match=r"factor_kind.*--no-resume"):
+        workflow.run_agentic_factor_workflow(_cfg(market, stop_before_holdout=True), tag="unit", resume=True)

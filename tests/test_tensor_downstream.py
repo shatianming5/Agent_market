@@ -88,3 +88,78 @@ def test_strategy_startup_candles_cover_the_tensor_lookback(tmp_path, monkeypatc
     w = tf.lookback_bars(long_expr)
     assert w > 240
     assert mod.ELRankPortfolioLeverageStrategy({}).startup_candle_count == w + 1
+
+
+def _strategy(tmp_path, monkeypatch, expression: str):
+    import importlib.util
+    from pathlib import Path
+
+    sf = tmp_path / "selected_factors.json"
+    sf.write_text(json.dumps({"factors": [{"name": "f", "expression": expression, "neutralized_ic": 0.05}]}))
+    monkeypatch.setenv("RP_SELECTED_FACTORS_FILE", str(sf))
+    monkeypatch.setenv("RP_SIGNAL_MODE", "live")
+    path = Path(__file__).resolve().parents[1] / "user_data" / "strategies" / "ELRankPortfolioLeverageStrategy.py"
+    spec = importlib.util.spec_from_file_location("startup_strat_mod2", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.ELRankPortfolioLeverageStrategy({})
+
+
+def test_startup_candles_cover_derived_column_warmup_and_live_scores_are_nonzero(tmp_path, monkeypatch) -> None:
+    """ts_z over rv_72, which live mode builds from the same candles: W + 72 bars, not W, before the first score."""
+    from agent_market.factor_lab.rank_portfolio_models import RiskConfig
+
+    expr = tf.encode("def f(raw, ops, w):\n    return ops.ts_z(raw['rv_72'], w)\n", "f", {"w": 210})
+    assert rank_portfolio_signals.factor_warmup_bars(expr) == tf.lookback_bars(expr) + 72 == 209 + 72
+    startup = _strategy(tmp_path, monkeypatch, expr).startup_candle_count
+    assert startup >= 209 + 72 + 1 and startup >= 24 * 30 + 1  # 1h: the 30-day rp_volume_ratio window too
+
+    rng = np.random.default_rng(3)
+    dates = pd.date_range("2025-01-01", periods=startup, freq="1h", tz="UTC")
+    ohlcv = {}
+    for pair in ("BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT", "XRP/USDT:USDT", "ADA/USDT:USDT"):
+        close = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, startup)))
+        ohlcv[pair] = pd.DataFrame({"date": dates, "open": close, "high": close * 1.01, "low": close * 0.99,
+                                    "close": close, "volume": rng.lognormal(10, 1, startup)})
+    risk_cfg = RiskConfig(gross_cap=2.0, net_cap=1.0, single_pair_cap=1.0, risk_per_trade=0.05, top_k=1,
+                          min_pairs_for_top_k=4, low_pair_top_k=1, side_mode="both", min_abs_score_z=0.0,
+                          rebalance_hours=1, timeframe="1h", edge_mode="off")
+    factors = [_factor("f", expr)]
+
+    def last_bar(rows: int) -> pd.DataFrame:
+        signals, _ = live_evaluator.evaluate_live_rank_panel(
+            {p: f.iloc[-rows:] for p, f in ohlcv.items()}, selected_factors=factors, risk_cfg=risk_cfg, timeframe="1h")
+        return signals[signals["date"] == signals["date"].max()]
+
+    covered = last_bar(startup)
+    assert (covered["rp_score"].abs() > 0).all() and (covered["rp_target_weight"].abs() > 0).any()
+    short = last_bar(240)  # the old fixed startup: rv_72 is still warming up inside the ts_z window
+    assert (short["rp_score"].fillna(0.0) == 0).all()
+
+
+def test_validate_panel_scores_a_record_only_tensor_export() -> None:
+    """An exported tensor record has kind/source/function/params and no `expression` string."""
+    from agent_market.factor_lab import validation
+
+    panel = _panel(600)
+    panel["__lbl__"] = panel.groupby("__pair__")["close"].shift(-3) / panel["close"] - 1.0
+    record = {"name": "lead", "kind": "tensor", "source": SOURCE, "function": "lead", "params": {"w": 24}}
+    out = validation.validate_panel(panel, [record], real_test3=("2024-02-01", "2024-03-30"), base_feats=["volume"],
+                                    n_random=1)
+    assert out["n_factors"] == 1
+
+
+def test_experiment_scripts_import() -> None:
+    """exp1/exp2/exp3 and their shared panel module import cleanly (they run only under __main__)."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    exp_dir = Path(__file__).resolve().parents[1] / "scripts" / "experiments"
+    sys.path.insert(0, str(exp_dir))
+    try:
+        for path in sorted(exp_dir.glob("*.py")):
+            spec = importlib.util.spec_from_file_location(f"_exp_smoke_{path.stem}", path)
+            spec.loader.exec_module(importlib.util.module_from_spec(spec))
+    finally:
+        sys.path.remove(str(exp_dir))
