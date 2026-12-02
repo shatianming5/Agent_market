@@ -325,14 +325,14 @@ def test_near_miss_repair_prompt_tells_the_agent_about_the_sign_flip(
     assert res["near_miss"] and res["rejection_reasons"] == ["low_residual_ratio", "high_exposure_r2", "ic_sign_flip"]
     prompts = []
 
-    def agent(agent, workdir, prompt, cfg, *, run_id):
+    def agent(agent, workdir, prompt, cfg):
         workdir.mkdir(parents=True)
         prompts.append(prompt)
         return ""
 
     monkeypatch.setattr(agent_miner, "run_agent", agent)
     agent_miner.repair_near_miss("claude", tmp_path, res, {"name": "c0"}, {"feature_dictionary": [], "probe_command": "probe"},
-                                 mining.MiningConfig(), run_id="unit_repair")
+                                 mining.MiningConfig())
 
     assert "have opposite signs" in prompts[0] and "ic_sign_flip" in prompts[0]
 
