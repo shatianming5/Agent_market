@@ -13,8 +13,8 @@ Examples:
   python scripts/factor_lab.py data okx-futures --timeframe 4h --years 3
   python scripts/factor_lab.py data funding
 
-  # Merge all feature types into 4h feathers
-  python scripts/factor_lab.py features all --timeframe 4h
+  # Merge Coinglass / LSR sidecar features onto 4h futures feathers
+  python scripts/factor_lab.py features cg lsr --data-dir user_data/data/okx/futures --timeframe 4h
 
   # Run agentic mining (stops before REAL_TEST3 holdout by default)
   python scripts/factor_lab.py mine --tag exp1 --rounds 5 --factor-kind tensor
@@ -99,7 +99,7 @@ def build_parser():
     f = sub.add_parser("features", help="merge engineered features")
     f.add_argument("kinds", nargs="+", choices=["all", "mtf4h", "xs", "pair", "funding", "micro", "ohlcv_micro", "microstructure", "cg", "lsr"])
     f.add_argument("--data-dir", default=None,
-                   help="directory containing OHLCV feathers (default: user_data/data/okx/futures)")
+                   help="directory containing OHLCV feathers (default: user_data/data/kucoin)")
     f.add_argument("--timeframe", default="4h", choices=["1m", "5m", "15m", "1h", "4h", "1d"],
                    help="[cg/lsr] target OHLCV timeframe (default: 4h)")
     f.add_argument("--cg-dir", default=None, help="[cg] override Coinglass feather directory")

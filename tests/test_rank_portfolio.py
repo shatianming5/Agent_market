@@ -208,14 +208,14 @@ def test_rank_signals_enforce_counts_and_exposure_caps() -> None:
             "volume": [1000.0] * 10,
         }
     )
-    cfg = rp.RiskConfig(gross_cap=10.0, net_cap=2.5, single_pair_cap=2.0, top_k=3)
+    cfg = rp.RiskConfig(gross_cap=1.0, net_cap=1.0, single_pair_cap=0.35)
 
     signals, diag = rp.build_rank_signals(score_frame, venue, cfg)
 
-    assert int((signals["rp_side"] == 1).sum()) == 3
-    assert int((signals["rp_side"] == -1).sum()) == 3
+    assert int((signals["rp_side"] == 1).sum()) == 2
+    assert int((signals["rp_side"] == -1).sum()) == 2
     assert signals["rp_target_weight"].abs().sum() <= cfg.gross_cap + 1e-9
-    assert abs(signals["rp_target_weight"].sum()) <= cfg.net_cap + 1e-9
+    assert abs(signals["rp_target_weight"].sum()) <= 1e-9
     assert signals["rp_target_weight"].abs().max() <= cfg.single_pair_cap + 1e-9
     assert diag["rebalance_bars"] == 12
     assert bool(signals["rp_rebalance"].all())
@@ -240,11 +240,8 @@ def test_rank_signal_trading_start_window_start_anchor() -> None:
         gross_cap=1.0,
         net_cap=1.0,
         single_pair_cap=1.0,
-        top_k=1,
-        min_pairs_for_top_k=4,
+        min_pairs_for_top_k=8,
         low_pair_top_k=1,
-        side_mode="short",
-        min_abs_score_z=0.0,
         rebalance_hours=2,
         timeframe="1h",
         basis="raw",
@@ -262,6 +259,7 @@ def test_rank_signal_trading_start_window_start_anchor() -> None:
     first_trading_date = signals.loc[signals["date"] == dates[1]]
     assert bool(first_trading_date["rp_rebalance"].all())
     assert first_trading_date.loc[first_trading_date["pair"] == "P0/USDT", "rp_side"].iloc[0] == -1
+    assert first_trading_date.loc[first_trading_date["pair"] == "P3/USDT", "rp_side"].iloc[0] == 1
 
 
 def test_rank_signal_utc_epoch_anchor_invariant_to_trading_start() -> None:
@@ -281,8 +279,8 @@ def test_rank_signal_utc_epoch_anchor_invariant_to_trading_start() -> None:
     venue = pd.DataFrame(venue_rows)
     cfg = rp.RiskConfig(
         gross_cap=1.0, net_cap=1.0, single_pair_cap=1.0,
-        top_k=1, min_pairs_for_top_k=4, low_pair_top_k=1, side_mode="short",
-        min_abs_score_z=0.0, rebalance_hours=2, timeframe="1h", basis="raw",
+        min_pairs_for_top_k=8, low_pair_top_k=1,
+        rebalance_hours=2, timeframe="1h", basis="raw",
     )
     assert cfg.rebalance_anchor == "utc_epoch"
     sig_even, _ = rp.build_rank_signals(score_frame, venue, cfg, trading_start=dates[0])
@@ -327,11 +325,8 @@ def test_rank_signal_reuses_precomputed_risk_columns() -> None:
         gross_cap=1.0,
         net_cap=1.0,
         single_pair_cap=1.0,
-        top_k=1,
-        min_pairs_for_top_k=4,
+        min_pairs_for_top_k=8,
         low_pair_top_k=1,
-        side_mode="short",
-        min_abs_score_z=0.0,
         rebalance_hours=8,
         timeframe="1h",
     )
@@ -385,11 +380,8 @@ def test_exclude_pairs_blocks_known_bad_pair_entries() -> None:
         gross_cap=1.0,
         net_cap=1.0,
         single_pair_cap=1.0,
-        top_k=1,
-        min_pairs_for_top_k=4,
+        min_pairs_for_top_k=8,
         low_pair_top_k=1,
-        side_mode="short",
-        min_abs_score_z=0.0,
         basis="raw",
         exclude_pairs=("P0/USDT",),
     )
@@ -398,6 +390,7 @@ def test_exclude_pairs_blocks_known_bad_pair_entries() -> None:
 
     assert signals.loc[signals["pair"] == "P0/USDT", "rp_side"].iloc[0] == 0
     assert signals.loc[signals["pair"] == "P1/USDT", "rp_side"].iloc[0] == -1
+    assert signals.loc[signals["pair"] == "P4/USDT", "rp_side"].iloc[0] == 1
 
 
 def test_rank_sweep_strict_failclosed_on_stale_or_missing_sidecars(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:

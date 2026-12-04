@@ -28,7 +28,7 @@ def _signals(n: int = 240, seed: int = 3) -> pd.DataFrame:
             "date": dates, "pair": pair, "open": open_, "close": close,
             "high": np.maximum(open_, close) * (1 + rng.uniform(0, 0.025, n)),
             "low": np.minimum(open_, close) * (1 - rng.uniform(0, 0.025, n)),
-            "rp_target_weight": weights, "rp_leverage": 2.0, "rp_stop_pct": 0.02, "rp_liq_distance": 0.15,
+            "rp_target_weight": weights, "rp_leverage": 2.0, "rp_liq_distance": 0.15,
         }))
     return pd.concat(frames, ignore_index=True)
 
@@ -58,7 +58,7 @@ def test_cash_flow_identity_scales_with_capital_and_matches_research_engine() ->
 def test_min_notional_skips_small_opens_and_small_adjustments() -> None:
     n = 20
     dates = pd.date_range("2024-01-01", periods=n, freq="1h", tz="UTC")
-    flat = {"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "rp_leverage": 1.0, "rp_stop_pct": 0.02,
+    flat = {"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "rp_leverage": 1.0,
             "rp_liq_distance": 0.5}
     signals = pd.concat([
         pd.DataFrame({"date": dates, "pair": "AAA/USDT", "rp_target_weight": 0.0005, **flat}),  # $5 open
@@ -229,7 +229,7 @@ def test_research_backtest_charges_each_settlement_once(monkeypatch: pytest.Monk
 
     dates = pd.date_range("2024-01-01", periods=n, freq=freq, tz="UTC")
     signals = pd.DataFrame({"date": dates, "pair": "AAA/USDT", "open": 100.0, "close": 100.0, "high": 100.0,
-                            "low": 100.0, "rp_target_weight": 0.5, "rp_leverage": 1.0, "rp_stop_pct": 0.02,
+                            "low": 100.0, "rp_target_weight": 0.5, "rp_leverage": 1.0,
                             "rp_liq_distance": 0.15})
     instants = pd.date_range(first, last, freq="8h", tz="UTC")  # held from the second bar's open
     panel = {("AAA/USDT", t): 0.0001 * (k + 1) for k, t in enumerate(instants)}
@@ -263,7 +263,7 @@ def test_funding_is_paid_by_the_position_held_at_each_settlement(monkeypatch: py
     from agent_market.factor_lab import rank_portfolio
 
     signals = pd.DataFrame({"date": dates, "pair": "AAA/USDT", "open": 100.0, "close": 100.0, "high": 100.0,
-                            "low": 100.0, "rp_target_weight": weights, "rp_leverage": 1.0, "rp_stop_pct": 0.02,
+                            "low": 100.0, "rp_target_weight": weights, "rp_leverage": 1.0,
                             "rp_liq_distance": 0.15})
     instants = pd.date_range("2023-12-31", "2024-01-08", freq="8h", tz="UTC")
     panel = {("AAA/USDT", t): 2.0 ** -(20 + k) for k, t in enumerate(instants)}  # each settlement its own rate
@@ -294,7 +294,7 @@ def test_funding_on_gapless_1h_and_4h_is_unchanged(monkeypatch: pytest.MonkeyPat
         frames.append(pd.DataFrame({
             "date": dates, "pair": pair, "open": open_, "close": close, "high": np.maximum(open_, close) * 1.001,
             "low": np.minimum(open_, close) * 0.999, "rp_target_weight": np.round(0.6 * np.sin(k / 4.0 + 2 * j), 2),
-            "rp_leverage": 1.0, "rp_stop_pct": 0.05, "rp_liq_distance": 0.15}))
+            "rp_leverage": 1.0, "rp_liq_distance": 0.15}))
     signals = pd.concat(frames, ignore_index=True)
     panel = {(p, t): 1e-4 * (1 + i % 5) * (1 if p == "AAA/USDT" else -1) for p in ("AAA/USDT", "BBB/USDT")
              for i, t in enumerate(pd.date_range("2024-01-01", periods=60, freq="8h", tz="UTC"))}
@@ -309,10 +309,8 @@ def test_funding_on_gapless_1h_and_4h_is_unchanged(monkeypatch: pytest.MonkeyPat
     assert got == pytest.approx(expected, rel=1e-12)
 
 
-def test_bar_to_bar_holding_liquidation_and_hysteresis_hold_buffer() -> None:
-    from agent_market.factor_lab import rank_portfolio
-
-    # Part 1: Unified ledger holds full bar-to-bar return without stateful intra-bar ATR stops,
+def test_bar_to_bar_holding_and_liquidation_parity() -> None:
+    # Unified ledger holds full bar-to-bar return without stateful intra-bar ATR stops,
     # while still enforcing rp_liq_distance liquidation parity.
     dates = pd.date_range("2026-01-01", periods=6, freq="4h", tz="UTC")
     opens = [100.0, 100.0, 98.0, 110.0, 110.0, 110.0]
@@ -347,38 +345,6 @@ def test_bar_to_bar_holding_liquidation_and_hysteresis_hold_buffer() -> None:
     res_liq = run_research_backtest(sig_liq, cfg_none)
     assert led_liq["liquidation_terminated_at"] is not None and led_liq["simulated_liquidations"] == 1 and res_liq["simulated_liquidations"] == 1
     assert led_liq["end_equity_usd"] / 10_000 == pytest.approx(res_liq["end_equity"], rel=1e-9)
-
-    # Part 2: Hysteresis hold buffer retains rank-drifting held pairs without churn
-    h_dates = pd.date_range("2026-02-01", periods=10, freq="4h", tz="UTC")
-    pairs6 = [f"C{i}/USDT" for i in range(6)]
-    score_rows, venue_rows = [], []
-    for d_idx, dt in enumerate(h_dates):
-        # C0 & C1 start #1/#2 on d_idx=0, then swap slightly with C2 (#1..#3) while staying strongly positive
-        base_scores = [2.0, 1.5, 0.8, -0.8, -1.5, -2.0] if d_idx == 0 else [1.6, 0.9, 1.8, -1.8, -0.9, -1.6]
-        mean_s, std_s = float(np.mean(base_scores)), float(np.std(base_scores))
-        for p_name, sc in zip(pairs6, base_scores):
-            score_rows.append({"date": dt, "__pair__": p_name, "rp_score": sc, "rp_score_z": (sc - mean_s) / std_s})
-            venue_rows.append({"date": dt, "__pair__": p_name, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000.0})
-    sf = pd.DataFrame(score_rows)
-    vf = pd.DataFrame(venue_rows)
-
-    cfg_no_buf = RiskConfig.from_profile(
-        "unified", timeframe="4h", rebalance_hours=4, basis="raw", horizon_mode="single_4h",
-        side_mode="both", top_k=2, min_pairs_for_top_k=4,
-        gross_cap=1.5, net_cap=1.5, single_pair_cap=0.5, min_abs_score_z=0.5,
-    )
-    cfg_hyst = RiskConfig.from_profile(
-        "unified", timeframe="4h", rebalance_hours=4, basis="raw", horizon_mode="single_4h",
-        side_mode="both", top_k=2, min_pairs_for_top_k=4,
-        gross_cap=1.5, net_cap=1.5, single_pair_cap=0.5, min_abs_score_z=0.5,
-        hold_score_threshold=0.2, hold_buffer_k=2,
-    )
-    sig_no_buf, _ = rank_portfolio.build_rank_signals(sf, vf, cfg_no_buf)
-    sig_hyst, _ = rank_portfolio.build_rank_signals(sf, vf, cfg_hyst)
-    led_no_buf = factor_pnl.simulate_dollar_ledger(sig_no_buf, cfg_no_buf, capital_usd=10_000, min_notional_usd=10, funding_panel={})
-    led_hyst = factor_pnl.simulate_dollar_ledger(sig_hyst, cfg_hyst, capital_usd=10_000, min_notional_usd=10, funding_panel={})
-    assert led_hyst["trades"] < led_no_buf["trades"]
-    assert led_hyst["fee_usd"] < led_no_buf["fee_usd"]
 
 
 def test_fixed_contracts_default_vs_constant_weight_variable_price_multi_rebalance() -> None:

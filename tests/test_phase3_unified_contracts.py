@@ -602,9 +602,8 @@ def test_cross_slice_utc_epoch_rebalance_alignment_across_all_callers(
         assert pnl_reb == {d for d in expected_rebal_ts if d >= pd.Timestamp(ts_offset)}
 
         pack = fmz_gate.build_pack(pnl_sub, rcfg, end=dates[-1] + pd.Timedelta(hours=8), min_notional_usd=0.0)
-        fmz_reb = {pd.Timestamp(int(k), unit="ms", tz="UTC") for k in pack["rebalances"]}
-        assert fmz_reb == pnl_reb
-        # Weight-change bars in pack["targets"] also occur strictly on UTC-epoch rebalance timestamps
+        assert "rebalances" not in pack
+        # Weight-change bars in pack["targets"] occur strictly on UTC-epoch rebalance timestamps
         prev_w_pack: Dict[str, float] = {}
         weight_change_ts = set()
         for ms_s in sorted(pack["targets"], key=int):
@@ -1218,7 +1217,7 @@ def test_live_and_shadow_respect_strict_failclosed_and_rebalance_hours_overrides
     assert rep_off["strict_sidecar_failclosed"] is False
     assert rep_off["failclosed_halt"] is False
 
-    # 2. shadow-step --rebalance-hours and RP_REBALANCE_HOURS override shadow_cfg["rebalance_bars"]
+    # 2. shadow-step --rebalance-hours overrides shadow_cfg["rebalance_bars"]
     udir = tmp_path / "user_data"
     fut_dir = udir / "data" / "okx" / "futures"
     fut_dir.mkdir(parents=True)

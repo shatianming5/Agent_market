@@ -41,7 +41,7 @@ def _ms(value: Any) -> int:
 
 def build_pack(signals: pd.DataFrame, risk_cfg: RiskConfig, *, end: Any, min_notional_usd: float) -> Dict[str, Any]:
     """``{signal bar open ms: {coin: [target weight, liq_distance]}}`` for the bars where either differs from the
-    previous bar's, the rebalance bars, plus what the strategy needs to trade them.
+    previous bar's, plus what the strategy needs to trade them.
 
     FMZ acts on a signal bar when the next bar opens, so bars whose next bar opens at or after ``end`` are left
     out (the local ledger books no P&L on them either).
@@ -49,14 +49,11 @@ def build_pack(signals: pd.DataFrame, risk_cfg: RiskConfig, *, end: Any, min_not
     bar_ms = timeframe_minutes(risk_cfg.timeframe) * 60_000
     end_ms = _ms(end)
     targets: Dict[str, Dict[str, List[float]]] = {}
-    rebalances: List[str] = []
     prev: Dict[str, List[float]] = {}
     for date, g in signals.groupby("date", sort=True):
         ms = _ms(date)
         if ms + bar_ms >= end_ms:
             break
-        if "rp_rebalance" not in g or g["rp_rebalance"].any():
-            rebalances.append(str(ms))
         g = g[g["rp_target_weight"].abs() > 1e-12]
         cur = {str(p).split(":")[0].replace("/", "_"):  # 0 -> 999.0: as _side_returns
                [float(w), float(q) if float(q) > 0 else 999.0]
@@ -68,7 +65,6 @@ def build_pack(signals: pd.DataFrame, risk_cfg: RiskConfig, *, end: Any, min_not
         "bar_sec": bar_ms // 1000,
         "coins": sorted({c for t in targets.values() for c in t}),
         "targets": targets,
-        "rebalances": rebalances,
         "risk": {
             "leverage": int(math.ceil(float(risk_cfg.leverage_cap))),
             "min_notional_usd": float(min_notional_usd),

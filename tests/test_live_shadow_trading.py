@@ -1111,3 +1111,62 @@ def test_shadow_step_and_reconcile_pin_fixed_contracts_against_holding_mode_env_
     )
     assert led_explicit_cw["holding_mode"] == "constant_weight"
     assert abs(led_explicit_cw["fee_usd"] - st_env["shadow_ledger"]["fee_usd"]) > 1e-3
+
+
+def test_shadow_resume_and_reconcile_handle_pre_s4_saved_risk_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fx = _make_synthetic_fixture(tmp_path, timeframe="1h", n_bars=56)
+    monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(fx["udir"]))
+    shadow_root = tmp_path / "shadow_legacy_state_compat"
+
+    run_shadow_step(
+        shadow_id="pre_s4_unified",
+        ft_config=fx["cfg_path"],
+        expressions_file=fx["expr_path"],
+        cg_dir=fx["cg_dir"],
+        lsr_dir=fx["lsr_dir"],
+        funding_dir=fx["fund_dir"],
+        trading_start=fx["dates"][40].isoformat(),
+        as_of=fx["dates"][48].isoformat(),
+        rebalance_hours=4,
+        shadow_root=shadow_root,
+    )
+    state_path = shadow_root / "pre_s4_unified" / "shadow_state.json"
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
+    saved["risk_config"].update(
+        {
+            "stop_mode": "none",
+            "risk_per_trade": 0.0,
+            "edge_mode": "off",
+            "edge_lookback_hours": 168,
+            "pair_edge_leverage": False,
+            "regime_mode": "off",
+        }
+    )
+    state_path.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+
+    resumed = run_shadow_step(
+        shadow_id="pre_s4_unified",
+        ft_config=fx["cfg_path"],
+        as_of=fx["dates"][55].isoformat(),
+        shadow_root=shadow_root,
+    )
+    assert resumed["new_bars_evaluated"] == 7
+
+    saved2 = json.loads(state_path.read_text(encoding="utf-8"))
+    saved2["risk_config"]["stop_mode"] = "none"
+    saved2["risk_config"]["edge_mode"] = "off"
+    state_path.write_text(json.dumps(saved2, indent=2), encoding="utf-8")
+    rec = reconcile_shadow_vs_backtest("pre_s4_unified", tolerance_usd=1e-6, shadow_root=shadow_root)
+    assert rec["reconciled"] is True
+
+    # Retired Arm1 ("aggressive" / legacy weighting / LSR crowding) states fail closed unless --reset is passed
+    saved_arm1 = json.loads(state_path.read_text(encoding="utf-8"))
+    saved_arm1["risk_config"]["profile"] = "aggressive"
+    saved_arm1["risk_config"]["stop_mode"] = "stateful"
+    state_path.write_text(json.dumps(saved_arm1, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="unsupported legacy shadow risk profile"):
+        run_shadow_step(shadow_id="pre_s4_unified", ft_config=fx["cfg_path"], shadow_root=shadow_root)
+    with pytest.raises(ValueError, match="unsupported legacy shadow risk profile"):
+        reconcile_shadow_vs_backtest("pre_s4_unified", shadow_root=shadow_root)

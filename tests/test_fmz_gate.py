@@ -76,13 +76,13 @@ def test_pack_holds_every_change_of_the_signals_the_local_ledger_prices(panel, m
 
     pack = fmz_gate.build_pack(signals, risk_cfg, end=END, min_notional_usd=10.0)
     end_ms = int(pd.Timestamp(END, tz="UTC").timestamp() * 1000)
-    held, changes, off_rebalance, rebalances = {}, 0, 0, []
+    held, changes, off_rebalance, rebalance_count = {}, 0, 0, 0
     for date, g in signals.groupby("date", sort=True):
         ms = int(date.timestamp() * 1000)
         if ms + H4 >= end_ms:  # FMZ would act on this bar at or after the window end
-            assert str(ms) not in pack["targets"] and str(ms) not in pack["rebalances"]
+            assert str(ms) not in pack["targets"]
             continue
-        rebalances += [str(ms)] * bool(g["rp_rebalance"].iloc[0])
+        rebalance_count += bool(g["rp_rebalance"].iloc[0])
         entry = pack["targets"].get(str(ms))
         if entry is not None:
             assert entry != held  # only bars where something changed
@@ -92,9 +92,9 @@ def test_pack_holds_every_change_of_the_signals_the_local_ledger_prices(panel, m
         # on every bar the strategy holds this row's own weight and liquidation distance, as the ledger reads them
         assert held == {p.replace("/", "_"): [w, q] for p, w, q in
                         zip(live["pair"], live["rp_target_weight"], live["rp_liq_distance"])}
-    assert changes == len(pack["targets"]) and 1 < changes <= len(rebalances)
+    assert changes == len(pack["targets"]) and 1 < changes <= rebalance_count
     assert off_rebalance == 0
-    assert pack["rebalances"] == rebalances and len(rebalances) >= changes
+    assert "rebalances" not in pack
     assert pack["bar_sec"] == 4 * 3600 and pack["coins"] == sorted({c for t in pack["targets"].values() for c in t})
     assert pack["risk"] == {"leverage": 1, "min_notional_usd": 10.0}
 
@@ -152,14 +152,12 @@ def test_pack_follows_a_liquidation_distance_that_moves_while_the_weights_stay()
     ms = [str(int(d.timestamp() * 1000)) for d in dates]
     assert pack["targets"] == {ms[0]: {"AAA_USDT": [0.5, 0.19]}, ms[2]: {"AAA_USDT": [0.5, 0.25]},
                                ms[3]: {"AAA_USDT": [0.5, 999.0]}, ms[4]: {"AAA_USDT": [0.5, 0.19]}}
-    assert pack["rebalances"] == [ms[0], ms[3]]  # bar 5 is the last one: FMZ would act on it at the window end
-    every_bar = fmz_gate.build_pack(signals.drop(columns="rp_rebalance"), risk_cfg, end="2024-02-11", min_notional_usd=10.0)
-    assert every_bar["rebalances"] == ms[:5]
+    assert ms[5] not in pack["targets"] and "rebalances" not in pack  # bar 5 is at the window end
 
 
 def test_source_embeds_the_pack_and_compiles() -> None:
     pack = {"bar_sec": 14400, "coins": ["BTC_USDT"], "targets": {"1700000000000": {"BTC_USDT": [0.5, 0.19]}},
-            "rebalances": ["1700000000000"], "risk": {"leverage": 1, "min_notional_usd": 10.0}}
+            "risk": {"leverage": 1, "min_notional_usd": 10.0}}
     source = fmz_gate.build_source(pack)
     ns: dict = {}
     exec(compile(source, "fmz_gate_strategy", "exec"), ns)  # noqa: S102
@@ -230,7 +228,6 @@ def _replay(liq: float = 999.0, bar: int = H4, feed: int = H4, late: int = 0) ->
             str(t[9]): {"AAA_USDT": [0.2, liq], "CCC_USDT": [0.3, liq]},
             str(t[14]): {"AAA_USDT": [0.3, liq], "CCC_USDT": [0.3, liq]},
         },
-        "rebalances": [str(t[i]) for i in (1, 5, 9, 15)],
         "risk": {"leverage": 5, "min_notional_usd": 10.0},
     }
     rt = FakeRuntime(bars, t[0] + late, t[17], balance=10000.0)

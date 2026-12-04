@@ -151,7 +151,7 @@ def cmd_features(args):
             pairs=args.pairs,
             data_dir=args.data_dir,
             cg_dir=getattr(args, "cg_dir", None),
-            timeframe=getattr(args, "timeframe", "1h") or "1h",
+            timeframe=getattr(args, "timeframe", "4h") or "4h",
             include_mtf4h=not getattr(args, "no_cg_mtf4h", False),
         )
         for k, v in r.items(): print(f"  {k}: {v}")
@@ -162,7 +162,7 @@ def cmd_features(args):
             pairs=args.pairs,
             data_dir=args.data_dir,
             lsr_dir=getattr(args, "lsr_dir", None),
-            timeframe=getattr(args, "timeframe", "1h") or "1h",
+            timeframe=getattr(args, "timeframe", "4h") or "4h",
             max_staleness_hours=getattr(args, "lsr_max_staleness_hours", 12.0),
         )
         for k, v in r.items(): print(f"  {k}: {v}")

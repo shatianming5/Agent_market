@@ -8,7 +8,7 @@ against an independent full-window batch ``factor_pnl.simulate_dollar_ledger`` b
 from __future__ import annotations
 
 from contextlib import redirect_stdout
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
@@ -42,6 +42,43 @@ from .rank_portfolio_models import (
 )
 from .rank_portfolio_signals import _market_data_path
 from .timeframes import normalize_timeframe
+
+
+_RISK_CONFIG_FIELDS = frozenset(f.name for f in fields(RiskConfig))
+
+
+def _restore_saved_risk_config(
+    raw: Mapping[str, Any],
+    *,
+    rebalance_anchor: str,
+) -> RiskConfig:
+    """Rebuild ``RiskConfig`` from saved ``shadow_state.json``, dropping removed legacy fields while rejecting legacy profiles."""
+    saved_profile = str(raw.get("profile") or RISK_PROFILE_UNIFIED).strip().lower()
+    if saved_profile != RISK_PROFILE_UNIFIED:
+        raise ValueError(
+            f"unsupported legacy shadow risk profile {saved_profile!r} in saved shadow_state.json; "
+            "pass --reset or start a new shadow_id"
+        )
+    saved_weighting = str(raw.get("weighting") or "top_k_2").strip().lower()
+    if saved_weighting not in {"top_k_2", "full_universe"}:
+        raise ValueError(
+            f"unsupported legacy shadow weighting {saved_weighting!r} in saved shadow_state.json; "
+            "pass --reset or start a new shadow_id"
+        )
+    if (
+        str(raw.get("stop_mode") or "none").strip().lower() not in {"", "none", "off"}
+        or str(raw.get("edge_mode") or "off").strip().lower() != "off"
+        or str(raw.get("regime_mode") or "off").strip().lower() != "off"
+    ):
+        raise ValueError(
+            "unsupported legacy Arm1 shadow state in saved shadow_state.json; "
+            "pass --reset or start a new shadow_id"
+        )
+    filtered = {k: v for k, v in dict(raw).items() if k in _RISK_CONFIG_FIELDS}
+    filtered["profile"] = RISK_PROFILE_UNIFIED
+    filtered["exclude_pairs"] = tuple(raw.get("exclude_pairs") or ())
+    filtered["rebalance_anchor"] = rebalance_anchor
+    return RiskConfig(**filtered)
 
 DEFAULT_SHADOW_CONFIG = "user_data/config_okx_futures_shadow_dryrun.json"
 _FORBIDDEN_EXCHANGE_CRED_KEYS: tuple[str, ...] = (
@@ -604,10 +641,10 @@ def run_shadow_step(
         raise ValueError("no closed OHLCV bars available across all shadow pairs")
 
     if prev_state is not None:
-        risk_dict = dict(prev_state["risk_config"])
-        risk_dict["exclude_pairs"] = tuple(risk_dict.get("exclude_pairs") or ())
-        risk_dict["rebalance_anchor"] = eff_rebalance_anchor
-        risk_cfg = RiskConfig(**risk_dict)
+        risk_cfg = _restore_saved_risk_config(
+            prev_state["risk_config"],
+            rebalance_anchor=eff_rebalance_anchor,
+        )
         cap = float(prev_state["capital_usd"])
         min_notional = float(prev_state["min_notional_usd"])
         eff_start_ts = pd.Timestamp(prev_state["trading_start"])
@@ -955,15 +992,16 @@ def reconcile_shadow_vs_backtest(
     if trading_start_ts.tzinfo is None:
         trading_start_ts = trading_start_ts.tz_localize("UTC")
 
-    risk_dict = dict(state["risk_config"])
-    risk_dict["exclude_pairs"] = tuple(risk_dict.get("exclude_pairs") or ())
+    risk_raw = dict(state["risk_config"])
     rebalance_anchor = str(
-        state.get("rebalance_anchor") or risk_dict.get("rebalance_anchor") or "utc_epoch"
+        state.get("rebalance_anchor") or risk_raw.get("rebalance_anchor") or "utc_epoch"
     ).strip().lower()
     if rebalance_anchor not in {"utc_epoch", "window_start"}:
         raise ValueError(f"rebalance_anchor must be 'utc_epoch' or 'window_start', got {rebalance_anchor!r}")
-    risk_dict["rebalance_anchor"] = rebalance_anchor
-    risk_cfg = RiskConfig(**risk_dict)
+    risk_cfg = _restore_saved_risk_config(
+        risk_raw,
+        rebalance_anchor=rebalance_anchor,
+    )
     cap = float(state["capital_usd"])
     min_notional = float(state["min_notional_usd"])
 

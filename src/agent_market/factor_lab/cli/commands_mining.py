@@ -188,7 +188,6 @@ def cmd_rank_export(args):
         venue=args.venue,
         timeframe=args.timeframe,
         data_venue=args.data_venue,
-        pairs=args.pairs,
         start=args.start,
         end=args.end,
         top_k=args.top_k,

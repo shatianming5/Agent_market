@@ -609,15 +609,8 @@ def compute_target_weights(
     gross_cap: float = 1.0,
     max_weight: Optional[float] = None,
     horizon_mode: str = "mh_decay_roll_4h_12h_24h",
-    top_k: int = 2,
     min_pairs_for_top_k: int = 8,
     low_pair_top_k: int = 2,
-    side_mode: str = "both",
-    net_cap: Optional[float] = None,
-    min_abs_score_z: float = 0.0,
-    hold_score_threshold: Optional[float] = None,
-    hold_buffer_k: int = 0,
-    score_z_2d: Optional[np.ndarray] = None,
     halt_mask: Optional[np.ndarray] = None,
     failclosed_policy: str = "hold_freeze",
     active_eval_mask: Optional[np.ndarray] = None,
@@ -635,9 +628,6 @@ def compute_target_weights(
 ) -> np.ndarray:
     """Single pure causal portfolio weight pipeline shared across research, FMZ gate, live, shadow, and Freqtrade."""
     anchor = _resolve_rebalance_anchor(rebalance_anchor)
-    s_mode = str(side_mode or "both").strip().lower()
-    if s_mode not in {"both", "long", "short"}:
-        raise ValueError(f"side_mode must be 'both', 'long', or 'short', got {side_mode!r}")
     w_mode = str(weighting or "").strip().lower()
     if w_mode not in {"top_k_2", "full_universe"}:
         raise ValueError(f"unsupported weighting={weighting!r}")
@@ -674,31 +664,12 @@ def compute_target_weights(
 
     scores = np.where(mask & np.isfinite(scores), scores, np.nan)
 
-    k_req = max(1, int(top_k))
-    min_z = float(min_abs_score_z or 0.0)
-    buf_k = max(0, int(hold_buffer_k or 0))
-    use_custom_sel = (s_mode != "both") or (min_z > 0.0) or (hold_score_threshold is not None) or (buf_k > 0)
-
     if w_mode == "full_universe":
         w_raw = _xs_rank_weights_2d(scores)
-        if s_mode == "long":
-            w_raw = np.maximum(w_raw, 0.0)
-        elif s_mode == "short":
-            w_raw = np.minimum(w_raw, 0.0)
     else:
-        w_raw = (
-            np.zeros((t_cnt, n_cnt), dtype=np.float64)
-            if use_custom_sel
-            else _topk_effective_weights_2d(
-                scores, mask, top_k=k_req, min_pairs_for_top_k=min_pairs_for_top_k, low_pair_top_k=low_pair_top_k
-            )
+        w_raw = _topk_effective_weights_2d(
+            scores, mask, top_k=2, min_pairs_for_top_k=min_pairs_for_top_k, low_pair_top_k=low_pair_top_k
         )
-
-    z_2d = (
-        np.asarray(score_z_2d, dtype=np.float64)
-        if (use_custom_sel and score_z_2d is not None and score_z_2d.shape == scores.shape and not neutralize_scores and not apply_horizon)
-        else (_xs_z_2d(scores) if use_custom_sel else None)
-    )
 
     policy = str(failclosed_policy or "hold_freeze").strip().lower()
     if policy not in {"hold_freeze", "flatten_zero"}:
@@ -732,10 +703,7 @@ def compute_target_weights(
     )
     lam_f = float(lam)
     cap_f = max(0.0, float(gross_cap))
-    net_cap_f = max(0.0, float(net_cap)) if net_cap is not None else None
     mw_f = float(max_weight) if (max_weight is not None and float(max_weight) > 0.0) else None
-    hold_thr = float(hold_score_threshold) if hold_score_threshold is not None else min_z
-    use_hyst = (buf_k > 0) or (hold_score_threshold is not None)
 
     out = np.zeros((t_cnt, n_cnt), dtype=np.float64)
     prev = np.zeros(n_cnt, dtype=np.float64)
@@ -752,54 +720,10 @@ def compute_target_weights(
             out[t] = prev
             continue
         if bool(rebal_mask[t]):
-            if w_mode == "top_k_2" and use_custom_sel:
-                wt = np.zeros(n_cnt, dtype=np.float64)
-                row = scores[t]
-                z_row = z_2d[t] if z_2d is not None else row
-                valid = np.flatnonzero(np.isfinite(row) & mask[t])
-                k_eff = _effective_top_k(
-                    len(valid), top_k=k_req, min_pairs=min_pairs_for_top_k, low_k=low_pair_top_k
-                )
-                if k_eff > 0:
-                    asc = valid[np.argsort(row[valid], kind="stable")]
-                    desc = valid[np.argsort(-row[valid], kind="stable")]
-                    if row[desc[0]] > row[asc[0]]:
-                        has_prev = use_hyst and bool(np.any(np.abs(prev) > 1e-12))
-
-                        def _pick(ordered: np.ndarray, sign: int, exclude: set[int]) -> List[int]:
-                            picked: List[int] = []
-                            if has_prev:
-                                for idx_c in ordered[: k_eff + buf_k]:
-                                    ic = int(idx_c)
-                                    if ic in exclude or len(picked) >= k_eff:
-                                        continue
-                                    if (prev[ic] > 1e-12 if sign > 0 else prev[ic] < -1e-12):
-                                        zv = float(z_row[ic]) if np.isfinite(z_row[ic]) else 0.0
-                                        if (zv if sign > 0 else -zv) >= hold_thr:
-                                            picked.append(ic)
-                            for idx_c in ordered[:k_eff]:
-                                ic = int(idx_c)
-                                if ic in exclude or ic in picked or len(picked) >= k_eff:
-                                    continue
-                                zv = float(z_row[ic]) if np.isfinite(z_row[ic]) else 0.0
-                                if min_z <= 0.0 or abs(zv) >= min_z:
-                                    picked.append(ic)
-                            return picked
-
-                        longs = _pick(desc, 1, set()) if s_mode in {"both", "long"} else []
-                        shorts = _pick(asc, -1, set(longs)) if s_mode in {"both", "short"} else []
-                        sleeves = (1 if s_mode in {"both", "long"} else 0) + (1 if s_mode in {"both", "short"} else 0)
-                        slot_w = 1.0 / float(max(1, sleeves * k_eff))
-                        if longs:
-                            wt[longs] = slot_w
-                        if shorts:
-                            wt[shorts] = -slot_w
-            else:
-                wt = np.where(mask[t], w_raw[t], 0.0)
-
+            wt = np.where(mask[t], w_raw[t], 0.0)
             if np.abs(wt).sum() <= 1e-12 or cap_f <= 0.0:
                 cur = np.zeros(n_cnt, dtype=np.float64)
-            elif not use_custom_sel:
+            else:
                 cur = wt if (lam_f <= 0.0 or np.abs(prev).sum() <= 1e-12) else (lam_f * prev + (1.0 - lam_f) * wt)
                 cur = np.where(mask[t], cur, 0.0)
                 live = mask[t]
@@ -828,30 +752,6 @@ def compute_target_weights(
                             cur = (pos * (bal / ps) if ps > 0 else 0.0) + (neg * (bal / ns) if ns > 0 else 0.0)
                         else:
                             cur = np.zeros(n_cnt, dtype=np.float64)
-            else:
-                cur = wt if (lam_f <= 0.0 or np.abs(prev).sum() <= 1e-12) else (lam_f * prev + (1.0 - lam_f) * wt)
-                cur = np.where(mask[t], cur, 0.0)
-                if s_mode == "long":
-                    cur = np.maximum(cur, 0.0)
-                elif s_mode == "short":
-                    cur = np.minimum(cur, 0.0)
-                g = float(np.abs(cur).sum())
-                eff_cap = min(cap_f, net_cap_f) if (s_mode != "both" and net_cap_f is not None) else cap_f
-                if g > 1e-12:
-                    cur = cur * (eff_cap / g) if (w_mode == "full_universe" or g > eff_cap + 1e-12 or s_mode != "both") else cur * cap_f
-                if mw_f is not None:
-                    cur = np.clip(cur, -mw_f, mw_f)
-                g2 = float(np.abs(cur).sum())
-                if g2 > cap_f + 1e-12:
-                    cur = cur * (cap_f / g2)
-                if net_cap_f is not None:
-                    pos_s = float(cur[cur > 0].sum())
-                    neg_s = float((-cur[cur < 0]).sum())
-                    net_s = pos_s - neg_s
-                    if net_s > net_cap_f + 1e-12 and pos_s > 1e-12:
-                        cur = np.where(cur > 0, cur * max(0.0, (net_cap_f + neg_s) / pos_s), cur)
-                    elif net_s < -(net_cap_f + 1e-12) and neg_s > 1e-12:
-                        cur = np.where(cur < 0, cur * max(0.0, (net_cap_f + pos_s) / neg_s), cur)
             prev = cur
         else:
             prev = np.where(mask[t], prev, 0.0)
@@ -1050,8 +950,6 @@ def build_rank_signals(
 
     score_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
     score_2d[t_codes, p_codes] = merged["rp_score"].to_numpy(dtype=np.float64)
-    score_z_grid = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
-    score_z_grid[t_codes, p_codes] = merged["rp_score_z"].to_numpy(dtype=np.float64)
     close_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
     close_2d[t_codes, p_codes] = pd.to_numeric(merged["close"], errors="coerce").to_numpy(dtype=np.float64)
     vol_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
@@ -1088,7 +986,6 @@ def build_rank_signals(
     horizon_mode = str(getattr(cfg, "horizon_mode", "mh_decay_roll_4h_12h_24h") or "mh_decay_roll_4h_12h_24h")
     failclosed_policy = str(getattr(cfg, "failclosed_policy", "hold_freeze") or "hold_freeze")
     gross_cap = float(getattr(cfg, "gross_cap", 1.0))
-    net_cap = getattr(cfg, "net_cap", None)
     single_cap = getattr(cfg, "single_pair_cap", None)
     max_weight = float(single_cap) if (single_cap is not None and 0.0 < float(single_cap) < gross_cap) else None
 
@@ -1104,15 +1001,8 @@ def build_rank_signals(
         gross_cap=gross_cap,
         max_weight=max_weight,
         horizon_mode=horizon_mode,
-        top_k=int(getattr(cfg, "top_k", 2) or 2),
         min_pairs_for_top_k=int(getattr(cfg, "min_pairs_for_top_k", 8) or 8),
         low_pair_top_k=int(getattr(cfg, "low_pair_top_k", 2) or 2),
-        side_mode=str(getattr(cfg, "side_mode", "both") or "both"),
-        net_cap=float(net_cap) if net_cap is not None else None,
-        min_abs_score_z=float(getattr(cfg, "min_abs_score_z", 0.0) or 0.0),
-        hold_score_threshold=getattr(cfg, "hold_score_threshold", None),
-        hold_buffer_k=int(getattr(cfg, "hold_buffer_k", 0) or 0),
-        score_z_2d=score_z_grid,
         halt_mask=halt_vec,
         failclosed_policy=failclosed_policy,
         active_eval_mask=eval_mask,
