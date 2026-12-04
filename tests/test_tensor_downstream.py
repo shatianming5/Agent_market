@@ -72,56 +72,56 @@ def test_live_last_bar_equals_batch_value() -> None:
         np.testing.assert_allclose(got.sort_index().to_numpy(), want.sort_index().to_numpy(), rtol=0, atol=1e-12)
 
 
-def test_strategy_startup_candles_cover_the_tensor_lookback(tmp_path, monkeypatch) -> None:
+def test_strategy_startup_candles_cover_the_tensor_lookback(tmp_path) -> None:
     import importlib.util
     from pathlib import Path
 
     long_expr = tf.encode("def slow(raw, ops, s):\n    return ops.ewm(raw['close'], s)\n", "slow", {"s": 60})
     sf = tmp_path / "selected_factors.json"
     sf.write_text(json.dumps({"factors": [{"name": "slow", "expression": long_expr, "neutralized_ic": 0.05}]}))
-    monkeypatch.setenv("RP_SELECTED_FACTORS_FILE", str(sf))
-    monkeypatch.setenv("RP_SIGNAL_MODE", "live")
     path = Path(__file__).resolve().parents[1] / "user_data" / "strategies" / "ELRankPortfolioLeverageStrategy.py"
     spec = importlib.util.spec_from_file_location("startup_strat_mod", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     w = tf.lookback_bars(long_expr)
     assert w > 240
-    assert mod.ELRankPortfolioLeverageStrategy({}).startup_candle_count == w + 1
+    strat = mod.ELRankPortfolioLeverageStrategy({
+        "factor_lab_shadow": {"selected_factors_file": str(sf), "signal_mode": "live"},
+    })
+    assert strat.startup_candle_count == w + 1
 
 
-def _strategy(tmp_path, monkeypatch, expression: str, *, timeframe: str | None = "1h"):
+def _strategy(tmp_path, expression: str, *, timeframe: str | None = "1h"):
     import importlib.util
     from pathlib import Path
 
     sf = tmp_path / "selected_factors.json"
     sf.write_text(json.dumps({"factors": [{"name": "f", "expression": expression, "neutralized_ic": 0.05}]}))
-    monkeypatch.setenv("RP_SELECTED_FACTORS_FILE", str(sf))
-    monkeypatch.setenv("RP_SIGNAL_MODE", "live")
+    shadow_cfg: dict[str, object] = {"selected_factors_file": str(sf), "signal_mode": "live"}
+    cfg: dict[str, object] = {"factor_lab_shadow": shadow_cfg}
     if timeframe is not None:
-        monkeypatch.setenv("RP_TIMEFRAME", timeframe)
-    else:
-        monkeypatch.delenv("RP_TIMEFRAME", raising=False)
+        shadow_cfg["timeframe"] = timeframe
+        cfg["timeframe"] = timeframe
     path = Path(__file__).resolve().parents[1] / "user_data" / "strategies" / "ELRankPortfolioLeverageStrategy.py"
     spec = importlib.util.spec_from_file_location("startup_strat_mod2", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.ELRankPortfolioLeverageStrategy({})
+    return mod.ELRankPortfolioLeverageStrategy(cfg)
 
 
-def test_strategy_default_timeframe_fallback_is_4h(tmp_path, monkeypatch) -> None:
+def test_strategy_default_timeframe_fallback_is_4h(tmp_path) -> None:
     expr = tf.encode("def f(raw, ops, w):\n    return ops.ts_z(raw['close'], w)\n", "f", {"w": 12})
-    strat = _strategy(tmp_path, monkeypatch, expr, timeframe=None)
+    strat = _strategy(tmp_path, expr, timeframe=None)
     assert strat.timeframe == "4h"
 
 
-def test_startup_candles_cover_derived_column_warmup_and_live_scores_are_nonzero(tmp_path, monkeypatch) -> None:
+def test_startup_candles_cover_derived_column_warmup_and_live_scores_are_nonzero(tmp_path) -> None:
     """ts_z over rv_72, which live mode builds from the same candles: W + 72 bars, not W, before the first score."""
     from agent_market.factor_lab.rank_portfolio_models import RiskConfig
 
     expr = tf.encode("def f(raw, ops, w):\n    return ops.ts_z(raw['rv_72'], w)\n", "f", {"w": 210})
     assert rank_portfolio_signals.factor_warmup_bars(expr) == tf.lookback_bars(expr) + 72 == 209 + 72
-    startup = _strategy(tmp_path, monkeypatch, expr).startup_candle_count
+    startup = _strategy(tmp_path, expr).startup_candle_count
     assert startup >= 209 + 72 + 1 and startup >= 24 * 30 + 1  # 1h: the 30-day rp_volume_ratio window too
 
     rng = np.random.default_rng(3)
@@ -131,9 +131,9 @@ def test_startup_candles_cover_derived_column_warmup_and_live_scores_are_nonzero
         close = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, startup)))
         ohlcv[pair] = pd.DataFrame({"date": dates, "open": close, "high": close * 1.01, "low": close * 0.99,
                                     "close": close, "volume": rng.lognormal(10, 1, startup)})
-    risk_cfg = RiskConfig(gross_cap=2.0, net_cap=1.0, single_pair_cap=1.0, risk_per_trade=0.05, top_k=1,
+    risk_cfg = RiskConfig(gross_cap=2.0, net_cap=1.0, single_pair_cap=1.0, top_k=1,
                           min_pairs_for_top_k=4, low_pair_top_k=1, side_mode="both", min_abs_score_z=0.0,
-                          rebalance_hours=1, timeframe="1h", edge_mode="off")
+                          rebalance_hours=1, timeframe="1h", basis="raw", horizon_mode="single_4h")
     factors = [_factor("f", expr)]
 
     def last_bar(rows: int) -> pd.DataFrame:

@@ -6,7 +6,7 @@
 
 `factor-lab` 是 `Agent_market` 的瘦身维护分支，只维护 **Factor Lab 研究 CLI**：`scripts/factor_lab.py` + `src/agent_market/factor_lab/`。
 
-完整旧仓库（`wq_brain`、`agent_flow`、`server/`、`web/`、`workspace/`、`ws_production/`、`configs/`、其余 scripts / tests / docs）保存在 `main`（`f2fc12c`）和本地注解 tag `archive/full-repo-f2fc12c`。需要那些功能时切过去，不要在本分支重新引入。
+完整旧仓库（`wq_brain`、`agent_flow`、`server/`、`web/`、`workspace/`、`ws_production/`、`configs/`、其余 scripts / tests / docs）保存在 `main`（`f2fc12c`）和本地注解 tag `archive/full-repo-f2fc12c`；Gate 3 验收纯基线与全部 17 个 Phase 2/pre-holdout 实验脚本保存在本地注解 tag `archive/gate3-phase3-baseline`（`49ff2fc`）。需要那些功能或历史复现时切过去，不要在本分支重新引入。
 
 ## 2. 文件地图
 

@@ -60,10 +60,10 @@ python scripts/factor_lab.py data coinglass-pro --timeframe 4h                  
 python scripts/factor_lab.py lsr-collect --mode trader                          # LSR 聪明钱/巨鲸自选池快照落盘
 python scripts/factor_lab.py features all
 python scripts/factor_lab.py features cg lsr                                    # 严格无前视合并 Coinglass (含4h MTF) 与 LSR 特征
-python scripts/factor_lab.py mine --tag exp1 --rounds 5   # 5 阶段 Agentic workflow（默认 --stop-before-holdout=True, Lean_K2），--agent auto = 本机 claude CLI（也可 --agent openai）
+python scripts/factor_lab.py mine --tag exp1 --rounds 5   # 5 阶段 Agentic workflow（默认 4h/okx、--stop-before-holdout=True、Lean_K2、unified 风控），--agent auto = 本机 claude CLI（也可 --agent openai）
 python scripts/factor_lab.py validate user_data/freqai_expressions_exp1.json --start 2025-11-02 --end 2026-02-27
-python scripts/factor_lab.py rank-backtest --tag exp1 --venue okx --top-k 2 --gross-cap 1 --start 2025-12-01 --end 2026-04-12
-python scripts/factor_lab.py factor-pnl --expressions-file user_data/freqai_expressions_exp1.json --timeframe 4h --start 2025-11-02 --end 2026-02-27   # 美元账单 + 单因子贡献
+python scripts/factor_lab.py rank-backtest --tag exp1 --start 2025-12-01 --end 2026-04-12   # 默认 --timeframe 4h --data-venue okx --venue okx --risk-profile unified（top_k=2, gross_cap=1.0, 48h 调仓）
+python scripts/factor_lab.py factor-pnl --expressions-file user_data/freqai_expressions_exp1.json --start 2025-11-02 --end 2026-02-27   # 美元账单 + 单因子贡献（默认 4h/okx/unified）
 python scripts/factor_lab.py lsr-ranking --sort delta_30m_abs --limit 20        # 去噪 LSR 异动排行榜
 python scripts/factor_lab.py consensus-brake --symbols BTC,ETH,SOL --with-funding-arb  # KOL 大周期风控刹车 + 费率套利扫描
 python scripts/factor_lab.py fmz-basket build --raw-root <raw root>             # FMZ 554997 篮子策略：数据包 + FMZ 源码（pull / backtest 见 docs/features/factor_lab/fmz_basket.md）

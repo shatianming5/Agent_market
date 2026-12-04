@@ -648,14 +648,11 @@ def evaluate_live_rank_panel(
     feature_panel = pd.concat(enriched_frames, ignore_index=True).sort_values(["__pair__", "date"]).reset_index(drop=True)
     venue_panel = pd.concat(venue_frames, ignore_index=True).sort_values(["__pair__", "date"]).reset_index(drop=True)
 
-    is_unified = str(getattr(risk_cfg, "weighting", "legacy") or "legacy").strip().lower() != "legacy"
     scores, score_report = compute_ensemble_scores(
         feature_panel,
         selected_factors,
-        basis=str(getattr(risk_cfg, "basis", "lean_k2") or "lean_k2") if is_unified else "raw",
-        horizon_mode=str(getattr(risk_cfg, "horizon_mode", "mh_decay_roll_4h_12h_24h") or "mh_decay_roll_4h_12h_24h")
-        if is_unified
-        else "single_4h",
+        basis=str(getattr(risk_cfg, "basis", "lean_k2") or "lean_k2"),
+        horizon_mode=str(getattr(risk_cfg, "horizon_mode", "mh_decay_roll_4h_12h_24h") or "mh_decay_roll_4h_12h_24h"),
         strict_failclosed=eff_strict_fc,
         trading_start=trading_start,
     )

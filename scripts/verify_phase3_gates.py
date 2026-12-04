@@ -753,9 +753,8 @@ def _verify_group_c(pool: Dict[str, Any]) -> Dict[str, Any]:
         ["date", "__pair__", "open", "high", "low", "close"],
     ].copy()
     base_sub_df["pair"] = base_sub_df["__pair__"]
-    base_sub_df["rp_stop_pct"] = 0.99
     base_sub_df["rp_liq_distance"] = 999.0
-    rcfg_c = RiskConfig.from_profile("unified", timeframe="4h", stop_mode="none")
+    rcfg_c = RiskConfig.from_profile("unified", timeframe="4h")
     rcfg_c.fee_rate = OOS50_TAKER_FEE
     rcfg_c.slippage = OOS50_SLIPPAGE
 
@@ -979,7 +978,7 @@ def _verify_group_d() -> Dict[str, Any]:
         dates=dates_idx, bar_minutes=240, epoch_anchor=None, rebalance_anchor="utc_epoch",
     )
     rcfg_t1 = RiskConfig.from_profile(
-        "unified", timeframe="4h", stop_mode="none", edge_mode="off",
+        "unified", timeframe="4h",
         rebalance_hours=48, rebalance_bars=12, min_abs_score_z=0.0, strict_sidecar_failclosed=True,
         rebalance_anchor="utc_epoch",
     )
@@ -1029,13 +1028,12 @@ def _verify_group_d() -> Dict[str, Any]:
             "exchange": {"name": "okx", "key": "", "secret": "", "password": "", "pair_whitelist": [f"{p}:USDT" for p in pairs]},
             "factor_lab_shadow": {
                 "expressions_file": str(expr_p), "basis": "lean_k2", "weighting": "top_k_2",
-                "rebalance_hours": 48, "rebalance_bars": 12, "stop_mode": "none", "edge_mode": "off",
+                "rebalance_hours": 48, "rebalance_bars": 12,
                 "score_threshold": 0.0, "strict_sidecar_failclosed": True,
             },
         }), encoding="utf-8")
         old_ud = os.environ.get("AGENT_MARKET_USER_DATA_ROOT")
         old_ar = os.environ.get("AGENT_MARKET_ARTIFACTS_ROOT")
-        old_mode = os.environ.get("RP_SIGNAL_MODE")
         os.environ["AGENT_MARKET_USER_DATA_ROOT"] = str(udir)
         os.environ["AGENT_MARKET_ARTIFACTS_ROOT"] = str(td_p / "artifacts")
         try:
@@ -1046,9 +1044,10 @@ def _verify_group_d() -> Dict[str, Any]:
             sh_sig = pd.read_feather(td_p / "shadow" / "g3_t1" / "shadow_signals.feather")
             g_shadow = sh_sig.pivot(index="date", columns="pair", values="rp_target_weight").reindex(index=dates[80:], columns=pairs).to_numpy()
 
-            strat = ELRankPortfolioLeverageStrategy({"dry_run_wallet": 10000.0, "factor_lab_shadow": {
+            strat = ELRankPortfolioLeverageStrategy({"dry_run_wallet": 10000.0, "timeframe": "4h", "factor_lab_shadow": {
+                "signal_mode": "live", "timeframe": "4h",
                 "expressions_file": str(expr_p), "basis": "lean_k2", "weighting": "top_k_2",
-                "rebalance_hours": 48, "rebalance_bars": 12, "stop_mode": "none", "edge_mode": "off",
+                "rebalance_hours": 48, "rebalance_bars": 12,
                 "score_threshold": 0.0, "strict_sidecar_failclosed": True, "trading_start": ts_start.isoformat(),
             }})
             strat.timeframe = "4h"
@@ -1056,7 +1055,6 @@ def _verify_group_d() -> Dict[str, Any]:
                 current_whitelist=lambda: [f"{p}:USDT" for p in pairs],
                 ohlcv=lambda pair, tf: ohlcv_by_pair[pair.split(":")[0]],
             )
-            os.environ["RP_SIGNAL_MODE"] = "live"
             st_rows = []
             for p in pairs:
                 ind = strat.populate_indicators(ohlcv_by_pair[p], {"pair": f"{p}:USDT"})
@@ -1064,7 +1062,7 @@ def _verify_group_d() -> Dict[str, Any]:
                 st_rows.append(ind[["date", "pair", "rp_target_weight"]])
             g_strat = pd.concat(st_rows, ignore_index=True).pivot(index="date", columns="pair", values="rp_target_weight").reindex(index=dates[80:], columns=pairs).to_numpy()
         finally:
-            for k_env, v_old in (("AGENT_MARKET_USER_DATA_ROOT", old_ud), ("AGENT_MARKET_ARTIFACTS_ROOT", old_ar), ("RP_SIGNAL_MODE", old_mode)):
+            for k_env, v_old in (("AGENT_MARKET_USER_DATA_ROOT", old_ud), ("AGENT_MARKET_ARTIFACTS_ROOT", old_ar)):
                 if v_old is None:
                     os.environ.pop(k_env, None)
                 else:
@@ -1091,7 +1089,7 @@ def _verify_group_d() -> Dict[str, Any]:
     cfg_t2 = mining.MiningConfig(
         timeframe="4h", data_venue="okx", purify_basis="lean_k2",
         portfolio_gate_rebalance_hours=48, portfolio_gate_side_mode="both",
-        portfolio_gate_stop_mode="none", portfolio_gate_score_threshold=0.0,
+        portfolio_gate_score_threshold=0.0,
         portfolio_gate_min_trades=2, portfolio_gate_min_final_equity=0.5,
         portfolio_gate_max_drawdown_pct=50.0,
     )
@@ -1207,9 +1205,10 @@ def _verify_group_d() -> Dict[str, Any]:
         }), encoding="utf-8")
         ts_t3 = dates_t3[80]
         wallet = 10_000.0
-        strat_t3 = ELRankPortfolioLeverageStrategy({"dry_run_wallet": wallet, "factor_lab_shadow": {
+        strat_t3 = ELRankPortfolioLeverageStrategy({"dry_run_wallet": wallet, "timeframe": "4h", "factor_lab_shadow": {
+            "signal_mode": "live", "timeframe": "4h",
             "expressions_file": str(expr_t3), "basis": "lean_k2", "weighting": "top_k_2",
-            "rebalance_hours": 48, "rebalance_bars": 12, "stop_mode": "none", "edge_mode": "off",
+            "rebalance_hours": 48, "rebalance_bars": 12,
             "score_threshold": 0.0, "strict_sidecar_failclosed": True, "trading_start": ts_t3.isoformat(),
         }})
         strat_t3.timeframe = "4h"
@@ -1217,21 +1216,13 @@ def _verify_group_d() -> Dict[str, Any]:
             current_whitelist=lambda: [f"{p}:USDT" for p in pairs_t3],
             ohlcv=lambda pair, tf: ohlcv_t3[pair.split(":")[0]],
         )
-        old_mode = os.environ.get("RP_SIGNAL_MODE")
-        os.environ["RP_SIGNAL_MODE"] = "live"
-        try:
-            trends_t3 = {}
-            for p in pairs_t3:
-                ind = strat_t3.populate_indicators(ohlcv_t3[p], {"pair": f"{p}:USDT"})
-                ind = strat_t3.populate_exit_trend(strat_t3.populate_entry_trend(ind, {"pair": f"{p}:USDT"}), {"pair": f"{p}:USDT"})
-                for c in ("enter_long", "enter_short", "exit_long", "exit_short"):
-                    ind[c] = ind[c].fillna(0).astype(int)
-                trends_t3[p] = ind
-        finally:
-            if old_mode is None:
-                os.environ.pop("RP_SIGNAL_MODE", None)
-            else:
-                os.environ["RP_SIGNAL_MODE"] = old_mode
+        trends_t3 = {}
+        for p in pairs_t3:
+            ind = strat_t3.populate_indicators(ohlcv_t3[p], {"pair": f"{p}:USDT"})
+            ind = strat_t3.populate_exit_trend(strat_t3.populate_entry_trend(ind, {"pair": f"{p}:USDT"}), {"pair": f"{p}:USDT"})
+            for c in ("enter_long", "enter_short", "exit_long", "exit_short"):
+                ind[c] = ind[c].fillna(0).astype(int)
+            trends_t3[p] = ind
 
         strat_t3.dp = SimpleNamespace(
             current_whitelist=lambda: [f"{p}:USDT" for p in pairs_t3],

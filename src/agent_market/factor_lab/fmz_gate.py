@@ -40,9 +40,8 @@ def _ms(value: Any) -> int:
 
 
 def build_pack(signals: pd.DataFrame, risk_cfg: RiskConfig, *, end: Any, min_notional_usd: float) -> Dict[str, Any]:
-    """``{signal bar open ms: {coin: [target weight, stop_pct, liq_distance]}}`` for the bars where any of the
-    three differs from the previous bar's, the rebalance bars (where the local ledger lets a stopped side back
-    in), plus what the strategy needs to trade them.
+    """``{signal bar open ms: {coin: [target weight, liq_distance]}}`` for the bars where either differs from the
+    previous bar's, the rebalance bars, plus what the strategy needs to trade them.
 
     FMZ acts on a signal bar when the next bar opens, so bars whose next bar opens at or after ``end`` are left
     out (the local ledger books no P&L on them either).
@@ -56,13 +55,13 @@ def build_pack(signals: pd.DataFrame, risk_cfg: RiskConfig, *, end: Any, min_not
         ms = _ms(date)
         if ms + bar_ms >= end_ms:
             break
-        if "rp_rebalance" not in g or g["rp_rebalance"].any():  # without the column the ledger latches no stop
+        if "rp_rebalance" not in g or g["rp_rebalance"].any():
             rebalances.append(str(ms))
         g = g[g["rp_target_weight"].abs() > 1e-12]
-        cur = {str(p).split(":")[0].replace("/", "_"):  # 0 -> 0.02 / 999.0: as _side_returns
-               [float(w), float(s) if float(s) > 0 else 0.02, float(q) if float(q) > 0 else 999.0]
-               for p, w, s, q in zip(g["pair"], g["rp_target_weight"], g["rp_stop_pct"], g["rp_liq_distance"])}
-        if cur != prev:  # the ledger reads stop and liquidation distance from every row, not only on weight changes
+        cur = {str(p).split(":")[0].replace("/", "_"):  # 0 -> 999.0: as _side_returns
+               [float(w), float(q) if float(q) > 0 else 999.0]
+               for p, w, q in zip(g["pair"], g["rp_target_weight"], g["rp_liq_distance"])}
+        if cur != prev:  # the ledger reads liquidation distance from every row, not only on weight changes
             targets[str(ms)] = cur
         prev = cur
     return {
@@ -71,10 +70,8 @@ def build_pack(signals: pd.DataFrame, risk_cfg: RiskConfig, *, end: Any, min_not
         "targets": targets,
         "rebalances": rebalances,
         "risk": {
-            "daily_loss_limit": float(risk_cfg.daily_loss_limit), "weekly_loss_limit": float(risk_cfg.weekly_loss_limit),
-            "drawdown_safe_mode": float(risk_cfg.drawdown_safe_mode),
-            "leverage": int(math.ceil(float(risk_cfg.leverage_cap))), "min_notional_usd": float(min_notional_usd),
-            "stop_mode": str(risk_cfg.stop_mode or "stateful").strip().lower(),
+            "leverage": int(math.ceil(float(risk_cfg.leverage_cap))),
+            "min_notional_usd": float(min_notional_usd),
         },
     }
 

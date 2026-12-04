@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -72,17 +71,15 @@ def _pair_token(pair: str) -> str:
 class ELRankPortfolioLeverageStrategy(IStrategy):
     """Cross-sectional rank portfolio strategy supporting both live candle-by-candle self-evaluation and static signal feathers."""
 
-    timeframe = (os.environ.get("RP_TIMEFRAME") or "4h").strip() or "4h"
+    timeframe = "4h"
     can_short = True
     minimal_roi = {"0": 100.0}
-    stoploss = -0.30
-    use_custom_stoploss = True
+    stoploss = -0.99
+    use_custom_stoploss = False
     use_exit_signal = True
     position_adjustment_enable = True
     process_only_new_candles = True
-    startup_candle_count: int = (
-        1 if (os.environ.get("RP_SIGNAL_MODE") or "auto").strip().lower() == "static" else 240
-    )
+    startup_candle_count: int = 240
 
     _signals_by_pair: Dict[str, DataFrame]
     _signal_dir: Optional[Path] = None
@@ -97,16 +94,24 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
             super().__init__()
             if not hasattr(self, "config"):
                 self.config = dict(config or {})
+        cfg_tf = (self.config or {}).get("timeframe") if isinstance(getattr(self, "config", None), dict) else None
+        scfg = self._shadow_config()
+        eff_tf = str(scfg.get("timeframe") or cfg_tf or self.timeframe).strip()
+        if eff_tf:
+            self.timeframe = eff_tf
         self.reset_signal_cache()
-        if self._signal_mode() != "static":
+        if self._signal_mode() == "static":
+            self.startup_candle_count = 1
+        else:
             from agent_market.factor_lab.timeframes import bars_for_hours
 
             # factor look-back + derived-column warmup, and the 30-day rp_volume_ratio window of the risk columns
             self.startup_candle_count = max(240, self._live_factor_lookback_bars() + 1,
                                             bars_for_hours(24 * 30, str(getattr(self, "timeframe", "4h"))) + 1)
-        if self._effective_stop_mode() == "none":
-            self.stoploss = -0.99
-            self.use_custom_stoploss = False
+
+    def _shadow_config(self) -> Dict[str, Any]:
+        raw_scfg = (self.config or {}).get("factor_lab_shadow") if isinstance(getattr(self, "config", None), dict) else None
+        return dict(raw_scfg) if isinstance(raw_scfg, dict) else {}
 
     def _live_factor_lookback_bars(self) -> int:
         """Longest warmup of the factors live mode evaluates: look-back (DSL windows or a tensor factor's W(f)) plus
@@ -114,48 +119,21 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
         from agent_market.factor_lab.live_evaluator import load_live_selected_factors
         from agent_market.factor_lab.rank_portfolio_signals import factor_warmup_bars
 
-        raw_scfg = (self.config or {}).get("factor_lab_shadow") if isinstance(self.config, dict) else None
-        scfg: Dict[str, Any] = dict(raw_scfg) if isinstance(raw_scfg, dict) else {}
+        scfg = self._shadow_config()
         try:
             factors, _ = load_live_selected_factors(
-                expressions_file=os.environ.get("RP_EXPRESSIONS_FILE") or scfg.get("expressions_file") or None,
-                selected_factors_file=os.environ.get("RP_SELECTED_FACTORS_FILE") or scfg.get("selected_factors_file") or None,
-                tag=os.environ.get("RP_TAG") or scfg.get("tag") or None,
-                max_factors=int(self._env_float("RP_MAX_FACTORS", float(scfg.get("max_factors", 30.0)))),
+                expressions_file=scfg.get("expressions_file") or None,
+                selected_factors_file=scfg.get("selected_factors_file") or None,
+                tag=scfg.get("tag") or None,
+                max_factors=int(scfg.get("max_factors", 30)),
             )
         except (FileNotFoundError, ValueError):  # no factor file yet: live evaluation reports it per candle
             return 0
         return max((factor_warmup_bars(f.expression) for f in factors), default=0)
 
-    def _effective_stop_mode(self) -> str:
-        raw = os.environ.get("RP_STOP_MODE")
-        if raw in (None, ""):
-            scfg = (self.config or {}).get("factor_lab_shadow") if isinstance(getattr(self, "config", None), dict) else None
-            if isinstance(scfg, dict) and scfg.get("stop_mode") is not None:
-                raw = str(scfg.get("stop_mode"))
-        mode = str(raw or "stateful").strip().lower()
-        return mode if mode in {"stateful", "none"} else "stateful"
-
-    @staticmethod
-    def _env_float(name: str, default: float) -> float:
-        raw = os.environ.get(name)
-        if raw in (None, ""):
-            return float(default)
-        try:
-            return float(raw)
-        except Exception:
-            return float(default)
-
-    @staticmethod
-    def _env_bool(name: str, default: bool = False) -> bool:
-        raw = os.environ.get(name)
-        if raw in (None, ""):
-            return default
-        return str(raw).strip().lower() in {"1", "true", "yes", "on"}
-
-    @staticmethod
-    def _signal_mode() -> str:
-        mode = (os.environ.get("RP_SIGNAL_MODE") or "auto").strip().lower()
+    def _signal_mode(self) -> str:
+        scfg = self._shadow_config()
+        mode = str(scfg.get("signal_mode") or "auto").strip().lower()
         return mode if mode in {"auto", "live", "static"} else "auto"
 
     def reset_signal_cache(self) -> None:
@@ -168,19 +146,21 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
     def _resolve_signal_dir(self) -> Path:
         if self._signal_dir is not None:
             return self._signal_dir
-        env_dir = os.environ.get("RP_SIGNAL_DIR")
-        if env_dir:
-            path = _paths().resolve_repo_path(env_dir)
+        scfg = self._shadow_config()
+        cfg_dir = scfg.get("signal_dir")
+        if cfg_dir:
+            path = _paths().resolve_repo_path(str(cfg_dir))
             self._signal_dir = path
             return path
-        tag = os.environ.get("RP_TAG", "gpt54_purealpha_v2_full1000_fix1")
-        path = _paths().artifacts_root() / "rank_portfolio" / tag / "signals"
-        if path.exists():
-            self._signal_dir = path
-            return path
+        tag = str(scfg.get("tag") or "").strip()
+        if tag:
+            path = _paths().artifacts_root() / "rank_portfolio" / tag / "signals"
+            if path.exists():
+                self._signal_dir = path
+                return path
         root = _paths().artifacts_root() / "rank_portfolio"
         candidates = sorted(root.glob("*/signals"), key=lambda p: p.stat().st_mtime, reverse=True) if root.exists() else []
-        self._signal_dir = candidates[0] if candidates else path
+        self._signal_dir = candidates[0] if candidates else (root / (tag or "default") / "signals")
         return self._signal_dir
 
     def _load_pair_signals(self, pair: str) -> DataFrame:
@@ -208,12 +188,12 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
         if sig.empty:
             sig = pd.DataFrame(columns=[
                 "date", "rp_score", "rp_rank", "rp_side", "rp_target_weight",
-                "rp_leverage", "rp_stop_pct", "rp_kill_mode", "rp_rebalance",
+                "rp_leverage", "rp_kill_mode", "rp_rebalance",
                 "rp_exit_long", "rp_exit_short",
             ])
         keep = [
             "date", "rp_score", "rp_score_z", "rp_rank", "rp_side",
-            "rp_target_weight", "rp_leverage", "rp_stop_pct", "rp_liq_distance", "rp_kill_mode",
+            "rp_target_weight", "rp_leverage", "rp_liq_distance", "rp_kill_mode",
             "rp_rebalance", "rp_exit_long", "rp_exit_short",
         ]
         keep = [col for col in keep if col in sig.columns]
@@ -254,14 +234,13 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
             evaluate_live_rank_panel,
             load_live_selected_factors,
         )
-        from agent_market.factor_lab.rank_portfolio_models import RISK_PROFILE_AGGRESSIVE, RiskConfig
+        from agent_market.factor_lab.rank_portfolio_models import RISK_PROFILE_UNIFIED, RiskConfig
 
         panel = self._collect_dp_ohlcv_panel(pair, current_df)
         if not panel:
             return pd.DataFrame()
 
-        raw_scfg = (self.config or {}).get("factor_lab_shadow") if isinstance(self.config, dict) else None
-        shadow_cfg: Dict[str, Any] = dict(raw_scfg) if isinstance(raw_scfg, dict) else {}
+        shadow_cfg = self._shadow_config()
         shadow_cfg_items = tuple(sorted((str(k), repr(v)) for k, v in shadow_cfg.items()))
 
         key_items = []
@@ -269,154 +248,93 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
             sub = panel[p_name]
             max_ts = pd.to_datetime(sub["date"], utc=True).max()
             key_items.append((p_name, int(len(sub)), int(max_ts.value) if pd.notna(max_ts) else -1))
-        rp_env_items = tuple(sorted((k, v) for k, v in os.environ.items() if k.startswith("RP_")))
-        brake_env_path = os.environ.get("RP_CONSENSUS_BRAKE_FILE") or str(shadow_cfg.get("consensus_brake_file") or "")
+        brake_cfg_path = str(shadow_cfg.get("consensus_brake_file") or "")
         brake_mtime = -1
-        if brake_env_path:
+        if brake_cfg_path:
             try:
-                bp = _paths().resolve_repo_path(brake_env_path)
+                bp = _paths().resolve_repo_path(brake_cfg_path)
                 brake_mtime = bp.stat().st_mtime_ns if bp.exists() else -1
             except Exception:
                 brake_mtime = -1
         cache_key = (
             self.timeframe,
-            rp_env_items,
             shadow_cfg_items,
             brake_mtime,
             tuple(key_items),
         )
         base_pair = str(pair).split(":")[0]
         if self._live_cache_key != cache_key:
-            expr_file = os.environ.get("RP_EXPRESSIONS_FILE") or shadow_cfg.get("expressions_file") or None
-            sf_file = os.environ.get("RP_SELECTED_FACTORS_FILE") or shadow_cfg.get("selected_factors_file") or None
-            tag = os.environ.get("RP_TAG") or shadow_cfg.get("tag") or None
-            max_factors_default = float(shadow_cfg.get("max_factors", 30.0))
-            max_factors = int(self._env_float("RP_MAX_FACTORS", max_factors_default))
             factors, factor_meta = load_live_selected_factors(
-                expressions_file=expr_file,
-                selected_factors_file=sf_file,
-                tag=tag,
-                max_factors=max_factors,
+                expressions_file=shadow_cfg.get("expressions_file") or None,
+                selected_factors_file=shadow_cfg.get("selected_factors_file") or None,
+                tag=shadow_cfg.get("tag") or None,
+                max_factors=int(shadow_cfg.get("max_factors", 30)),
             )
-            profile = (
-                os.environ.get("RP_RISK_PROFILE")
-                or str(shadow_cfg.get("risk_profile") or RISK_PROFILE_AGGRESSIVE)
-            ).strip() or RISK_PROFILE_AGGRESSIVE
+            profile = str(shadow_cfg.get("risk_profile") or RISK_PROFILE_UNIFIED).strip() or RISK_PROFILE_UNIFIED
 
-            def _opt_float(env_key: str, cfg_key: str) -> Optional[float]:
-                raw = os.environ.get(env_key)
-                if raw not in (None, ""):
-                    return float(raw)
+            def _opt_float(cfg_key: str) -> Optional[float]:
                 val = shadow_cfg.get(cfg_key)
                 return float(val) if val is not None else None
 
-            def _opt_int(env_key: str, cfg_key: str) -> Optional[int]:
-                raw = os.environ.get(env_key)
-                if raw not in (None, ""):
-                    return int(raw)
+            def _opt_int(cfg_key: str) -> Optional[int]:
                 val = shadow_cfg.get(cfg_key)
                 return int(val) if val is not None else None
 
-            def _opt_str(env_key: str, cfg_key: str) -> Optional[str]:
-                raw = os.environ.get(env_key)
-                if raw not in (None, ""):
-                    return str(raw)
+            def _opt_str(cfg_key: str) -> Optional[str]:
                 val = shadow_cfg.get(cfg_key)
                 return str(val) if val is not None else None
 
-            def _opt_bool(env_key: str, cfg_key: str) -> Optional[bool]:
-                raw = os.environ.get(env_key)
-                if raw not in (None, ""):
-                    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+            def _opt_bool(cfg_key: str) -> Optional[bool]:
                 val = shadow_cfg.get(cfg_key)
                 return bool(val) if val is not None else None
 
-            has_env_rebal = any(
-                os.environ.get(k) not in (None, "")
-                for k in ("RP_REBALANCE_BARS", "RP_REBALANCE_MINUTES", "RP_REBALANCE_HOURS")
+            rebal_bars = int(shadow_cfg["rebalance_bars"]) if shadow_cfg.get("rebalance_bars") is not None else None
+            rebal_min = int(shadow_cfg["rebalance_minutes"]) if shadow_cfg.get("rebalance_minutes") is not None else None
+            rebal_hrs = (
+                int(shadow_cfg["rebalance_hours"])
+                if (rebal_min is None and rebal_bars is None and shadow_cfg.get("rebalance_hours") is not None)
+                else None
             )
-            if has_env_rebal:
-                rebal_bars = (
-                    int(os.environ["RP_REBALANCE_BARS"])
-                    if os.environ.get("RP_REBALANCE_BARS") not in (None, "")
-                    else None
-                )
-                rebal_min = (
-                    int(os.environ["RP_REBALANCE_MINUTES"])
-                    if os.environ.get("RP_REBALANCE_MINUTES") not in (None, "")
-                    else None
-                )
-                rebal_hrs = (
-                    int(os.environ["RP_REBALANCE_HOURS"])
-                    if (
-                        rebal_min is None
-                        and rebal_bars is None
-                        and os.environ.get("RP_REBALANCE_HOURS") not in (None, "")
-                    )
-                    else None
-                )
-            else:
-                rebal_bars = int(shadow_cfg["rebalance_bars"]) if shadow_cfg.get("rebalance_bars") is not None else None
-                rebal_min = int(shadow_cfg["rebalance_minutes"]) if shadow_cfg.get("rebalance_minutes") is not None else None
-                rebal_hrs = (
-                    int(shadow_cfg["rebalance_hours"])
-                    if (rebal_min is None and rebal_bars is None and shadow_cfg.get("rebalance_hours") is not None)
-                    else None
-                )
             risk_cfg = RiskConfig.from_profile(
                 profile,
                 timeframe=self.timeframe,
-                gross_cap=_opt_float("RP_GROSS_CAP", "gross_cap"),
-                net_cap=_opt_float("RP_NET_CAP", "net_cap"),
-                top_k=_opt_int("RP_TOP_K", "top_k"),
-                single_pair_cap=_opt_float("RP_SINGLE_PAIR_CAP", "single_pair_cap"),
-                side_mode=_opt_str("RP_SIDE_MODE", "side_mode"),
-                min_abs_score_z=_opt_float("RP_SCORE_THRESHOLD", "score_threshold"),
-                hold_score_threshold=_opt_float("RP_HOLD_SCORE_THRESHOLD", "hold_score_threshold"),
-                hold_buffer_k=_opt_int("RP_HOLD_BUFFER_K", "hold_buffer_k"),
-                stop_mode=_opt_str("RP_STOP_MODE", "stop_mode"),
+                gross_cap=_opt_float("gross_cap"),
+                net_cap=_opt_float("net_cap"),
+                top_k=_opt_int("top_k"),
+                min_pairs_for_top_k=_opt_int("min_pairs_for_top_k"),
+                low_pair_top_k=_opt_int("low_pair_top_k"),
+                single_pair_cap=_opt_float("single_pair_cap"),
+                side_mode=_opt_str("side_mode"),
+                min_abs_score_z=_opt_float("score_threshold"),
+                hold_score_threshold=_opt_float("hold_score_threshold"),
+                hold_buffer_k=_opt_int("hold_buffer_k"),
                 rebalance_hours=rebal_hrs,
                 rebalance_minutes=rebal_min,
                 rebalance_bars=rebal_bars,
-                rebalance_anchor=(
-                    os.environ.get("RP_REBALANCE_ANCHOR")
-                    or str(shadow_cfg.get("rebalance_anchor") or "utc_epoch")
-                ).strip() or "utc_epoch",
-                risk_per_trade=_opt_float("RP_RISK_PER_TRADE", "risk_per_trade"),
-                leverage_cap=_opt_float("RP_MAX_LEVERAGE", "leverage_cap"),
-                edge_mode=_opt_str("RP_EDGE_MODE", "edge_mode"),
-                edge_lookback_hours=_opt_int("RP_EDGE_LOOKBACK_HOURS", "edge_lookback_hours"),
-                edge_min_periods=_opt_int("RP_EDGE_MIN_PERIODS", "edge_min_periods"),
-                edge_deadband=_opt_float("RP_EDGE_DEADBAND", "edge_deadband"),
-                basis=_opt_str("RP_BASIS", "basis"),
-                weighting=_opt_str("RP_WEIGHTING", "weighting"),
-                ewma_lambda=_opt_float("RP_EWMA_LAMBDA", "ewma_lambda"),
-                horizon_mode=_opt_str("RP_HORIZON_MODE", "horizon_mode"),
-                failclosed_policy=_opt_str("RP_FAILCLOSED_POLICY", "failclosed_policy"),
-                tau_cg_cgpro_hours=_opt_float("RP_TAU_CG_CGPRO_HOURS", "tau_cg_cgpro_hours"),
-                tau_funding_hours=_opt_float("RP_TAU_FUNDING_HOURS", "tau_funding_hours"),
-                strict_sidecar_failclosed=_opt_bool("RP_STRICT_SIDECAR_FAILCLOSED", "strict_sidecar_failclosed"),
+                rebalance_anchor=str(shadow_cfg.get("rebalance_anchor") or "utc_epoch").strip() or "utc_epoch",
+                leverage_cap=_opt_float("leverage_cap"),
+                basis=_opt_str("basis"),
+                weighting=_opt_str("weighting"),
+                ewma_lambda=_opt_float("ewma_lambda"),
+                horizon_mode=_opt_str("horizon_mode"),
+                failclosed_policy=_opt_str("failclosed_policy"),
+                tau_cg_cgpro_hours=_opt_float("tau_cg_cgpro_hours"),
+                tau_funding_hours=_opt_float("tau_funding_hours"),
+                strict_sidecar_failclosed=_opt_bool("strict_sidecar_failclosed"),
+                exclude_pairs=shadow_cfg.get("exclude_pairs"),
             )
 
-            trading_start_raw = os.environ.get("RP_TRADING_START") or shadow_cfg.get("trading_start") or None
+            trading_start_raw = shadow_cfg.get("trading_start") or None
             if trading_start_raw:
                 ts_start = pd.Timestamp(trading_start_raw)
                 trading_start = ts_start.tz_localize("UTC") if ts_start.tzinfo is None else ts_start.tz_convert("UTC")
             else:
                 trading_start = None
 
-            brake_source: Any = os.environ.get("RP_CONSENSUS_BRAKE_FILE") or shadow_cfg.get("consensus_brake_file") or None
-            if brake_source is None:
-                l_scale = os.environ.get("RP_CONSENSUS_MAX_NET_LONG_SCALE")
-                s_scale = os.environ.get("RP_CONSENSUS_MAX_NET_SHORT_SCALE")
-                if l_scale not in (None, "") or s_scale not in (None, ""):
-                    brake_source = {
-                        "max_net_long_scale": float(l_scale) if l_scale not in (None, "") else 1.0,
-                        "max_net_short_scale": float(s_scale) if s_scale not in (None, "") else 1.0,
-                    }
-            if self._env_bool("RP_LSR_CROWDING_FILTER", False) or bool(shadow_cfg.get("apply_lsr_crowding", False)):
+            brake_source: Any = shadow_cfg.get("consensus_brake_file") or shadow_cfg.get("consensus_brake") or None
+            if bool(shadow_cfg.get("apply_lsr_crowding", False)):
                 raise ValueError(
-                    "apply_lsr_crowding / RP_LSR_CROWDING_FILTER is permanently disabled for symmetric long/short neutrality"
+                    "apply_lsr_crowding is permanently disabled for symmetric long/short neutrality"
                 )
             signals, eval_report = evaluate_live_rank_panel(
                 panel,
@@ -424,10 +342,10 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
                 risk_cfg=risk_cfg,
                 timeframe=self.timeframe,
                 trading_start=trading_start,
-                cg_dir=os.environ.get("RP_CG_DIR") or shadow_cfg.get("cg_dir") or None,
-                cg_pro_dir=os.environ.get("RP_CG_PRO_DIR") or shadow_cfg.get("cg_pro_dir") or None,
-                lsr_dir=os.environ.get("RP_LSR_DIR") or shadow_cfg.get("lsr_dir") or None,
-                funding_dir=os.environ.get("RP_FUNDING_DIR") or shadow_cfg.get("funding_dir") or None,
+                cg_dir=shadow_cfg.get("cg_dir") or None,
+                cg_pro_dir=shadow_cfg.get("cg_pro_dir") or None,
+                lsr_dir=shadow_cfg.get("lsr_dir") or None,
+                funding_dir=shadow_cfg.get("funding_dir") or None,
                 apply_lsr_crowding=False,
                 consensus_brake=brake_source,
                 strict_sidecar_failclosed=bool(getattr(risk_cfg, "strict_sidecar_failclosed", True)),
@@ -435,7 +353,7 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
             eval_report["factor_source"] = factor_meta
             keep = [
                 "date", "rp_score", "rp_score_z", "rp_rank", "rp_side",
-                "rp_target_weight", "rp_leverage", "rp_stop_pct", "rp_liq_distance", "rp_kill_mode",
+                "rp_target_weight", "rp_leverage", "rp_liq_distance", "rp_kill_mode",
                 "rp_rebalance", "rp_failclosed_halt", "rp_exit_long", "rp_exit_short",
             ]
             keep = [c for c in keep if c in signals.columns]
@@ -470,7 +388,6 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
             "rp_side": 0,
             "rp_target_weight": 0.0,
             "rp_leverage": 1.0,
-            "rp_stop_pct": 0.10,
             "rp_liq_distance": 0.99,
             "rp_kill_mode": "normal",
             "rp_rebalance": False,
@@ -523,8 +440,9 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
         lev = float(proposed_leverage or 1.0)
         if row is not None:
             lev = float(row.get("rp_leverage", lev) or lev)
-        env_cap = self._env_float("RP_MAX_LEVERAGE", float(max_leverage))
-        return max(1.0, min(float(lev), float(max_leverage), env_cap))
+        cfg_cap = self._shadow_config().get("leverage_cap")
+        cap = min(float(max_leverage), float(cfg_cap)) if cfg_cap is not None else float(max_leverage)
+        return max(1.0, min(float(lev), cap))
 
     def custom_stake_amount(
         self,
@@ -552,33 +470,6 @@ class ELRankPortfolioLeverageStrategy(IStrategy):
         if min_stake is not None:
             stake = max(stake, float(min_stake))
         return max(0.0, min(float(stake), float(max_stake)))
-
-    def custom_stoploss(
-        self,
-        pair: str,
-        trade: Any,
-        current_time: Any,
-        current_rate: float,
-        current_profit: float,
-        after_fill: bool,
-        **kwargs: Any,
-    ) -> float:
-        if self._effective_stop_mode() == "none":
-            return 1.0
-        row = self._current_signal_row(pair, current_time)
-        stop = float(row.get("rp_stop_pct", 0.10) if row is not None else 0.10)
-        stop = max(0.005, min(0.30, stop))
-        lev = max(1.0, float(getattr(trade, "leverage", 1.0) or 1.0))
-        # Freqtrade custom_stoploss is relative to current_rate and, in
-        # futures mode, represents leveraged trade risk. Convert the research
-        # engine's entry-relative price stop to a fixed open-relative stop so
-        # short trades do not trail down from each candle's low in backtests.
-        return stoploss_from_open(
-            -min(0.99, stop * lev),
-            current_profit,
-            is_short=bool(getattr(trade, "is_short", False)),
-            leverage=lev,
-        )
 
     def adjust_trade_position(
         self,

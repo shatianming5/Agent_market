@@ -24,10 +24,8 @@ from agent_market.freqai.expression_engine import allowed_expression_functions
 from agent_market.freqai.llm_miner_v2 import FactorExample, build_refinement_prompt
 
 from . import holdout_audit, mining, tensor_factor
+from .knowledge import KNOWLEDGE_INJECTION_DISABLED, knowledge_injection_disabled
 from .mining_state import CandidateRecord, MiningConfig
-
-KNOWLEDGE_INJECTION_DISABLED = True
-knowledge_injection_disabled = True
 
 # Every channel is confined: `claude` by tool permissions (file tools stay in the loop directory, Bash runs only the
 # probe, allowlisted environment), `openai` by having no tools. Permission confinement, not an OS sandbox.

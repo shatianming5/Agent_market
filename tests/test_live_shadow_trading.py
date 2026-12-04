@@ -254,7 +254,6 @@ def test_live_evaluator_enriches_sidecars_without_contaminating_raw_ohlcv(tmp_pa
         gross_cap=2.0,
         net_cap=1.0,
         single_pair_cap=1.0,
-        risk_per_trade=0.05,
         top_k=1,
         min_pairs_for_top_k=4,
         low_pair_top_k=1,
@@ -262,7 +261,6 @@ def test_live_evaluator_enriches_sidecars_without_contaminating_raw_ohlcv(tmp_pa
         min_abs_score_z=0.0,
         rebalance_hours=4,
         timeframe="1h",
-        edge_mode="off",
     )
     brake_file = tmp_path / "brake.json"
     brake_file.write_text(
@@ -327,14 +325,6 @@ def test_fallback_stoploss_from_open_matches_freqtrade_math() -> None:
 def test_strategy_auto_falls_back_from_stale_static_to_live_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fx = _make_synthetic_fixture(tmp_path, timeframe="1h", n_bars=50)
     monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(fx["udir"]))
-    monkeypatch.setenv("RP_SIGNAL_MODE", "auto")
-    monkeypatch.setenv("RP_EXPRESSIONS_FILE", str(fx["expr_path"]))
-    monkeypatch.setenv("RP_CG_DIR", str(fx["cg_dir"]))
-    monkeypatch.setenv("RP_LSR_DIR", str(fx["lsr_dir"]))
-    monkeypatch.setenv("RP_FUNDING_DIR", str(fx["fund_dir"]))
-    monkeypatch.setenv("RP_EDGE_MODE", "off")
-    monkeypatch.setenv("RP_SCORE_THRESHOLD", "0.0")
-    monkeypatch.setenv("RP_REBALANCE_MINUTES", "60")
 
     # Write a stale static signal feather covering only first 10 bars
     sig_dir = tmp_path / "stale_signals"
@@ -348,7 +338,6 @@ def test_strategy_auto_falls_back_from_stale_static_to_live_evaluation(tmp_path:
             "rp_side": np.ones(10, dtype=int),
             "rp_target_weight": np.full(10, 0.5),
             "rp_leverage": np.full(10, 2.0),
-            "rp_stop_pct": np.full(10, 0.03),
             "rp_kill_mode": ["normal"] * 10,
             "rp_rebalance": [True] * 10,
             "rp_exit_long": [False] * 10,
@@ -356,10 +345,25 @@ def test_strategy_auto_falls_back_from_stale_static_to_live_evaluation(tmp_path:
         }
     )
     stale_df.to_feather(sig_dir / "BTC_USDT_USDT.feather")
-    monkeypatch.setenv("RP_SIGNAL_DIR", str(sig_dir))
 
     StrategyCls = _load_strategy_cls()
-    strat = StrategyCls(config={"dry_run": True, "dry_run_wallet": 10000})
+    strat = StrategyCls(
+        config={
+            "dry_run": True,
+            "dry_run_wallet": 10000,
+            "timeframe": "1h",
+            "factor_lab_shadow": {
+                "signal_mode": "auto",
+                "signal_dir": str(sig_dir),
+                "expressions_file": str(fx["expr_path"]),
+                "cg_dir": str(fx["cg_dir"]),
+                "lsr_dir": str(fx["lsr_dir"]),
+                "funding_dir": str(fx["fund_dir"]),
+                "score_threshold": 0.0,
+                "rebalance_minutes": 60,
+            },
+        }
+    )
     strat.timeframe = "1h"
     strat.wallets = SimpleNamespace(get_total_stake_amount=lambda: 10000.0)
 
@@ -416,7 +420,6 @@ def test_shadow_step_incremental_idempotence_and_zero_drift_reconcile(
         gross_cap=1.5,
         net_cap=1.5,
         single_pair_cap=1.0,
-        edge_mode="off",
         score_threshold=0.0,
         refresh_lsr=True,
         refresh_consensus_brake=True,
@@ -498,7 +501,6 @@ def test_shadow_reconcile_detects_non_causal_full_sample_z_lookahead(
         gross_cap=1.0,
         net_cap=1.0,
         single_pair_cap=1.0,
-        edge_mode="off",
         score_threshold=0.0,
         shadow_root=shadow_root,
     )
@@ -542,7 +544,6 @@ def test_shadow_step_holds_back_incomplete_leading_bar_and_preserves_overlays(
         gross_cap=1.5,
         net_cap=1.0,
         single_pair_cap=1.0,
-        edge_mode="off",
         score_threshold=0.0,
         consensus_brake_file=brake_file,
         shadow_root=shadow_root,
@@ -636,7 +637,6 @@ def test_arm3_16coin_config_defaults_causal_brake_history_and_funding_snap(
         "net_cap": 1.0,
         "single_pair_cap": 0.6,
         "leverage_cap": 3.0,
-        "edge_mode": "off",
         "score_threshold": 1.1,
         "apply_lsr_crowding": False,
         "consensus_brake_file": str(brake_path),
@@ -784,9 +784,9 @@ def test_unilateral_lsr_crowding_permanently_closed_across_live_shadow_cli_and_s
         for p in fx["pairs"]
     }
     rcfg = RiskConfig(
-        gross_cap=1.0, net_cap=1.0, single_pair_cap=1.0, risk_per_trade=0.05,
+        gross_cap=1.0, net_cap=1.0, single_pair_cap=1.0,
         top_k=1, min_pairs_for_top_k=4, low_pair_top_k=1, side_mode="both",
-        min_abs_score_z=0.0, rebalance_hours=4, timeframe="1h", edge_mode="off",
+        min_abs_score_z=0.0, rebalance_hours=4, timeframe="1h",
     )
 
     # 1. live_evaluator fails closed on apply_lsr_crowding=True
@@ -824,7 +824,7 @@ def test_unilateral_lsr_crowding_permanently_closed_across_live_shadow_cli_and_s
     run_shadow_step(
         shadow_id="stale_state", ft_config=fx["cfg_path"], expressions_file=fx["expr_path"],
         trading_start=fx["dates"][40].isoformat(), as_of=fx["dates"][45].isoformat(),
-        rebalance_hours=2, edge_mode="off", score_threshold=0.0, shadow_root=shadow_root,
+        rebalance_hours=2, score_threshold=0.0, shadow_root=shadow_root,
     )
     state_path = shadow_root / "stale_state" / "shadow_state.json"
     st = json.loads(state_path.read_text(encoding="utf-8"))
@@ -839,54 +839,48 @@ def test_unilateral_lsr_crowding_permanently_closed_across_live_shadow_cli_and_s
     st_after = json.loads(state_path.read_text(encoding="utf-8"))
     assert st_after["apply_lsr_crowding"] is False
 
-    # 6. ELRankPortfolioLeverageStrategy fails closed on RP_LSR_CROWDING_FILTER="1" OR shadow_cfg["apply_lsr_crowding"]=True
+    # 6. ELRankPortfolioLeverageStrategy fails closed on shadow_cfg["apply_lsr_crowding"]=True and ignores RP_* env vars
     StrategyCls = _load_strategy_cls()
     dp = _ShadowDataProvider(ohlcv_by_pair, "1h")
-    strat_env = StrategyCls({"dry_run": True, "dry_run_wallet": 10000, "factor_lab_shadow": {
-        "expressions_file": str(fx["expr_path"]), "rebalance_hours": 2, "edge_mode": "off", "score_threshold": 0.0,
+    strat_env = StrategyCls({"dry_run": True, "dry_run_wallet": 10000, "timeframe": "1h", "factor_lab_shadow": {
+        "signal_mode": "live", "timeframe": "1h",
+        "expressions_file": str(fx["expr_path"]), "rebalance_hours": 2, "score_threshold": 0.0,
+        "apply_lsr_crowding": False,
     }})
     strat_env.timeframe = "1h"
     strat_env.dp = dp
     with monkeypatch.context() as m:
-        m.setenv("RP_SIGNAL_MODE", "live")
         m.setenv("RP_LSR_CROWDING_FILTER", "1")
-        with pytest.raises(ValueError, match="apply_lsr_crowding"):
-            strat_env.populate_indicators(ohlcv_by_pair["BTC/USDT"], {"pair": "BTC/USDT:USDT"})
+        ind_ok = strat_env.populate_indicators(ohlcv_by_pair["BTC/USDT"], {"pair": "BTC/USDT:USDT"})
+        assert not ind_ok.empty
 
-    strat_cfg = StrategyCls({"dry_run": True, "dry_run_wallet": 10000, "factor_lab_shadow": {
-        "expressions_file": str(fx["expr_path"]), "rebalance_hours": 2, "edge_mode": "off", "score_threshold": 0.0,
+    strat_cfg = StrategyCls({"dry_run": True, "dry_run_wallet": 10000, "timeframe": "1h", "factor_lab_shadow": {
+        "signal_mode": "live", "timeframe": "1h",
+        "expressions_file": str(fx["expr_path"]), "rebalance_hours": 2, "score_threshold": 0.0,
         "apply_lsr_crowding": True,
     }})
     strat_cfg.timeframe = "1h"
     strat_cfg.dp = dp
-    with monkeypatch.context() as m:
-        m.setenv("RP_SIGNAL_MODE", "live")
-        m.delenv("RP_LSR_CROWDING_FILTER", raising=False)
-        with pytest.raises(ValueError, match="apply_lsr_crowding"):
-            strat_cfg.populate_indicators(ohlcv_by_pair["BTC/USDT"], {"pair": "BTC/USDT:USDT"})
+    with pytest.raises(ValueError, match="apply_lsr_crowding"):
+        strat_cfg.populate_indicators(ohlcv_by_pair["BTC/USDT"], {"pair": "BTC/USDT:USDT"})
 
 
 def test_shadow_unified_profile_and_7pct_daily_drawdown_non_daily_halt_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Minor #2: production shadow config + shadow_trading default ('unified') + RiskConfig() default
-    daily_loss_limit=1.0 do NOT trigger daily_halt on a -7% single-day drawdown and keep shadow/ledger/strategy aligned."""
+    """Production shadow config + shadow_trading default ('unified') + RiskConfig() default
+    do NOT halt on a -7% single-day drawdown and keep shadow/ledger/strategy aligned."""
     from agent_market.factor_lab import factor_pnl
     from agent_market.factor_lab.cli.parser import build_parser
-    from agent_market.factor_lab.rank_portfolio_models import AccountRiskController
 
     # 1. Production config explicitly sets factor_lab_shadow.risk_profile == "unified"
     prod_cfg = assert_zero_key_dry_run_config(DEFAULT_SHADOW_CONFIG)
     assert prod_cfg["factor_lab_shadow"]["risk_profile"] == "unified"
 
-    # 2. Default RiskConfig() and CLI shadow-step default align with unified non-daily_halt behavior
+    # 2. Default RiskConfig() and CLI shadow-step default align with unified profile
     bare_cfg = RiskConfig()
-    assert bare_cfg.daily_loss_limit == pytest.approx(1.0)
+    assert bare_cfg.profile == "unified"
     assert build_parser().parse_args(["shadow-step"]).risk_profile == "unified"
-    ctrl_bare = AccountRiskController(bare_cfg)
-    ctrl_bare.update("2026-01-05T00:00:00Z", 1.0)
-    assert ctrl_bare.update("2026-01-05T08:00:00Z", 0.93).mode == "normal"
-    assert ctrl_bare.last_status.allow_new_entries is True
 
     # 3. End-to-end deterministic 4h synthetic panel with a -7% single-day drawdown (10000 -> ~9293 on 2026-01-05)
     udir = tmp_path / "user_data"
@@ -898,20 +892,13 @@ def test_shadow_unified_profile_and_7pct_daily_drawdown_non_daily_halt_parity(
     monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
 
     dates = pd.date_range("2026-01-01 00:00:00", periods=36, freq="4h", tz="UTC")
-    # trading_start = 2026-01-05 00:00:00Z (bar 24). Rebalance every 8h (bars 24, 26, 28, ...).
-    # With 4 pairs, _effective_top_k(4, min_pairs=8, low_k=2) = 2 -> +0.25/+0.25 longs, -0.25/-0.25 shorts.
-    # Bar 24 (00:00Z): BTC (+5%), ETH (+2%), SOL (-2%), DOGE (-5%) -> enter at bar 25 open (100.0).
-    # Bar 25 -> 26 open (04:00Z -> 08:00Z, same UTC day): BTC & ETH drop 14% (100 -> 86) while SOL & DOGE stay 100 => -7.0% day PnL.
-    # Bar 26 (08:00Z): SOL (+5%), DOGE (+2%), ETH (-2%), BTC (-5%) -> rebalance flips to +SOL/+DOGE, -ETH/-BTC at bar 27 open.
     closes = {p: np.full(len(dates), 100.0, dtype=float) for p in ("BTC/USDT", "ETH/USDT", "SOL/USDT", "DOGE/USDT")}
     opens = {p: np.full(len(dates), 100.0, dtype=float) for p in closes}
 
     closes["BTC/USDT"][24], closes["ETH/USDT"][24] = 105.0, 102.0
     closes["SOL/USDT"][24], closes["DOGE/USDT"][24] = 98.0, 95.0
-    # Bar 25 entry opens at 100.0; closes & bar-26 open fall -12% for BTC & ETH (-6.0% portfolio)
     closes["BTC/USDT"][25] = closes["ETH/USDT"][25] = 88.0
     opens["BTC/USDT"][26] = opens["ETH/USDT"][26] = 88.0
-    # Bar 26 (08:00Z) flips cross-sectional ranks; bar 26 -> 27 open adds ~0.9% for ~7.0% total single-day drawdown (< 8%)
     closes["BTC/USDT"][26:] = 87.8
     closes["ETH/USDT"][26:] = 87.9
     closes["SOL/USDT"][26:] = 102.0
@@ -958,9 +945,7 @@ def test_shadow_unified_profile_and_7pct_daily_drawdown_non_daily_halt_parity(
             "net_cap": 1.0,
             "single_pair_cap": 0.5,
             "leverage_cap": 1.0,
-            "edge_mode": "off",
             "score_threshold": 0.0,
-            "stop_mode": "none",
             "strict_sidecar_failclosed": True,
             "apply_lsr_crowding": False,
         }
@@ -1001,7 +986,6 @@ def test_shadow_unified_profile_and_7pct_daily_drawdown_non_daily_halt_parity(
             shadow_root=shadow_root,
         )
         assert st["risk_config"]["profile"] == "unified"
-        assert st["risk_config"]["daily_loss_limit"] == pytest.approx(1.0)
         rec = reconcile_shadow_vs_backtest(f"dd7_{label}", tolerance_usd=1e-6, shadow_root=shadow_root)
         assert rec["reconciled"] is True
         assert rec["drift"]["weight_max_abs_diff"] <= 1e-9
@@ -1015,8 +999,7 @@ def test_shadow_unified_profile_and_7pct_daily_drawdown_non_daily_halt_parity(
     pd.testing.assert_frame_equal(sig_u, sig_d)
 
     # Confirm simulate_dollar_ledger with bare default RiskConfig() matches and does not halt at -7%
-    bare_ledger_cfg = RiskConfig(timeframe="4h", stop_mode="none")
-    assert bare_ledger_cfg.daily_loss_limit == pytest.approx(1.0)
+    bare_ledger_cfg = RiskConfig(timeframe="4h")
     led_bare = factor_pnl.simulate_dollar_ledger(
         sig_u, bare_ledger_cfg, capital_usd=10000.0, min_notional_usd=0.0, funding_panel=zero_funding,
     )
@@ -1024,17 +1007,6 @@ def test_shadow_unified_profile_and_7pct_daily_drawdown_non_daily_halt_parity(
     assert led_bare["end_equity_usd"] == pytest.approx(summaries["explicit_unified"]["shadow_ledger"]["end_equity_usd"], abs=1e-6)
     assert 6.5 <= led_bare["max_drawdown_pct"] < 8.0
     assert led_bare["trades"] == 4
-
-    # Contrast: opting into the old 6% daily_loss_limit WOULD halt bar 26 entries on that exact -7% drop
-    halt_ledger_cfg = RiskConfig(timeframe="4h", stop_mode="none", daily_loss_limit=0.06)
-    led_halt = factor_pnl.simulate_dollar_ledger(
-        sig_u, halt_ledger_cfg, capital_usd=10000.0, min_notional_usd=0.0, funding_panel=zero_funding,
-    )
-    assert led_bare["active_bars"] > led_halt["active_bars"]
-    assert led_bare["fee_usd"] > led_halt["fee_usd"]
-    halt_ctrl = AccountRiskController(halt_ledger_cfg)
-    halt_ctrl.update(dates[24], 1.0)
-    assert halt_ctrl.update(dates[25], led_bare["end_equity_usd"] / 10000.0).mode == "daily_halt"
 
     # Verify post-drawdown rebalance bar (dates[26], 2026-01-05T08:00Z) still enters new positions (no daily_halt)
     bar26 = sig_u.loc[sig_u["date"] == dates[26]].set_index("pair")
@@ -1055,33 +1027,32 @@ def test_shadow_unified_profile_and_7pct_daily_drawdown_non_daily_halt_parity(
     StrategyCls = _load_strategy_cls()
     cfg_obj = json.loads((udir / "cfg_explicit_unified.json").read_text(encoding="utf-8"))
     cfg_obj["factor_lab_shadow"]["trading_start"] = t_start
+    cfg_obj["factor_lab_shadow"]["signal_mode"] = "live"
     strat = StrategyCls(config=cfg_obj)
     strat.timeframe = "4h"
     strat.dp = _ShadowDataProvider(ohlcv_by_pair, "4h")
     strat.wallets = SimpleNamespace(get_total_stake_amount=lambda: 9300.0)
-    with monkeypatch.context() as m:
-        m.setenv("RP_SIGNAL_MODE", "live")
-        for pair, expected_w, expected_col in (
-            ("SOL/USDT", 0.25, "enter_long"),
-            ("DOGE/USDT", 0.25, "enter_long"),
-            ("ETH/USDT", -0.25, "enter_short"),
-            ("BTC/USDT", -0.25, "enter_short"),
-        ):
-            ind = strat.populate_indicators(ohlcv_by_pair[pair], {"pair": f"{pair}:USDT"})
-            ind["enter_long"] = 0
-            ind["enter_short"] = 0
-            ind["enter_tag"] = ""
-            ind = strat.populate_entry_trend(ind, {"pair": f"{pair}:USDT"})
-            row26 = ind.loc[ind["date"] == dates[26]].iloc[0]
-            assert float(row26["rp_target_weight"]) == pytest.approx(expected_w, abs=1e-9)
-            assert str(row26["rp_kill_mode"]) == "normal"
-            assert int(row26[expected_col]) == 1
+    for pair, expected_w, expected_col in (
+        ("SOL/USDT", 0.25, "enter_long"),
+        ("DOGE/USDT", 0.25, "enter_long"),
+        ("ETH/USDT", -0.25, "enter_short"),
+        ("BTC/USDT", -0.25, "enter_short"),
+    ):
+        ind = strat.populate_indicators(ohlcv_by_pair[pair], {"pair": f"{pair}:USDT"})
+        ind["enter_long"] = 0
+        ind["enter_short"] = 0
+        ind["enter_tag"] = ""
+        ind = strat.populate_entry_trend(ind, {"pair": f"{pair}:USDT"})
+        row26 = ind.loc[ind["date"] == dates[26]].iloc[0]
+        assert float(row26["rp_target_weight"]) == pytest.approx(expected_w, abs=1e-9)
+        assert str(row26["rp_kill_mode"]) == "normal"
+        assert int(row26[expected_col]) == 1
 
 
 def test_shadow_step_and_reconcile_pin_fixed_contracts_against_holding_mode_env_leakage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Nit #3: AGENT_MARKET_HOLDING_MODE=constant_weight cannot leak into run_shadow_step or reconcile_shadow_vs_backtest."""
+    """AGENT_MARKET_HOLDING_MODE env var is ignored by run_shadow_step and reconcile_shadow_vs_backtest."""
     from agent_market.factor_lab import factor_pnl
     from agent_market.factor_lab.shadow_trading import _load_shadow_funding_panel
 
@@ -1103,7 +1074,6 @@ def test_shadow_step_and_reconcile_pin_fixed_contracts_against_holding_mode_env_
         gross_cap=1.5,
         net_cap=1.5,
         single_pair_cap=1.0,
-        edge_mode="off",
         score_threshold=0.0,
         min_notional_usd=0.0,
         shadow_root=shadow_root,
@@ -1129,14 +1099,15 @@ def test_shadow_step_and_reconcile_pin_fixed_contracts_against_holding_mode_env_
     )
     assert rec_env["drift"]["equity_drift_usd"] == pytest.approx(0.0, abs=1e-6)
 
-    # Non-vacuity: on the same signals, omitting holding_mode while env=constant_weight diverges measurably
+    # Non-vacuity: explicit holding_mode="constant_weight" on the same signals diverges measurably
     sig_env = pd.read_feather(shadow_root / "env_cw" / "shadow_signals.feather")
     risk_dict = dict(st_env["risk_config"])
     risk_dict["exclude_pairs"] = tuple(risk_dict.get("exclude_pairs") or ())
     risk_cfg = RiskConfig(**risk_dict)
     funding_map = _load_shadow_funding_panel(sorted(sig_env["pair"].astype(str).unique()), funding_dir=fx["fund_dir"])
-    led_env_cw = factor_pnl.simulate_dollar_ledger(
-        sig_env, risk_cfg, capital_usd=float(st_env["capital_usd"]), min_notional_usd=0.0, funding_panel=funding_map,
+    led_explicit_cw = factor_pnl.simulate_dollar_ledger(
+        sig_env, risk_cfg, capital_usd=float(st_env["capital_usd"]), min_notional_usd=0.0,
+        funding_panel=funding_map, holding_mode="constant_weight",
     )
-    assert led_env_cw["holding_mode"] == "constant_weight"
-    assert abs(led_env_cw["fee_usd"] - st_env["shadow_ledger"]["fee_usd"]) > 1e-3
+    assert led_explicit_cw["holding_mode"] == "constant_weight"
+    assert abs(led_explicit_cw["fee_usd"] - st_env["shadow_ledger"]["fee_usd"]) > 1e-3

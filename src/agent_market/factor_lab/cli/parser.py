@@ -10,13 +10,11 @@ Subcommands:
 
 Examples:
   # Full data bootstrap
-  python scripts/factor_lab.py data kucoin --timeframe 1h --years 3
-  python scripts/factor_lab.py data kucoin --timeframe 4h --years 3
+  python scripts/factor_lab.py data okx-futures --timeframe 4h --years 3
   python scripts/factor_lab.py data funding
-  python scripts/factor_lab.py data okx-futures
 
-  # Merge all feature types into 1h feathers
-  python scripts/factor_lab.py features all
+  # Merge all feature types into 4h feathers
+  python scripts/factor_lab.py features all --timeframe 4h
 
   # Run agentic mining (stops before REAL_TEST3 holdout by default)
   python scripts/factor_lab.py mine --tag exp1 --rounds 5 --factor-kind tensor
@@ -76,7 +74,7 @@ def build_parser():
     # data
     d = sub.add_parser("data", help="download raw data")
     d.add_argument("source", choices=["kucoin", "okx-futures", "bybit-futures", "binance-futures", "okx-universe", "funding", "coinglass", "coinglass-pro"])
-    d.add_argument("--timeframe", choices=["1m", "5m", "15m", "1h", "4h", "1d"], default="1h")
+    d.add_argument("--timeframe", choices=["1m", "5m", "15m", "1h", "4h", "1d"], default="4h")
     d.add_argument("--exchange", default="Binance", help="[coinglass] futures exchange name (default: Binance)")
     d.add_argument("--pairs", default=None,
                    help="comma-separated pair list, e.g. BTC/USDT,ETH/USDT; use 'all' for all discoverable futures symbols")
@@ -101,9 +99,9 @@ def build_parser():
     f = sub.add_parser("features", help="merge engineered features")
     f.add_argument("kinds", nargs="+", choices=["all", "mtf4h", "xs", "pair", "funding", "micro", "ohlcv_micro", "microstructure", "cg", "lsr"])
     f.add_argument("--data-dir", default=None,
-                   help="directory containing OHLCV feathers (default: user_data/data/kucoin)")
-    f.add_argument("--timeframe", default="1h", choices=["1m", "5m", "15m", "1h", "4h", "1d"],
-                   help="[cg/lsr] target OHLCV timeframe (default: 1h)")
+                   help="directory containing OHLCV feathers (default: user_data/data/okx/futures)")
+    f.add_argument("--timeframe", default="4h", choices=["1m", "5m", "15m", "1h", "4h", "1d"],
+                   help="[cg/lsr] target OHLCV timeframe (default: 4h)")
     f.add_argument("--cg-dir", default=None, help="[cg] override Coinglass feather directory")
     f.add_argument("--no-cg-mtf4h", action="store_true", help="[cg] skip 4h Coinglass MTF merge on 1h panel")
     f.add_argument("--lsr-dir", default=None, help="[lsr] override LSR snapshot feather directory")
@@ -127,9 +125,9 @@ def build_parser():
 
     fr = sub.add_parser("features-restore", help="restore feather backups")
     fr.add_argument("kind", choices=["mtf", "xs", "pair", "funding", "micro", "ohlcv_micro", "microstructure", "cg", "lsr"])
-    fr.add_argument("--timeframe", default="1h", choices=["1m", "5m", "15m", "1h", "4h", "1d"])
+    fr.add_argument("--timeframe", default="4h", choices=["1m", "5m", "15m", "1h", "4h", "1d"])
     fr.add_argument("--data-dir", default=None,
-                    help="directory containing spot OHLCV feathers (default: user_data/data/kucoin)")
+                    help="directory containing OHLCV feathers")
     fr.add_argument("--pairs", default="auto",
                     help="comma-separated pairs, 'auto' to discover from data-dir, or 'default'")
     fr.set_defaults(func=cmd_features_restore)
@@ -140,7 +138,6 @@ def build_parser():
     m.add_argument("--rounds", type=int, default=50)
     m.add_argument("--top-k", type=int, default=40)
     m.add_argument("--llm-per-loop", type=int, default=6)
-    m.add_argument("--py-per-loop", type=int, default=10)
     m.add_argument("--ic-gate", type=float, default=0.025)
     m.add_argument("--sign-gate", type=int, default=7)
     m.add_argument("--novelty-gate", type=float, default=0.85,
@@ -154,12 +151,11 @@ def build_parser():
                     help="family quota normalized to top-40 survivor selection")
     m.add_argument("--max-same-signature", type=int, default=2,
                     help="maximum survivors with the same canonical source signature")
-    m.add_argument("--checkpoint-every", type=int, default=10)
     m.add_argument("--lane", default="auto", choices=["auto", "1h", "4h", "15m_intraday", "5m_micro", "1m_micro"],
                     help="factor evaluation lane; auto follows --timeframe")
-    m.add_argument("--timeframe", default="1h", choices=["1m", "5m", "15m", "1h", "4h", "1d"],
+    m.add_argument("--timeframe", default="4h", choices=["1m", "5m", "15m", "1h", "4h", "1d"],
                     help="feather timeframe to load (must have data at that freq)")
-    m.add_argument("--data-venue", default="kucoin", choices=MINING_DATA_VENUE_CHOICES,
+    m.add_argument("--data-venue", default="okx", choices=MINING_DATA_VENUE_CHOICES,
                     help="data file convention for mining; futures venues read user_data/data/<venue>/futures/*-futures.feather")
     m.add_argument("--label-horizons", default=None,
                     help="comma-separated forward label horizons in bars; defaults from --lane")
@@ -181,7 +177,7 @@ def build_parser():
                     choices=["unknown", "ohlcv_only", "spread_orderflow"],
                     help="data quality marker for micro lanes; 1m OHLCV-only is not promotion eligible")
     m.add_argument("--data-dir", default=None,
-                   help="directory containing spot OHLCV feathers (default: user_data/data/kucoin)")
+                   help="directory containing OHLCV feathers")
     m.add_argument("--pairs", default="auto",
                    help="comma-separated pairs, 'auto' to discover from data-dir, or 'default'")
     m.add_argument("--eval-mode", default="legacy", choices=["legacy", "composite", "portfolio"],
@@ -213,8 +209,6 @@ def build_parser():
     m.add_argument("--llm-reasoning-effort", default=None,
                     choices=["minimal", "low", "medium", "high", "xhigh", "max"],
                     help="[llm] optional reasoning effort for compatible models/gateways")
-    m.add_argument("--seed-file", default=None,
-                    help="override default seed pool with single JSON file (for persona mining)")
     m.add_argument("--purify-mode", default="off", choices=["off", "clean", "neutralized", "blend"],
                     help="optional purification score mode; off preserves legacy behavior")
     m.add_argument("--purify-basis", default="lean_k2",
@@ -231,8 +225,6 @@ def build_parser():
                     help="[purify] comma-separated exposure groups to neutralize")
     m.add_argument("--alpha-objective", default="blend", choices=["blend", "pure_residual"],
                     help="ranking/gate objective; pure_residual gates on neutralized residual alpha")
-    m.add_argument("--prompt-profile", default="default", choices=["default", "residual_alpha_v2"],
-                    help="[llm] prompt profile; residual_alpha_v2 asks for orthogonal residual alpha")
     m.add_argument("--llm-min-feature-coverage", type=float, default=0.60,
                     help="[llm] minimum finite data coverage for a feature to be shown/accepted")
     m.add_argument("--llm-min-feature-rows", type=int, default=300,
@@ -248,28 +240,25 @@ def build_parser():
                          "runs on okx or binance only")
     m.add_argument("--portfolio-gate-min-final-equity", type=float, default=1.0,
                     help="[FMZ gate] final equity / initial equity must be above this")
-    m.add_argument("--portfolio-gate-max-drawdown-pct", type=float, default=25.0,
+    m.add_argument("--portfolio-gate-max-drawdown-pct", type=float, default=10.0,
                     help="[FMZ gate] maximum drawdown percent")
     m.add_argument("--portfolio-gate-min-trades", type=int, default=80,
                     help="[FMZ gate] minimum trade count; the agentic FMZ gate counts entries from flat")
     m.add_argument("--portfolio-gate-rank-top-k", type=int, default=2,
                     help="[FMZ gate] rank portfolio active factor count")
-    m.add_argument("--portfolio-gate-gross-cap", type=float, default=2.0)
-    m.add_argument("--portfolio-gate-net-cap", type=float, default=2.0)
-    m.add_argument("--portfolio-gate-single-pair-cap", type=float, default=2.0)
-    m.add_argument("--portfolio-gate-side-mode", default="short", choices=["both", "long", "short"])
-    m.add_argument("--portfolio-gate-score-threshold", type=float, default=1.5)
+    m.add_argument("--portfolio-gate-gross-cap", type=float, default=1.0)
+    m.add_argument("--portfolio-gate-net-cap", type=float, default=1.0)
+    m.add_argument("--portfolio-gate-single-pair-cap", type=float, default=1.0)
+    m.add_argument("--portfolio-gate-side-mode", default="both", choices=["both", "long", "short"])
+    m.add_argument("--portfolio-gate-score-threshold", type=float, default=0.0)
     m.add_argument("--portfolio-gate-hold-score-threshold", type=float, default=None,
                     help="[FMZ gate] minimum same-side score z to retain an already-held pair")
     m.add_argument("--portfolio-gate-hold-buffer-k", type=int, default=0,
                     help="[FMZ gate] rank buffer beyond top-k within which held pairs are retained")
-    m.add_argument("--portfolio-gate-stop-mode", default="stateful", choices=["stateful", "none"],
-                    help="[FMZ gate] stateful (flat until next rebalance after stop) or none (rebalance-only)")
-    m.add_argument("--portfolio-gate-rebalance-hours", type=int, default=8)
+    m.add_argument("--portfolio-gate-rebalance-hours", type=int, default=48)
     m.add_argument("--portfolio-gate-rebalance-minutes", type=int, default=0,
                     help="[FMZ gate] wall-clock rebalance minutes; 0 uses hours")
-    m.add_argument("--portfolio-gate-risk-per-trade", type=float, default=0.08)
-    m.add_argument("--portfolio-gate-leverage-cap", type=float, default=5.0)
+    m.add_argument("--portfolio-gate-leverage-cap", type=float, default=1.0)
     m.add_argument("--no-resume", dest="resume", action="store_false", default=True)
     m.add_argument("--agent", choices=["auto", "claude", "openai"], default="auto",
                     help="[agentic] external agent; auto is the `claude` CLI and fails closed without it. claude is "

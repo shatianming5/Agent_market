@@ -17,7 +17,7 @@ from test_agentic_factor_workflow import (  # noqa: F401 - fixtures
     GOOD, REPAIR, WINDOWS, _cfg, _memory_path, _probe_run, env, market,
 )
 
-CHURN = "alpha_sig + 6 * noise_a"
+CHURN = "alpha_sig - 7.3 * noise_h + 0.1 * flip_sig"
 TENSOR_FILE = '''"""fake agent candidates"""
 def sig(raw, ops, k):
     return raw["alpha_sig"] * k
@@ -350,7 +350,7 @@ def _holding_mode_isolation_panel() -> tuple[pd.DataFrame, mining.MiningConfig, 
             "high": np.maximum(open_, close) * 1.0002, "low": np.minimum(open_, close) * 0.9998,
             "volume": 5000.0,
             "good_sig": float(drift * 1000.0),
-            "bad_sig": float(-drift * 1000.0) * np.where(np.arange(len(dates)) % 3 == 0, -1.0, 1.0),
+            "bad_sig": float(-drift * 1000.0),
         }))
     panel = pd.concat(rows, ignore_index=True)
     cfg = mining.MiningConfig(
@@ -359,7 +359,7 @@ def _holding_mode_isolation_panel() -> tuple[pd.DataFrame, mining.MiningConfig, 
         val_windows=(("2025-11-01", "2025-11-16"),), real_test3=("2025-11-16", "2025-11-20"),
         portfolio_gate_side_mode="both", portfolio_gate_rank_top_k=2,
         portfolio_gate_rebalance_hours=12, portfolio_gate_score_threshold=0.0,
-        portfolio_gate_stop_mode="none", capital_usd=10_000.0, min_notional_usd=0.0,
+        capital_usd=10_000.0, min_notional_usd=0.0,
     )
     cands = [
         mining.CandidateRecord(expression="good_sig", origin="unit", raw_ic=0.2, oos_ic=0.2, sign_agree=10),
@@ -371,7 +371,7 @@ def _holding_mode_isolation_panel() -> tuple[pd.DataFrame, mining.MiningConfig, 
 def test_mining_window_dollars_and_prune_vampires_pin_fixed_contracts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Nit #3: AGENT_MARKET_HOLDING_MODE=constant_weight cannot leak into pinned mining_window_dollars or _prune_vampires."""
+    """Explicit holding_mode kwarg controls holding mode; AGENT_MARKET_HOLDING_MODE env var is ignored."""
     monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
     monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(tmp_path / "user_data"))
     panel, cfg, cands = _holding_mode_isolation_panel()
@@ -384,22 +384,22 @@ def test_mining_window_dollars_and_prune_vampires_pin_fixed_contracts(
         kept_unset, prune_unset = workflow._prune_vampires(panel, cands, cfg, tmp_path / "w_unset", "unit")  # noqa: SLF001
 
         monkeypatch.setenv("AGENT_MARKET_HOLDING_MODE", "constant_weight")
-        mwd_pinned = factor_pnl.mining_window_dollars(
-            panel, cands, cfg, start=cfg.val3[0], end=cfg.val3[1], holding_mode="fixed_contracts",
-        )
-        mwd_env_cw = factor_pnl.mining_window_dollars(
+        mwd_env_ignored = factor_pnl.mining_window_dollars(
             panel, cands, cfg, start=cfg.val3[0], end=cfg.val3[1],
+        )
+        mwd_explicit_cw = factor_pnl.mining_window_dollars(
+            panel, cands, cfg, start=cfg.val3[0], end=cfg.val3[1], holding_mode="constant_weight",
         )
         kept_env, prune_env = workflow._prune_vampires(panel, cands, cfg, tmp_path / "w_env", "unit")  # noqa: SLF001
 
     assert mwd_unset["portfolio"]["holding_mode"] == "fixed_contracts"
-    assert mwd_pinned["portfolio"]["holding_mode"] == "fixed_contracts"
-    assert mwd_pinned["portfolio"]["net_pnl_usd"] == pytest.approx(mwd_unset["portfolio"]["net_pnl_usd"], abs=1e-12)
-    assert mwd_pinned["portfolio"]["fee_usd"] == pytest.approx(mwd_unset["portfolio"]["fee_usd"], abs=1e-12)
+    assert mwd_env_ignored["portfolio"]["holding_mode"] == "fixed_contracts"
+    assert mwd_env_ignored["portfolio"]["net_pnl_usd"] == pytest.approx(mwd_unset["portfolio"]["net_pnl_usd"], abs=1e-12)
+    assert mwd_env_ignored["portfolio"]["fee_usd"] == pytest.approx(mwd_unset["portfolio"]["fee_usd"], abs=1e-12)
 
-    # Non-vacuity: omitting holding_mode while AGENT_MARKET_HOLDING_MODE=constant_weight must switch and diverge.
-    assert mwd_env_cw["portfolio"]["holding_mode"] == "constant_weight"
-    assert abs(mwd_env_cw["portfolio"]["net_pnl_usd"] - mwd_unset["portfolio"]["net_pnl_usd"]) > 1.0
+    # Explicit kwarg holding_mode="constant_weight" still switches and diverges on drifting prices.
+    assert mwd_explicit_cw["portfolio"]["holding_mode"] == "constant_weight"
+    assert abs(mwd_explicit_cw["portfolio"]["net_pnl_usd"] - mwd_unset["portfolio"]["net_pnl_usd"]) > 1.0
 
     # _prune_vampires actually pruned bad_sig -> kept != selected, so kept_portfolio was freshly simulated too.
     assert [c.expression for c in kept_unset] == ["good_sig"]

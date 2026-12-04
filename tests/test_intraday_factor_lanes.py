@@ -39,13 +39,14 @@ def test_one_minute_ohlcv_only_manifest_blocks_formal_promotion() -> None:
 
 def test_rank_config_converts_rebalance_minutes_to_intraday_bars() -> None:
     cfg = RiskConfig.from_profile(
-        "aggressive",
+        "unified",
         timeframe="15m",
         rebalance_minutes=60,
     )
 
     assert cfg.timeframe == "15m"
     assert cfg.rebalance_minutes == 60
+    assert cfg.rebalance_bars == 4
     assert cfg.rebalance_hours == 4
 
 
@@ -58,6 +59,7 @@ def test_mining_and_unified_risk_inherit_intraday_timeframe() -> None:
     assert mcfg.timeframe == "5m"
     assert mcfg.data_venue == "okx"
     assert rcfg.timeframe == "5m"
+    assert rcfg.rebalance_bars == 12
     assert rcfg.rebalance_hours == 12
     assert rcfg.weighting == "top_k_2"
 

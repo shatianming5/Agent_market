@@ -119,7 +119,7 @@ def _factor(name: str, expression: str) -> SelectedFactor:
 
 def test_churn_factor_is_a_fee_vampire_and_good_factor_is_core(tmp_path: Path) -> None:
     panel, venue = _good_churn_market()
-    cfg = RiskConfig(timeframe="1h", top_k=2)
+    cfg = RiskConfig(timeframe="1h", top_k=2, rebalance_hours=1, basis="raw", horizon_mode="single_4h")
     factors = [_factor("good", "good_sig"), _factor("churn", "churn_sig")]
     report = factor_pnl.evaluate_factor_dollars(panel, venue, factors, cfg, capital_usd=10_000, min_notional_usd=10,
                                                 funding_panel={})
@@ -278,7 +278,7 @@ def test_funding_is_paid_by_the_position_held_at_each_settlement(monkeypatch: py
 
 
 @pytest.mark.parametrize("freq, start, n, expected", [
-    ("1h", "2024-01-01 03:00", 60, (-0.000163, 0.9442989905070404, -1.4529489281633923, 9442.989905070413)),
+    ("1h", "2024-01-01 03:00", 60, (-0.000163, 0.9443097540652976, -1.4529533796869374, 9443.097540652985)),
     ("4h", "2024-01-01", 40, (0.0012129999999999997, 0.9182662567509299, 11.607680146554078, 9182.6625675093)),
 ])
 def test_funding_on_gapless_1h_and_4h_is_unchanged(monkeypatch: pytest.MonkeyPatch, freq, start, n, expected) -> None:
@@ -309,14 +309,12 @@ def test_funding_on_gapless_1h_and_4h_is_unchanged(monkeypatch: pytest.MonkeyPat
     assert got == pytest.approx(expected, rel=1e-12)
 
 
-def test_stateful_vs_none_stop_and_hysteresis_hold_buffer() -> None:
+def test_bar_to_bar_holding_liquidation_and_hysteresis_hold_buffer() -> None:
     from agent_market.factor_lab import rank_portfolio
 
-    # Part 1: Multi-bar (8h = 2 x 4h) stateful stop latches bar 2 to flat and charges exit fee,
-    # whereas stop_mode="none" holds full bar-to-bar return without intra-bar stop.
+    # Part 1: Unified ledger holds full bar-to-bar return without stateful intra-bar ATR stops,
+    # while still enforcing rp_liq_distance liquidation parity.
     dates = pd.date_range("2026-01-01", periods=6, freq="4h", tz="UTC")
-    # Bar 0 (rebalance=True, w=+1.0): fills at bar-1 open=100, dips to low=95 (breaches 3% stop), closes bar 1 -> bar 2 open=98.
-    # Bar 1 (rebalance=False, w=+1.0): if NOT latched, would ride bar 2 open=98 -> bar 3 open=110 (+12.24% phantom gain!).
     opens = [100.0, 100.0, 98.0, 110.0, 110.0, 110.0]
     highs = [100.5, 101.0, 111.0, 110.5, 110.5, 110.5]
     lows = [99.5, 95.0, 97.5, 109.5, 109.5, 109.5]
@@ -331,33 +329,24 @@ def test_stateful_vs_none_stop_and_hysteresis_hold_buffer() -> None:
         "rp_target_weight": [1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
         "rp_rebalance": [True, False, True, False, True, False],
         "rp_leverage": 1.0,
-        "rp_stop_pct": 0.03,
         "rp_liq_distance": 0.90,
     })
 
-    cfg_stateful = RiskConfig(timeframe="4h", stop_mode="stateful", fee_rate=0.0004, slippage=0.0003)
-    led_stateful = factor_pnl.simulate_dollar_ledger(sig, cfg_stateful, capital_usd=10_000, min_notional_usd=0,
-                                                     funding_panel={}, holding_mode="constant_weight")
-    led_stateful_fc = factor_pnl.simulate_dollar_ledger(sig, cfg_stateful, capital_usd=10_000, min_notional_usd=0,
-                                                        funding_panel={})
-    res_stateful = run_research_backtest(sig, cfg_stateful)
-    assert led_stateful["stop_exits"] == 1 and led_stateful_fc["stop_exits"] == 1
-    assert res_stateful["stop_exits"] == 1
-    assert led_stateful["trades"] == 1 and led_stateful_fc["trades"] == 1
-    # Stopped out at -3% on bar 0 + entry (7 bps) + stop-exit (7 bps) = -314.00, and bar 1 stayed FLAT (0 gain from 98->110)!
-    assert led_stateful["gross_pnl_usd"] == pytest.approx(-300.0, abs=1e-6)
-    assert led_stateful_fc["gross_pnl_usd"] == pytest.approx(-300.0, abs=1e-6)
-    assert led_stateful["fee_usd"] + led_stateful["slippage_usd"] == pytest.approx(14.0, abs=1e-6)
-    assert led_stateful["end_equity_usd"] / 10_000 == pytest.approx(res_stateful["end_equity"], rel=1e-9)
-
-    cfg_none = RiskConfig(timeframe="4h", stop_mode="none", fee_rate=0.0004, slippage=0.0003)
+    cfg_none = RiskConfig(timeframe="4h", fee_rate=0.0004, slippage=0.0003)
     led_none = factor_pnl.simulate_dollar_ledger(sig, cfg_none, capital_usd=10_000, min_notional_usd=0,
                                                  funding_panel={}, holding_mode="constant_weight")
     res_none = run_research_backtest(sig, cfg_none)
-    assert led_none["stop_exits"] == 0
-    assert res_none["stop_exits"] == 0
+    assert led_none["liquidation_terminated_at"] is None and led_none["simulated_liquidations"] == 0 and res_none["simulated_liquidations"] == 0
     assert led_none["end_equity_usd"] / 10_000 == pytest.approx(res_none["end_equity"], rel=1e-9)
     assert led_none["gross_pnl_usd"] > 900.0  # rode 100 -> 98 -> 110 without intra-bar stop
+
+    sig_liq = sig.copy()
+    sig_liq["rp_liq_distance"] = 0.04  # bar 1's -5% dip breaches 4% liquidation distance
+    led_liq = factor_pnl.simulate_dollar_ledger(sig_liq, cfg_none, capital_usd=10_000, min_notional_usd=0,
+                                                funding_panel={}, holding_mode="constant_weight")
+    res_liq = run_research_backtest(sig_liq, cfg_none)
+    assert led_liq["liquidation_terminated_at"] is not None and led_liq["simulated_liquidations"] == 1 and res_liq["simulated_liquidations"] == 1
+    assert led_liq["end_equity_usd"] / 10_000 == pytest.approx(res_liq["end_equity"], rel=1e-9)
 
     # Part 2: Hysteresis hold buffer retains rank-drifting held pairs without churn
     h_dates = pd.date_range("2026-02-01", periods=10, freq="4h", tz="UTC")
@@ -374,13 +363,15 @@ def test_stateful_vs_none_stop_and_hysteresis_hold_buffer() -> None:
     vf = pd.DataFrame(venue_rows)
 
     cfg_no_buf = RiskConfig.from_profile(
-        "aggressive", timeframe="4h", rebalance_hours=4, side_mode="both", top_k=2, min_pairs_for_top_k=4,
-        gross_cap=1.5, net_cap=1.5, single_pair_cap=0.5, edge_mode="off", min_abs_score_z=0.5, stop_mode="none",
+        "unified", timeframe="4h", rebalance_hours=4, basis="raw", horizon_mode="single_4h",
+        side_mode="both", top_k=2, min_pairs_for_top_k=4,
+        gross_cap=1.5, net_cap=1.5, single_pair_cap=0.5, min_abs_score_z=0.5,
     )
     cfg_hyst = RiskConfig.from_profile(
-        "aggressive", timeframe="4h", rebalance_hours=4, side_mode="both", top_k=2, min_pairs_for_top_k=4,
-        gross_cap=1.5, net_cap=1.5, single_pair_cap=0.5, edge_mode="off", min_abs_score_z=0.5,
-        hold_score_threshold=0.2, hold_buffer_k=2, stop_mode="none",
+        "unified", timeframe="4h", rebalance_hours=4, basis="raw", horizon_mode="single_4h",
+        side_mode="both", top_k=2, min_pairs_for_top_k=4,
+        gross_cap=1.5, net_cap=1.5, single_pair_cap=0.5, min_abs_score_z=0.5,
+        hold_score_threshold=0.2, hold_buffer_k=2,
     )
     sig_no_buf, _ = rank_portfolio.build_rank_signals(sf, vf, cfg_no_buf)
     sig_hyst, _ = rank_portfolio.build_rank_signals(sf, vf, cfg_hyst)
@@ -388,21 +379,6 @@ def test_stateful_vs_none_stop_and_hysteresis_hold_buffer() -> None:
     led_hyst = factor_pnl.simulate_dollar_ledger(sig_hyst, cfg_hyst, capital_usd=10_000, min_notional_usd=10, funding_panel={})
     assert led_hyst["trades"] < led_no_buf["trades"]
     assert led_hyst["fee_usd"] < led_no_buf["fee_usd"]
-
-    # Part 3: Stateful intra-bar stop clears held state so sub-entry-threshold rebalance does NOT re-enter via hysteresis
-    vf_stop = vf.copy()
-    vf_stop.loc[(vf_stop["__pair__"] == "C0/USDT") & (vf_stop["date"] == h_dates[1]), "low"] = 70.0  # -30% crash triggers stop
-    sf_sub = sf.copy()
-    # At rebalance bar h_dates[1], C0 has z=0.6 (above hold_score_threshold=0.2, below min_abs_score_z=1.0)
-    sf_sub.loc[(sf_sub["__pair__"] == "C0/USDT") & (sf_sub["date"] == h_dates[1]), ["rp_score", "rp_score_z"]] = [0.6, 0.6]
-    cfg_stateful_hyst = RiskConfig.from_profile(
-        "aggressive", timeframe="4h", rebalance_hours=4, side_mode="long", top_k=1, min_pairs_for_top_k=4,
-        gross_cap=1.0, net_cap=1.0, single_pair_cap=1.0, edge_mode="off", min_abs_score_z=1.0,
-        hold_score_threshold=0.2, hold_buffer_k=2, stop_mode="stateful",
-    )
-    sig_sh, _ = rank_portfolio.build_rank_signals(sf_sub, vf_stop, cfg_stateful_hyst)
-    c0_bar1 = sig_sh.loc[(sig_sh["pair"] == "C0/USDT") & (sig_sh["date"] == h_dates[1]), "rp_target_weight"].iloc[0]
-    assert c0_bar1 == 0.0
 
 
 def test_fixed_contracts_default_vs_constant_weight_variable_price_multi_rebalance() -> None:
@@ -417,14 +393,14 @@ def test_fixed_contracts_default_vs_constant_weight_variable_price_multi_rebalan
     sig = pd.concat([
         pd.DataFrame({
             "date": dates, "pair": "AAA/USDT", "open": px_a, "high": px_a, "low": px_a, "close": px_a,
-            "rp_target_weight": w_a, "rp_leverage": 1.0, "rp_stop_pct": 0.99, "rp_liq_distance": 0.99,
+            "rp_target_weight": w_a, "rp_leverage": 1.0, "rp_liq_distance": 0.99,
         }),
         pd.DataFrame({
             "date": dates, "pair": "BBB/USDT", "open": px_b, "high": px_b, "low": px_b, "close": px_b,
-            "rp_target_weight": w_b, "rp_leverage": 1.0, "rp_stop_pct": 0.99, "rp_liq_distance": 0.99,
+            "rp_target_weight": w_b, "rp_leverage": 1.0, "rp_liq_distance": 0.99,
         }),
     ], ignore_index=True)
-    cfg = RiskConfig(timeframe="4h", stop_mode="none", fee_rate=0.0004, slippage=0.0003)
+    cfg = RiskConfig(timeframe="4h", fee_rate=0.0004, slippage=0.0003)
 
     led_default = factor_pnl.simulate_dollar_ledger(sig, cfg, capital_usd=10_000.0, min_notional_usd=0.0, funding_panel={})
     led_fc = factor_pnl.simulate_dollar_ledger(
@@ -446,8 +422,8 @@ def test_fixed_contracts_default_vs_constant_weight_variable_price_multi_rebalan
         factor_pnl.simulate_dollar_ledger(sig, cfg, holding_mode="invalid_mode")
 
 
-def test_simulate_dollar_ledger_holding_mode_env_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Minor #1: AGENT_MARKET_HOLDING_MODE env fallback with fixed_contracts default and explicit override."""
+def test_simulate_dollar_ledger_holding_mode_explicit_and_env_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """holding_mode defaults to fixed_contracts (including None), honors explicit kwargs, and ignores AGENT_MARKET_HOLDING_MODE."""
     dates = pd.date_range("2026-01-01", periods=10, freq="4h", tz="UTC")
     px_a = [100.0, 100.0, 200.0, 200.0, 220.0, 220.0, 240.0, 240.0, 240.0, 240.0]
     px_b = [100.0, 100.0, 50.0, 50.0, 40.0, 40.0, 45.0, 45.0, 45.0, 45.0]
@@ -456,14 +432,14 @@ def test_simulate_dollar_ledger_holding_mode_env_fallback(monkeypatch: pytest.Mo
     sig = pd.concat([
         pd.DataFrame({
             "date": dates, "pair": "AAA/USDT", "open": px_a, "high": px_a, "low": px_a, "close": px_a,
-            "rp_target_weight": w_a, "rp_leverage": 1.0, "rp_stop_pct": 0.99, "rp_liq_distance": 0.99,
+            "rp_target_weight": w_a, "rp_leverage": 1.0, "rp_liq_distance": 0.99,
         }),
         pd.DataFrame({
             "date": dates, "pair": "BBB/USDT", "open": px_b, "high": px_b, "low": px_b, "close": px_b,
-            "rp_target_weight": w_b, "rp_leverage": 1.0, "rp_stop_pct": 0.99, "rp_liq_distance": 0.99,
+            "rp_target_weight": w_b, "rp_leverage": 1.0, "rp_liq_distance": 0.99,
         }),
     ], ignore_index=True)
-    cfg = RiskConfig(timeframe="4h", stop_mode="none", fee_rate=0.0004, slippage=0.0003)
+    cfg = RiskConfig(timeframe="4h", fee_rate=0.0004, slippage=0.0003)
 
     ref_fc = factor_pnl.simulate_dollar_ledger(
         sig, cfg, capital_usd=10_000.0, min_notional_usd=0.0, funding_panel={}, holding_mode="fixed_contracts",
@@ -475,51 +451,19 @@ def test_simulate_dollar_ledger_holding_mode_env_fallback(monkeypatch: pytest.Mo
     assert ref_cw["holding_mode"] == "constant_weight"
     assert abs(ref_fc["net_pnl_usd"] - ref_cw["net_pnl_usd"]) > 100.0
 
-    # 1. Unset or blank AGENT_MARKET_HOLDING_MODE defaults to fixed_contracts
-    monkeypatch.delenv("AGENT_MARKET_HOLDING_MODE", raising=False)
-    unset_led = factor_pnl.simulate_dollar_ledger(
-        sig, cfg, capital_usd=10_000.0, min_notional_usd=0.0, funding_panel={},
-    )
-    assert unset_led["holding_mode"] == "fixed_contracts"
-    assert unset_led["net_pnl_usd"] == pytest.approx(ref_fc["net_pnl_usd"], abs=1e-12)
-    assert unset_led["fee_usd"] == pytest.approx(ref_fc["fee_usd"], abs=1e-12)
-
-    for blank_val in ("", "   "):
-        monkeypatch.setenv("AGENT_MARKET_HOLDING_MODE", blank_val)
-        blank_led = factor_pnl.simulate_dollar_ledger(
-            sig, cfg, capital_usd=10_000.0, min_notional_usd=0.0, funding_panel={},
-        )
-        assert blank_led["holding_mode"] == "fixed_contracts"
-        assert blank_led["net_pnl_usd"] == pytest.approx(ref_fc["net_pnl_usd"], abs=1e-12)
-        assert blank_led["fee_usd"] == pytest.approx(ref_fc["fee_usd"], abs=1e-12)
-
-    # 2. AGENT_MARKET_HOLDING_MODE=constant_weight switches default holding_mode=None to constant_weight
-    for env_val in ("constant_weight", " Constant_Weight "):
+    for env_val in ("constant_weight", "bogus_mode"):
         monkeypatch.setenv("AGENT_MARKET_HOLDING_MODE", env_val)
-        env_cw = factor_pnl.simulate_dollar_ledger(
+        default_led = factor_pnl.simulate_dollar_ledger(
             sig, cfg, capital_usd=10_000.0, min_notional_usd=0.0, funding_panel={},
         )
-        assert env_cw["holding_mode"] == "constant_weight"
-        assert env_cw["net_pnl_usd"] == pytest.approx(ref_cw["net_pnl_usd"], abs=1e-12)
-        assert env_cw["fee_usd"] == pytest.approx(ref_cw["fee_usd"], abs=1e-12)
-        assert env_cw["end_equity_usd"] == pytest.approx(ref_cw["end_equity_usd"], abs=1e-12)
+        none_led = factor_pnl.simulate_dollar_ledger(
+            sig, cfg, capital_usd=10_000.0, min_notional_usd=0.0, funding_panel={}, holding_mode=None,
+        )
+        assert default_led["holding_mode"] == "fixed_contracts"
+        assert none_led["holding_mode"] == "fixed_contracts"
+        assert default_led["net_pnl_usd"] == pytest.approx(ref_fc["net_pnl_usd"], abs=1e-12)
+        assert none_led["net_pnl_usd"] == pytest.approx(ref_fc["net_pnl_usd"], abs=1e-12)
 
-    # 3. Explicit holding_mode="fixed_contracts" overrides AGENT_MARKET_HOLDING_MODE=constant_weight
-    monkeypatch.setenv("AGENT_MARKET_HOLDING_MODE", "constant_weight")
-    override_fc = factor_pnl.simulate_dollar_ledger(
-        sig, cfg, capital_usd=10_000.0, min_notional_usd=0.0, funding_panel={}, holding_mode="fixed_contracts",
-    )
-    assert override_fc["holding_mode"] == "fixed_contracts"
-    assert override_fc["net_pnl_usd"] == pytest.approx(ref_fc["net_pnl_usd"], abs=1e-12)
-    assert override_fc["fee_usd"] == pytest.approx(ref_fc["fee_usd"], abs=1e-12)
-    assert override_fc["end_equity_usd"] == pytest.approx(ref_fc["end_equity_usd"], abs=1e-12)
-
-    # 4. Invalid env var or invalid explicit holding_mode raises ValueError
-    monkeypatch.setenv("AGENT_MARKET_HOLDING_MODE", "bogus_mode")
-    with pytest.raises(ValueError, match="holding_mode"):
-        factor_pnl.simulate_dollar_ledger(sig, cfg, capital_usd=10_000.0, min_notional_usd=0.0, funding_panel={})
-
-    monkeypatch.setenv("AGENT_MARKET_HOLDING_MODE", "constant_weight")
     with pytest.raises(ValueError, match="holding_mode"):
         factor_pnl.simulate_dollar_ledger(
             sig, cfg, capital_usd=10_000.0, min_notional_usd=0.0, funding_panel={}, holding_mode="bogus_arg",

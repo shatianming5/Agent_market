@@ -482,7 +482,7 @@ def test_group_d_tier1_compute_target_weights_and_multi_caller_l1_parity(
     assert np.max(np.abs(w_direct[84::12].sum(axis=1))) <= 1e-9
 
     rcfg = RiskConfig.from_profile(
-        "unified", timeframe="4h", stop_mode="none", edge_mode="off",
+        "unified", timeframe="4h",
         rebalance_hours=48, rebalance_bars=12, min_abs_score_z=0.0, strict_sidecar_failclosed=True,
         rebalance_anchor="utc_epoch",
     )
@@ -529,7 +529,7 @@ def test_group_d_tier1_compute_target_weights_and_multi_caller_l1_parity(
         "exchange": {"name": "okx", "key": "", "secret": "", "password": "", "pair_whitelist": [f"{p}:USDT" for p in pairs]},
         "factor_lab_shadow": {
             "expressions_file": str(expr_p), "basis": "lean_k2", "weighting": "top_k_2",
-            "rebalance_hours": 48, "rebalance_bars": 12, "stop_mode": "none", "edge_mode": "off",
+            "rebalance_hours": 48, "rebalance_bars": 12,
             "score_threshold": 0.0, "strict_sidecar_failclosed": True,
         },
     }), encoding="utf-8")
@@ -541,9 +541,10 @@ def test_group_d_tier1_compute_target_weights_and_multi_caller_l1_parity(
     sh_sig = pd.read_feather(tmp_path / "shadow_t1" / "t1_5caller" / "shadow_signals.feather")
     g_shadow = sh_sig.pivot(index="date", columns="pair", values="rp_target_weight").reindex(index=dates[80:], columns=pairs).to_numpy()
 
-    strat = ELRankPortfolioLeverageStrategy({"dry_run_wallet": 10000.0, "factor_lab_shadow": {
+    strat = ELRankPortfolioLeverageStrategy({"dry_run_wallet": 10000.0, "timeframe": "4h", "factor_lab_shadow": {
+        "signal_mode": "live", "timeframe": "4h",
         "expressions_file": str(expr_p), "basis": "lean_k2", "weighting": "top_k_2",
-        "rebalance_hours": 48, "rebalance_bars": 12, "stop_mode": "none", "edge_mode": "off",
+        "rebalance_hours": 48, "rebalance_bars": 12,
         "score_threshold": 0.0, "strict_sidecar_failclosed": True, "trading_start": ts_start.isoformat(),
     }})
     strat.timeframe = "4h"
@@ -551,7 +552,6 @@ def test_group_d_tier1_compute_target_weights_and_multi_caller_l1_parity(
         current_whitelist=lambda: [f"{p}:USDT" for p in pairs],
         ohlcv=lambda pair, tf: ohlcv_by_pair[pair.split(":")[0]],
     )
-    monkeypatch.setenv("RP_SIGNAL_MODE", "live")
     st_rows = []
     for p in pairs:
         ind = strat.populate_indicators(ohlcv_by_pair[p], {"pair": f"{p}:USDT"})
@@ -579,7 +579,7 @@ def test_cross_slice_utc_epoch_rebalance_alignment_across_all_callers(
         neutralized_ic=0.05, oos_ic=0.05, residual_ic_ratio=0.9, sign_agree=10, primary_family="momentum",
     )
     rcfg = RiskConfig.from_profile(
-        "unified", timeframe="4h", stop_mode="none", edge_mode="off",
+        "unified", timeframe="4h",
         rebalance_hours=48, rebalance_bars=12, min_abs_score_z=0.0, strict_sidecar_failclosed=True,
     )
     assert rcfg.rebalance_anchor == "utc_epoch"
@@ -630,7 +630,7 @@ def test_cross_slice_utc_epoch_rebalance_alignment_across_all_callers(
             "exchange": {"name": "okx", "key": "", "secret": "", "password": "", "pair_whitelist": [f"{p}:USDT" for p in pairs]},
             "factor_lab_shadow": {
                 "expressions_file": str(expr_p), "basis": "lean_k2", "weighting": "top_k_2",
-                "rebalance_hours": 48, "rebalance_bars": 12, "stop_mode": "none", "edge_mode": "off",
+                "rebalance_hours": 48, "rebalance_bars": 12,
                 "score_threshold": 0.0, "strict_sidecar_failclosed": True,
             },
         }), encoding="utf-8")
@@ -643,9 +643,10 @@ def test_cross_slice_utc_epoch_rebalance_alignment_across_all_callers(
         sh_reb = set(pd.Timestamp(d) for d, g in sh_sig.groupby("date") if bool(g["rp_rebalance"].all()))
         assert sh_reb == pnl_reb
 
-        strat = ELRankPortfolioLeverageStrategy({"dry_run_wallet": 10000.0, "factor_lab_shadow": {
+        strat = ELRankPortfolioLeverageStrategy({"dry_run_wallet": 10000.0, "timeframe": "4h", "factor_lab_shadow": {
+            "signal_mode": "live", "timeframe": "4h",
             "expressions_file": str(expr_p), "basis": "lean_k2", "weighting": "top_k_2",
-            "rebalance_hours": 48, "rebalance_bars": 12, "stop_mode": "none", "edge_mode": "off",
+            "rebalance_hours": 48, "rebalance_bars": 12,
             "score_threshold": 0.0, "strict_sidecar_failclosed": True, "trading_start": ts_offset.isoformat(),
         }})
         strat.timeframe = "4h"
@@ -653,7 +654,6 @@ def test_cross_slice_utc_epoch_rebalance_alignment_across_all_callers(
             current_whitelist=lambda: [f"{p}:USDT" for p in pairs],
             ohlcv=lambda pair, tf: ohlcv_by_pair[pair.split(":")[0]],
         )
-        monkeypatch.setenv("RP_SIGNAL_MODE", "live")
         ind0 = strat.populate_indicators(ohlcv_by_pair[pairs[0]], {"pair": f"{pairs[0]}:USDT"})
         ind0_sub = ind0.loc[ind0["date"] >= ts_offset]
         strat_reb = {pd.Timestamp(d) for d in ind0_sub.loc[ind0_sub["rp_rebalance"], "date"]}
@@ -711,18 +711,12 @@ def test_group_d_tier2_factor_pnl_vs_fake_fmz_continuous_and_okx_lot_parity(
     monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
     panel = _synthetic_wide_panel(n_bars=220, n_pairs=10, seed=31)
     dates = np.sort(panel["date"].unique())
-    monkeypatch.setenv("RP_BASIS", "lean_k2")
-    monkeypatch.setenv("RP_WEIGHTING", "top_k_2")
-    monkeypatch.setenv("RP_EWMA_LAMBDA", "0.0")
-    monkeypatch.setenv("RP_HORIZON_MODE", "mh_decay_roll_4h_12h_24h")
-    monkeypatch.setenv("RP_EDGE_MODE", "off")
     cfg = mining.MiningConfig(
         timeframe="4h",
         data_venue="okx",
         purify_basis="lean_k2",
         portfolio_gate_rebalance_hours=48,
         portfolio_gate_side_mode="both",
-        portfolio_gate_stop_mode="none",
         portfolio_gate_score_threshold=0.0,
         portfolio_gate_min_trades=2,
         portfolio_gate_min_final_equity=0.5,
@@ -834,9 +828,10 @@ def test_group_d_tier3_offline_freqtrade_trade_lifecycle_and_failclosed_g1_g5(
 
     ts_t3 = dates_t3[80]
     wallet = 10_000.0
-    strat = ELRankPortfolioLeverageStrategy({"dry_run_wallet": wallet, "factor_lab_shadow": {
+    strat = ELRankPortfolioLeverageStrategy({"dry_run_wallet": wallet, "timeframe": "4h", "factor_lab_shadow": {
+        "signal_mode": "live", "timeframe": "4h",
         "expressions_file": str(expr_t3), "basis": "lean_k2", "weighting": "top_k_2",
-        "rebalance_hours": 48, "rebalance_bars": 12, "stop_mode": "none", "edge_mode": "off",
+        "rebalance_hours": 48, "rebalance_bars": 12,
         "score_threshold": 0.0, "strict_sidecar_failclosed": True, "trading_start": ts_t3.isoformat(),
     }})
     strat.timeframe = "4h"
@@ -844,7 +839,6 @@ def test_group_d_tier3_offline_freqtrade_trade_lifecycle_and_failclosed_g1_g5(
         current_whitelist=lambda: [f"{p}:USDT" for p in pairs_t3],
         ohlcv=lambda pair, tf: ohlcv_t3[pair.split(":")[0]],
     )
-    monkeypatch.setenv("RP_SIGNAL_MODE", "live")
     trends_t3: Dict[str, pd.DataFrame] = {}
     for p in pairs_t3:
         ind = strat.populate_indicators(ohlcv_t3[p], {"pair": f"{p}:USDT"})
@@ -1272,10 +1266,11 @@ def test_live_and_shadow_respect_strict_failclosed_and_rebalance_hours_overrides
     assert state_saved["risk_config"]["strict_sidecar_failclosed"] is False
     assert res_cli["shadow_id"] == "s_override"
 
-    # 3. ELRankPortfolioLeverageStrategy respects RP_REBALANCE_HOURS and passes strict_sidecar_failclosed
-    strat = ELRankPortfolioLeverageStrategy({"dry_run_wallet": 10000.0, "factor_lab_shadow": {
+    # 3. ELRankPortfolioLeverageStrategy respects explicit shadow_cfg rebalance_hours/strict_sidecar_failclosed and ignores RP_* env vars
+    strat = ELRankPortfolioLeverageStrategy({"dry_run_wallet": 10000.0, "timeframe": "4h", "factor_lab_shadow": {
+        "signal_mode": "live", "timeframe": "4h",
         "expressions_file": str(expr_p), "basis": "lean_k2", "weighting": "top_k_2",
-        "rebalance_hours": 48, "rebalance_bars": 12, "strict_sidecar_failclosed": False,
+        "rebalance_hours": 24, "strict_sidecar_failclosed": False,
     }})
     strat.timeframe = "4h"
     captured_fc: List[bool] = []
@@ -1287,8 +1282,8 @@ def test_live_and_shadow_respect_strict_failclosed_and_rebalance_hours_overrides
         return orig_eval(*a, **kw)
 
     monkeypatch.setattr(live_evaluator, "evaluate_live_rank_panel", _spy_eval)
-    monkeypatch.setenv("RP_REBALANCE_HOURS", "24")
-    monkeypatch.setenv("RP_STRICT_SIDECAR_FAILCLOSED", "0")
+    monkeypatch.setenv("RP_REBALANCE_HOURS", "48")
+    monkeypatch.setenv("RP_STRICT_SIDECAR_FAILCLOSED", "1")
     strat.dp = SimpleNamespace(
         current_whitelist=lambda: [f"{p}:USDT" for p in sorted(ohlcv_by_pair)],
         ohlcv=lambda pair, tf: ohlcv_by_pair[pair.split(":")[0]],
@@ -1395,13 +1390,12 @@ def test_factor_pnl_simulate_dollar_ledger_settles_4h_funding_instants() -> None
             "close": 100.0,
             "rp_target_weight": 0.5,
             "rp_leverage": 1.0,
-            "rp_stop_pct": 0.99,
             "rp_liq_distance": 0.99,
         }
     )
     f_8h_only = {("OKX4H/USDT", dates[t]): 0.001 for t in (0, 2, 4, 6)}  # 00, 08, 16, next 00
     f_4h_full = {("OKX4H/USDT", dates[t]): 0.001 for t in range(7)}      # 00, 04, 08, 12, 16, 20, next 00
-    cfg = RiskConfig(timeframe="4h", fee_rate=0.0, slippage=0.0, stop_mode="none")
+    cfg = RiskConfig(timeframe="4h", fee_rate=0.0, slippage=0.0)
 
     led_8h = factor_pnl.simulate_dollar_ledger(
         sig, cfg, capital_usd=10000.0, min_notional_usd=0.0, funding_panel=f_8h_only, holding_mode="constant_weight",
@@ -1599,35 +1593,35 @@ def test_shadow_step_strict_sidecar_failclosed_env_and_arg_precedence(
     monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(udir))
     monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
 
-    # 1. RP_STRICT_SIDECAR_FAILCLOSED="0" overrides shadow_cfg["strict_sidecar_failclosed"]=True when arg is None
+    # 1. RP_STRICT_SIDECAR_FAILCLOSED="0" env var is ignored; shadow_cfg["strict_sidecar_failclosed"]=True halts
     monkeypatch.setenv("RP_STRICT_SIDECAR_FAILCLOSED", "0")
     s_env = shadow_trading.run_shadow_step(
-        shadow_id="env_override",
+        shadow_id="env_ignored",
         ft_config=cfg_p,
         trading_start=dates_p[-4].isoformat(),
         max_new_bars=4,
         reset=True,
         shadow_root=tmp_path / "shadow_env",
     )
-    assert s_env["risk_config"]["strict_sidecar_failclosed"] is False
-    sig_env = pd.read_feather(tmp_path / "shadow_env" / "env_override" / "shadow_signals.feather")
-    assert bool(sig_env["rp_failclosed_halt"].any()) is False
+    assert s_env["risk_config"]["strict_sidecar_failclosed"] is True
+    sig_env = pd.read_feather(tmp_path / "shadow_env" / "env_ignored" / "shadow_signals.feather")
+    assert bool(sig_env["rp_failclosed_halt"].iloc[-1]) is True
 
-    # 2. Explicit Python arg strict_sidecar_failclosed=True overrides RP_STRICT_SIDECAR_FAILCLOSED="0"
-    s_arg = shadow_trading.run_shadow_step(
-        shadow_id="arg_override",
+    # 2. Explicit Python arg strict_sidecar_failclosed=False overrides shadow_cfg["strict_sidecar_failclosed"]=True
+    s_arg_off = shadow_trading.run_shadow_step(
+        shadow_id="arg_override_off",
         ft_config=cfg_p,
         trading_start=dates_p[-4].isoformat(),
         max_new_bars=4,
-        strict_sidecar_failclosed=True,
+        strict_sidecar_failclosed=False,
         reset=True,
-        shadow_root=tmp_path / "shadow_arg",
+        shadow_root=tmp_path / "shadow_arg_off",
     )
-    assert s_arg["risk_config"]["strict_sidecar_failclosed"] is True
-    sig_arg = pd.read_feather(tmp_path / "shadow_arg" / "arg_override" / "shadow_signals.feather")
-    assert bool(sig_arg["rp_failclosed_halt"].iloc[-1]) is True
+    assert s_arg_off["risk_config"]["strict_sidecar_failclosed"] is False
+    sig_arg_off = pd.read_feather(tmp_path / "shadow_arg_off" / "arg_override_off" / "shadow_signals.feather")
+    assert bool(sig_arg_off["rp_failclosed_halt"].any()) is False
 
-    # 3. Unset env falls back to shadow_cfg["strict_sidecar_failclosed"]=True
+    # 3. Unset arg falls back to shadow_cfg["strict_sidecar_failclosed"]=True
     monkeypatch.delenv("RP_STRICT_SIDECAR_FAILCLOSED", raising=False)
     s_cfg = shadow_trading.run_shadow_step(
         shadow_id="cfg_fallback",
@@ -1651,8 +1645,6 @@ def test_m2_rolling_window_rebalance_phase_invariant_on_utc_epoch_grid(
 ) -> None:
     """M2: Rolling-window L=300 forward-sliding shift=0..24 triggers rebalance strictly every 12 bars on UTC epoch grid."""
     monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
-    monkeypatch.setenv("RP_SIGNAL_MODE", "live")
-    monkeypatch.delenv("RP_TRADING_START", raising=False)
 
     n_bars, n_pairs = 340, 10
     panel = _synthetic_wide_panel(n_bars=n_bars, n_pairs=n_pairs, seed=202, freq="4h", start="2026-01-01")
@@ -1695,14 +1687,15 @@ def test_m2_rolling_window_rebalance_phase_invariant_on_utc_epoch_grid(
     )
     strat = ELRankPortfolioLeverageStrategy({
         "dry_run_wallet": 10000.0,
+        "timeframe": "4h",
         "factor_lab_shadow": {
+            "signal_mode": "live",
+            "timeframe": "4h",
             "expressions_file": str(expr_p),
             "basis": "lean_k2",
             "weighting": "top_k_2",
             "rebalance_hours": 48,
             "rebalance_bars": 12,
-            "stop_mode": "none",
-            "edge_mode": "off",
             "score_threshold": 0.0,
             "strict_sidecar_failclosed": True,
         },
@@ -1857,10 +1850,12 @@ def test_agent_probe_m7_low_coverage_cm1_failclosed_and_m10_lookahead_order(
 def test_m6_unified_strict_failclosed_and_m11_segmented_nw_cache_invalidation() -> None:
     from agent_market.factor_lab.tensor_kernel import TensorKernel
 
-    # m6: unified and phase2 profiles default strict_sidecar_failclosed=True
+    # m6: unified profile defaults strict_sidecar_failclosed=True; removed profile names raise ValueError
     assert RiskConfig.from_profile("unified", timeframe="4h").strict_sidecar_failclosed is True
-    assert RiskConfig.from_profile("phase2", timeframe="4h").strict_sidecar_failclosed is True
     assert RiskConfig.from_profile("unified", timeframe="4h", strict_sidecar_failclosed=False).strict_sidecar_failclosed is False
+    for removed_prof in ("phase2", "aggressive", "legacy"):
+        with pytest.raises(ValueError, match="unsupported risk profile"):
+            RiskConfig.from_profile(removed_prof, timeframe="4h")
 
     # m11: xs_newey_west_tstat_segmented produces ZERO cross-gap autocovariance across [tr, val]
     # Construct two segments whose boundary values have strong opposite/same-sign spike at tr[-1] and val[0]:
@@ -2006,51 +2001,24 @@ def test_g3r2_agent_probe_coverage_and_pnl_gate_edge_cases(tmp_path: Path, monke
 
 
 def test_g3r2_m5_m6_and_strict_timeframe_validation() -> None:
-    """Gate 3 R2 targeted tests for m5 (daily_halt disabled on unified/phase2),
-    m6 (RiskConfig().strict_sidecar_failclosed is True), and empty/unknown timeframe raising ValueError."""
-    from agent_market.factor_lab import fmz_gate_strategy
-    from agent_market.factor_lab.rank_portfolio_models import AccountRiskController
+    """Strict validation of RiskConfig defaults, profile/weighting contracts, and timeframe validation."""
     from agent_market.factor_lab.rank_portfolio_signals import _warmup_start_for_rank_signals
 
-    # m6: bare RiskConfig() defaults strict_sidecar_failclosed=True and rebalance_anchor="utc_epoch"
+    # m6: bare RiskConfig() defaults to unified, strict_sidecar_failclosed=True, and rebalance_anchor="utc_epoch"
     bare = RiskConfig()
+    assert bare.profile == "unified"
     assert bare.strict_sidecar_failclosed is True
     assert bare.rebalance_anchor == "utc_epoch"
 
-    # m5: unified & phase2 profiles disable daily_halt in AccountRiskController & fmz_gate_strategy.Controller
-    d0 = pd.Timestamp("2026-01-01T00:00:00Z")
-    d1 = pd.Timestamp("2026-01-01T04:00:00Z")
-    for prof in ("unified", "phase2"):
-        cfg_p = RiskConfig.from_profile(prof, timeframe="4h")
-        assert cfg_p.daily_loss_limit == pytest.approx(1.0)
-        ctrl = AccountRiskController(cfg_p)
-        ctrl.update(d0, 1.0)
-        st = ctrl.update(d1, 0.92)  # -8% intraday loss (> 6% old limit, < 12% weekly) -> NO daily_halt under unified/phase2
-        assert st.allow_new_entries is True and st.mode == "normal"
-
-    # Minor #2: RiskConfig.daily_loss_limit default is 1.0, so aggressive profile also disables daily_halt by default
-    cfg_agg = RiskConfig.from_profile("aggressive", timeframe="4h")
-    assert cfg_agg.daily_loss_limit == pytest.approx(1.0)
-    ctrl_agg = AccountRiskController(cfg_agg)
-    ctrl_agg.update(d0, 1.0)
-    st_agg = ctrl_agg.update(d1, 0.93)  # -7% single-day drawdown -> NO daily_halt by default
-    assert st_agg.allow_new_entries is True and st_agg.mode == "normal"
-
-    # Explicit daily_loss_limit < 1.0 on non-unified profile retains daily_halt when opted in
-    cfg_agg_halt = RiskConfig.from_profile("aggressive", timeframe="4h")
-    cfg_agg_halt.daily_loss_limit = 0.06
-    ctrl_agg_halt = AccountRiskController(cfg_agg_halt)
-    ctrl_agg_halt.update(d0, 1.0)
-    st_agg_halt = ctrl_agg_halt.update(d1, 0.92)  # -8% >= 6% explicit daily_loss_limit
-    assert st_agg_halt.allow_new_entries is False and st_agg_halt.mode == "daily_halt"
-
-    # fmz_gate_strategy.Controller disables daily_halt when daily_loss >= 1.0
-    fmz_ctrl_uni = fmz_gate_strategy.Controller(1.0, 0.99, 0.99)
-    fmz_ctrl_uni.update(int(d0.timestamp() * 1000), 1.0)
-    assert fmz_ctrl_uni.update(int(d1.timestamp() * 1000), 0.85) == ("normal", None)
-    fmz_ctrl_agg = fmz_gate_strategy.Controller(0.06, 0.99, 0.99)
-    fmz_ctrl_agg.update(int(d0.timestamp() * 1000), 1.0)
-    assert fmz_ctrl_agg.update(int(d1.timestamp() * 1000), 0.90) == ("daily_halt", 0.0)
+    # Removed profile names and weighting aliases raise ValueError
+    for bad_profile in ("phase2", "aggressive", "unknown"):
+        with pytest.raises(ValueError, match="unsupported risk profile"):
+            RiskConfig.from_profile(bad_profile, timeframe="4h")
+    for bad_w in ("legacy", "discrete", "slot", "xs_rank", "top_k", "unified", "top_k_5"):
+        with pytest.raises(ValueError, match="unsupported weighting"):
+            RiskConfig.from_profile("unified", timeframe="4h", weighting=bad_w)
+        with pytest.raises(ValueError, match="unsupported weighting"):
+            compute_target_weights(np.zeros((4, 4)), np.ones((4, 4), dtype=bool), weighting=bad_w)
 
     # Empty / None / unknown timeframe raises ValueError in rank_portfolio_signals
     panel = _synthetic_wide_panel(n_bars=12, n_pairs=4, seed=406)
@@ -2064,7 +2032,3 @@ def test_g3r2_m5_m6_and_strict_timeframe_validation() -> None:
             _warmup_start_for_rank_signals("2026-01-01", bad_cfg)
         with pytest.raises(ValueError):
             build_rank_signals(sf, vf, bad_cfg)
-        # Also verify _build_rank_signals_unified directly
-        from agent_market.factor_lab.rank_portfolio_signals import _build_rank_signals_unified
-        with pytest.raises(ValueError):
-            _build_rank_signals_unified(sf, vf, bad_cfg)

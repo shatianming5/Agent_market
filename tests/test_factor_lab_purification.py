@@ -356,7 +356,6 @@ def test_pure_residual_checkpoint_saves_gates_and_rejection_summary(tmp_path, mo
     monkeypatch.setattr(mining, "LAB_STATE", tmp_path)
     cfg = mining.MiningConfig(
         alpha_objective="pure_residual",
-        prompt_profile="residual_alpha_v2",
         cache_dir=str(tmp_path / "cache"),
     )
     summary = mining._new_rejection_summary()  # noqa: SLF001

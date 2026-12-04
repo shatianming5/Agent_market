@@ -23,8 +23,6 @@ def test_mine_cli_passes_explicit_split_windows(monkeypatch: pytest.MonkeyPatch)
         "unit_clean_split",
         "--rounds",
         "1",
-        "--py-per-loop",
-        "0",
         "--llm-per-loop",
         "0",
         "--train",
@@ -73,8 +71,6 @@ def test_mine_cli_defaults_val_windows_to_custom_val3(monkeypatch: pytest.Monkey
         "mine",
         "--rounds",
         "1",
-        "--py-per-loop",
-        "0",
         "--llm-per-loop",
         "0",
         "--val3",
@@ -122,11 +118,19 @@ def test_mine_cli_defaults_and_phase3_purify_holdout_flags(monkeypatch: pytest.M
     args_stop.func(args_stop)
     assert captured[-1].stop_before_holdout is True
 
-    # --llm-per-loop remains supported while dead --llm / --llm-required flags were removed
+    # --llm-per-loop remains supported while dead 0-consumer flags were removed
     args_lpl = parser.parse_args(["mine", "--llm-per-loop", "2"])
     args_lpl.func(args_lpl)
     assert captured[-1].llm_per_loop == 2
-    for dead_flag in (["--llm"], ["--llm-required"]):
+    for dead_flag in (
+        ["--llm"],
+        ["--llm-required"],
+        ["--py-per-loop", "0"],
+        ["--seed-file", "x.json"],
+        ["--checkpoint-every", "1"],
+        ["--lgb-rerank-every", "1"],
+        ["--prompt-profile", "residual_alpha_v2"],
+    ):
         with pytest.raises(SystemExit):
             parser.parse_args(["mine", *dead_flag])
 
@@ -170,24 +174,23 @@ def test_mine_cli_takes_the_portfolio_gate_options_and_rejects_their_old_names(
     captured: list = []
     monkeypatch.setattr(factor_lab.mining, "mine", lambda cfg, *, tag, resume: captured.append(cfg) or [])
     parser = factor_lab.build_parser()
-    args = parser.parse_args(["mine", "--portfolio-gate-venue", "binance", "--portfolio-gate-min-trades", "7",
-                              "--portfolio-gate-stop-mode", "none"])
+    args = parser.parse_args(["mine", "--portfolio-gate-venue", "binance", "--portfolio-gate-min-trades", "7"])
     args.func(args)
     cfg = captured[0]
-    assert (cfg.portfolio_gate_venue, cfg.portfolio_gate_min_trades, cfg.portfolio_gate_stop_mode) == ("binance", 7, "none")
+    assert (cfg.portfolio_gate_venue, cfg.portfolio_gate_min_trades) == ("binance", 7)
 
     suffixes = [f.name[len("portfolio_gate_"):].replace("_", "-") for f in fields(cfg) if f.name.startswith("portfolio_gate_")]
     with pytest.raises(SystemExit):
         parser.parse_args(["mine", "--help"])
     help_text = capsys.readouterr().out
-    assert len(suffixes) == 17 and all(f"--portfolio-gate-{s}" in help_text.split() for s in suffixes)
+    assert len(suffixes) == 15 and all(f"--portfolio-gate-{s}" in help_text.split() for s in suffixes)
     assert "lean-gate" not in help_text and "LEAN_GATE" not in help_text
     # The old spellings are no aliases and prefix-match nothing: argument parsing fails on each.
     for s in suffixes:
         with pytest.raises(SystemExit):
             parser.parse_args(["mine", f"--lean-gate-{s}", "1"])
         assert f"unrecognized arguments: --lean-gate-{s} 1" in capsys.readouterr().err
-    # The --portfolio-gate option removed earlier stays an error: it is a prefix of all 17, so it matches none.
+    # The --portfolio-gate option removed earlier stays an error: it is a prefix of all 15, so it matches none.
     with pytest.raises(SystemExit):
         parser.parse_args(["mine", "--portfolio-gate", "rank"])
     assert "ambiguous option: --portfolio-gate could match" in capsys.readouterr().err

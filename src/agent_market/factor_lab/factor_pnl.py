@@ -1,11 +1,11 @@
 """Dollar P&L ledger and per-factor dollar contribution for the rank factor portfolio.
 
-``simulate_dollar_ledger`` defaults to ``holding_mode=None``, which resolves ``os.environ.get("AGENT_MARKET_HOLDING_MODE")``
-and falls back to ``"fixed_contracts"`` (holding fixed contract counts between weight changes, sizing at ``Close[t]``
-and filling at ``Open[t+1]`` to match FMZ / live execution). Passing ``holding_mode="constant_weight"`` (or setting
-``AGENT_MARKET_HOLDING_MODE=constant_weight`` for archived Phase 2 scripts) replays ``run_research_backtest``'s
-per-bar constant-equity-fraction compounding (with ``min_notional_usd=0``, end equity equals
-``capital_usd * run_research_backtest(...)["end_equity"]``).
+``simulate_dollar_ledger`` defaults to ``holding_mode="fixed_contracts"`` (holding fixed contract counts between
+weight changes, sizing at ``Close[t]`` and filling at ``Open[t+1]`` to match FMZ / live execution; ``None``
+resolves to ``"fixed_contracts"`` without reading environment variables). Passing ``holding_mode="constant_weight"``
+replays ``run_research_backtest``'s per-bar constant-equity-fraction compounding (with ``min_notional_usd=0``,
+end equity equals ``capital_usd * run_research_backtest(...)["end_equity"]``). Historical Phase 2 scripts live on
+local tag ``archive/gate3-phase3-baseline``.
 
 ``evaluate_factor_dollars`` runs the portfolio once, every factor standalone and every leave-one-out
 portfolio (2M+1 ledgers; M=1 needs one) and labels each factor with a ``pnl_verdict``.
@@ -13,7 +13,6 @@ portfolio (2M+1 ledgers; M=1 needs one) and labels each factor with a ``pnl_verd
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -25,7 +24,7 @@ from agent_market import paths as repo_paths
 
 from . import purification
 from .rank_portfolio import (
-    DEFAULT_FUNDING_8H, DEFAULT_TAG, RISK_PROFILE_AGGRESSIVE, AccountRiskController, RiskConfig, SelectedFactor,
+    DEFAULT_FUNDING_8H, DEFAULT_TAG, RISK_PROFILE_UNIFIED, RiskConfig, SelectedFactor,
     _candidate_state_manifest, _coerce_utc_timestamp, _eval_expression_by_pair, _factor_score, factor_direction,
     _funding_times_by_pair, _hold_spans, _load_funding_panel, _resolve_rank_pair_universe, _settlements,
     _warmup_start_for_rank_signals, _xs_z,
@@ -39,8 +38,8 @@ from .timeframes import manifest_matches_profile, normalize_timeframe
 VAMPIRE_VERDICTS = frozenset({"fee_vampire", "loser"})  # pruned by `mine` on VAL3
 
 
-def _side_returns(df: pd.DataFrame, *, use_stop: bool = True) -> pd.DataFrame:
-    """Per-row long/short bar return with liquidation and optional stop rules."""
+def _side_returns(df: pd.DataFrame) -> pd.DataFrame:
+    """Per-row long/short bar return with liquidation check."""
     by_pair = df.groupby("pair", sort=False)
     next_open, nn_open = by_pair["open"].shift(-1), by_pair["open"].shift(-2)
     next_high, next_low = by_pair["high"].shift(-1), by_pair["low"].shift(-1)
@@ -48,17 +47,14 @@ def _side_returns(df: pd.DataFrame, *, use_stop: bool = True) -> pd.DataFrame:
     entry = next_open.where(next_open > 0, df["close"])  # research: `next_open or close`, then close if <= 0
     entry = entry.where(entry > 0, df["close"])
     denom = np.maximum(entry, 1e-12)
-    stop = df["rp_stop_pct"].astype(float).replace(0.0, 0.02)
     liq = df["rp_liq_distance"].astype(float).replace(0.0, 999.0)
     finite = np.isfinite(ret.to_numpy())
     out = pd.DataFrame(index=df.index)
     for side, adverse, raw in (("long", (entry - next_low) / denom, ret), ("short", (next_high - entry) / denom, -ret)):
         hit_liq = (adverse >= liq).to_numpy()
-        hit_stop = (~hit_liq) & (adverse >= stop).to_numpy() if use_stop else np.zeros(len(df), dtype=bool)
-        value = np.where(hit_liq, -liq, np.where(hit_stop, -stop, raw))
+        value = np.where(hit_liq, -liq, raw)
         out[f"{side}_ret"] = np.where(finite, value, np.nan)
         out[f"{side}_liq"] = hit_liq & finite
-        out[f"{side}_stop"] = hit_stop & finite
     return out
 
 
@@ -78,30 +74,22 @@ def simulate_dollar_ledger(
     min_notional_usd: float = 10.0,
     funding_panel: Optional[Mapping[Tuple[str, pd.Timestamp], float]] = None,
     close_terminal_bar: bool = False,
-    holding_mode: str | None = None,
+    holding_mode: str | None = "fixed_contracts",
 ) -> Dict[str, Any]:
     capital, min_notional = float(capital_usd), float(min_notional_usd)
     if not capital > 0:
         raise ValueError(f"capital_usd must be > 0, got {capital_usd}")
     if not min_notional >= 0:
         raise ValueError(f"min_notional_usd must be >= 0, got {min_notional_usd}")
-    if holding_mode is None:
-        env_mode = os.environ.get("AGENT_MARKET_HOLDING_MODE")
-        raw_mode = env_mode if (env_mode is not None and env_mode.strip() != "") else "fixed_contracts"
-    else:
-        raw_mode = holding_mode
+    raw_mode = "fixed_contracts" if holding_mode is None else holding_mode
     mode = str(raw_mode).strip().lower()
     if mode not in {"fixed_contracts", "constant_weight"}:
         raise ValueError(f"holding_mode must be 'fixed_contracts' or 'constant_weight', got {raw_mode!r}")
-    has_rebalance = "rp_rebalance" in signals.columns
-    cols = ["date", "pair", "open", "high", "low", "close", "rp_target_weight", "rp_stop_pct", "rp_liq_distance"]
-    if has_rebalance:
-        cols.append("rp_rebalance")
+    cols = ["date", "pair", "open", "high", "low", "close", "rp_target_weight", "rp_liq_distance"]
     df = signals[cols].copy()
     df["date"] = pd.to_datetime(df["date"], utc=True)
     df = df.sort_values(["pair", "date"]).reset_index(drop=True)
-    use_stop = str(getattr(cfg, "stop_mode", "stateful") or "stateful").strip().lower() != "none"
-    side = _side_returns(df, use_stop=use_stop)
+    side = _side_returns(df)
     next_open_s = df.groupby("pair", sort=False)["open"].shift(-1)
     dates = np.sort(df["date"].unique())
     pairs = sorted(df["pair"].astype(str).unique())
@@ -117,10 +105,8 @@ def simulate_dollar_ledger(
     target = grid(df["rp_target_weight"].fillna(0.0).astype(float).to_numpy(), 0.0)
     if mode == "constant_weight" and close_terminal_bar and target.shape[0] > 0:
         target[-1, :] = 0.0
-    rebal_grid = grid(df["rp_rebalance"].fillna(False).astype(bool).to_numpy(), False) if has_rebalance else None
     long_ret, short_ret = grid(side["long_ret"].to_numpy(), np.nan), grid(side["short_ret"].to_numpy(), np.nan)
     long_liq, short_liq = grid(side["long_liq"].to_numpy(), False), grid(side["short_liq"].to_numpy(), False)
-    long_stop, short_stop = grid(side["long_stop"].to_numpy(), False), grid(side["short_stop"].to_numpy(), False)
     open_grid = grid(df["open"].astype(float).to_numpy(), np.nan)
     close_grid = grid(df["close"].astype(float).to_numpy(), np.nan)
     next_open_grid = grid(next_open_s.astype(float).to_numpy(), np.nan)
@@ -131,32 +117,19 @@ def simulate_dollar_ledger(
     norm_pairs = [p.upper().replace(" ", "") for p in pairs]
     fee_rate, slip_rate = float(cfg.fee_rate), float(cfg.slippage)
 
-    controller = AccountRiskController(cfg)
     equity = capital
     prev = np.zeros(len(pairs))
-    stopped_side = np.zeros(len(pairs), dtype=np.int8)
     totals = dict(gross=0.0, fee=0.0, slip=0.0, funding=0.0)
     pair_net = np.zeros(len(pairs))
     curve: List[float] = []
     bar_pnl: List[float] = []
     bar_dates: List[float | pd.Timestamp] = []
-    trades = skips = liquidations = stop_exits = active_bars = wins = 0
+    trades = skips = liquidations = active_bars = wins = 0
     terminated_at: Any = None
     if mode == "constant_weight":
         for t, raw_date in enumerate(dates):
             date = pd.Timestamp(raw_date)
-            status = controller.update(date, equity / capital)
             w = target[t].copy()
-            if rebal_grid is not None:
-                stopped_side = np.where(rebal_grid[t], 0, stopped_side)
-                latched = (~rebal_grid[t]) & (stopped_side != 0) & (np.sign(w) == stopped_side)
-                w = np.where(latched, 0.0, w)
-            if not status.allow_new_entries:
-                w[:] = 0.0
-            elif status.gross_cap is not None:
-                gross_w = float(np.abs(w).sum())
-                if gross_w > float(status.gross_cap) and gross_w > 0:
-                    w *= float(status.gross_cap) / gross_w
             if min_notional > 0:
                 opening = (np.abs(prev) <= 1e-12) & (np.abs(w) > 1e-12) & (np.abs(w) * equity < min_notional)
                 delta = np.abs(w - prev) * equity
@@ -167,17 +140,15 @@ def simulate_dollar_ledger(
             live = (np.abs(w) > 0) & np.isfinite(ret)
             gross = np.where(live, np.abs(w) * np.nan_to_num(ret) * equity, 0.0)
             liq = live & np.where(w > 0, long_liq[t], short_liq[t])
-            hit_stop = live & np.where(w > 0, long_stop[t], short_stop[t])
             if liq.any():
                 liquidations += int(liq.sum())
                 terminated_at = date
-            stop_exits += int(hit_stop.sum())
             fund = np.zeros(len(pairs))
             held = np.flatnonzero(np.abs(prev) >= 1e-9)
             for j in held:  # positive rate: longs pay, shorts receive
                 for instant in _settlements(span_start[t - 1, j], span_end[t - 1, j], pair_funding_times.get(norm_pairs[j])):
                     fund[j] += prev[j] * equity * funding.get((norm_pairs[j], instant), DEFAULT_FUNDING_8H)
-            turnover = (np.abs(w - prev) + np.where(hit_stop, np.abs(w), 0.0)) * equity
+            turnover = np.abs(w - prev) * equity
             fee, slip = turnover * fee_rate, turnover * slip_rate
             trades += int(((np.abs(prev) <= 1e-12) & (np.abs(w) > 1e-12)).sum())
             for key, vec in (("gross", gross), ("fee", fee), ("slip", slip), ("funding", fund)):
@@ -191,10 +162,7 @@ def simulate_dollar_ledger(
             bar_dates.append(date)
             equity = new_equity
             curve.append(equity)
-            controller.update(date, equity / capital)
-            if rebal_grid is not None:
-                stopped_side = np.where(hit_stop, np.sign(w).astype(np.int8), stopped_side)
-            prev = np.where(hit_stop, 0.0, w)
+            prev = w
             if terminated_at is not None:
                 break
     else:
@@ -234,21 +202,9 @@ def simulate_dollar_ledger(
                     bar_dates.append(date)
                     equity = new_equity
                     curve.append(equity)
-                    controller.update(date, equity / capital)
                 break
             date = pd.Timestamp(raw_date)
-            status = controller.update(date, equity / capital)
             w = target[t].copy()
-            if rebal_grid is not None:
-                stopped_side = np.where(rebal_grid[t], 0, stopped_side)
-                latched = (~rebal_grid[t]) & (stopped_side != 0) & (np.sign(w) == stopped_side)
-                w = np.where(latched, 0.0, w)
-            if not status.allow_new_entries:
-                w[:] = 0.0
-            elif status.gross_cap is not None:
-                gross_w = float(np.abs(w).sum())
-                if gross_w > float(status.gross_cap) and gross_w > 0:
-                    w *= float(status.gross_cap) / gross_w
 
             prev_pos_qty = pos_qty.copy()
             turnover = np.zeros(len(pairs), dtype=np.float64)
@@ -280,11 +236,9 @@ def simulate_dollar_ledger(
             live = (np.abs(pos_qty) > 1e-12) & np.isfinite(ret)
             gross = np.where(live, notional_open * np.nan_to_num(ret), 0.0)
             liq = live & np.where(pos_qty > 0, long_liq[t], short_liq[t])
-            hit_stop = live & np.where(pos_qty > 0, long_stop[t], short_stop[t])
             if liq.any():
                 liquidations += int(liq.sum())
                 terminated_at = date
-            stop_exits += int(hit_stop.sum())
             fund = np.zeros(len(pairs), dtype=np.float64)
             held = np.flatnonzero(np.abs(prev_pos_qty) >= 1e-12)
             if t > 0 and held.size:
@@ -296,7 +250,6 @@ def simulate_dollar_ledger(
                         span_start[t - 1, j], span_end[t - 1, j], pair_funding_times.get(norm_pairs[j])
                     ):
                         fund[j] += prev_pos_qty[j] * px_f * funding.get((norm_pairs[j], instant), DEFAULT_FUNDING_8H)
-            turnover += np.where(hit_stop, notional_open, 0.0)
             fee, slip = turnover * fee_rate, turnover * slip_rate
             for key, vec in (("gross", gross), ("fee", fee), ("slip", slip), ("funding", fund)):
                 totals[key] += float(vec.sum())
@@ -309,11 +262,6 @@ def simulate_dollar_ledger(
             bar_dates.append(date)
             equity = new_equity
             curve.append(equity)
-            controller.update(date, equity / capital)
-            if rebal_grid is not None:
-                stopped_side = np.where(hit_stop, np.sign(pos_qty).astype(np.int8), stopped_side)
-            pos_qty = np.where(hit_stop, 0.0, pos_qty)
-            applied_w = np.where(hit_stop, 0.0, applied_w)
             if terminated_at is not None:
                 break
 
@@ -354,7 +302,6 @@ def simulate_dollar_ledger(
         "active_bars": int(active_bars),
         "win_bar_rate": float(wins / active_bars) if active_bars else 0.0,
         "min_notional_skips": int(skips),
-        "stop_exits": int(stop_exits),
         "simulated_liquidations": int(liquidations),
         "liquidation_terminated_at": str(terminated_at) if terminated_at is not None else None,
         "periods": len(curve),
@@ -418,22 +365,14 @@ def _weighted_scores(
     factors: Sequence[SelectedFactor],
     cfg: Optional[RiskConfig] = None,
 ) -> Tuple[List[pd.Series], List[Dict[str, str]]]:
-    basis = str(getattr(cfg, "basis", "raw") or "raw").strip().lower() if cfg is not None else "raw"
-    horizon_mode = str(getattr(cfg, "horizon_mode", "single_4h") or "single_4h").strip().lower() if cfg is not None else "single_4h"
-    weighting = str(getattr(cfg, "weighting", "legacy") or "legacy").strip().lower() if cfg is not None else "legacy"
-    is_unified = weighting != "legacy"
-
+    basis = str(getattr(cfg, "basis", "lean_k2") or "lean_k2").strip().lower() if cfg is not None else "raw"
+    horizon_mode = (
+        str(getattr(cfg, "horizon_mode", "mh_decay_roll_4h_12h_24h") or "mh_decay_roll_4h_12h_24h").strip().lower()
+        if cfg is not None
+        else "single_4h"
+    )
     zs: List[pd.Series] = []
     errors: List[Dict[str, str]] = []
-    if not is_unified:
-        for f in factors:
-            try:
-                raw = _eval_expression_by_pair(panel, f.expression) * float(f.direction)
-                zs.append(_xs_z(raw, panel["date"]).fillna(0.0) * float(f.weight))
-            except Exception as exc:  # noqa: BLE001
-                errors.append({"name": f.name, "expression": f.expression, "error": str(exc)[:240]})
-                zs.append(pd.Series(0.0, index=panel.index))
-        return zs, errors
 
     dates = np.sort(pd.to_datetime(panel["date"], utc=True).unique())
     pairs = sorted(panel["__pair__"].astype(str).unique())
@@ -501,9 +440,8 @@ def _score_signals(panel: pd.DataFrame, venue: pd.DataFrame, score: pd.Series, c
     frame = panel[["date", "__pair__"]].copy()
     frame["rp_score"] = score.replace([np.inf, -np.inf], np.nan)
     frame["rp_score_z"] = _xs_z(frame["rp_score"], frame["date"])
-    is_unified = str(getattr(cfg, "weighting", "legacy") or "legacy").strip().lower() != "legacy"
-    frame.attrs["rp_purified"] = is_unified and str(getattr(cfg, "basis", "raw")).lower() not in {"raw", "k0", "off", "none"}
-    frame.attrs["rp_horizon_applied"] = is_unified and str(getattr(cfg, "horizon_mode", "single_4h")).lower() not in {"single_4h", "single"}
+    frame.attrs["rp_purified"] = str(getattr(cfg, "basis", "lean_k2")).lower() not in {"raw", "k0", "off", "none"}
+    frame.attrs["rp_horizon_applied"] = str(getattr(cfg, "horizon_mode", "mh_decay_roll_4h_12h_24h")).lower() not in {"single_4h", "single"}
     return build_rank_signals(frame, venue, cfg, trading_start=trading_start)[0]
 
 
@@ -633,9 +571,8 @@ def write_factor_pnl(report: Mapping[str, Any], out_dir: Path, *, stem: str = "f
 
 
 def mining_risk_config(cfg: Any) -> RiskConfig:
-    """mine's portfolio risk settings: ``_portfolio_gate_rank_kwargs`` on the aggressive profile, whose ``RP_*``
-    environment overrides apply too."""
-    return RiskConfig.from_profile(RISK_PROFILE_AGGRESSIVE, timeframe=cfg.timeframe, **_portfolio_gate_rank_kwargs(cfg))
+    """mine's portfolio risk settings: ``_portfolio_gate_rank_kwargs`` on the unified profile."""
+    return RiskConfig.from_profile(RISK_PROFILE_UNIFIED, timeframe=cfg.timeframe, **_portfolio_gate_rank_kwargs(cfg))
 
 
 def _mining_window_inputs(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
@@ -726,11 +663,11 @@ def run_factor_pnl(
     capital_usd: float = 10000.0,
     min_notional_usd: float = 10.0,
     venue: str = "okx",
-    timeframe: str = "1h",
+    timeframe: str = "4h",
     data_venue: str = "auto",
     pairs: Optional[str] = None,
     n: int = 30,
-    risk_profile: str = RISK_PROFILE_AGGRESSIVE,
+    risk_profile: str = RISK_PROFILE_UNIFIED,
     start: Optional[str] = None,
     end: Optional[str] = None,
     fee_rate: Optional[float] = None,

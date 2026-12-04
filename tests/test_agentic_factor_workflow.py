@@ -45,9 +45,9 @@ REMOVED_AGENT_FIELDS = {"opencode_mode": "cli", "hermes_provider": "", "hermes_r
 
 # MiningConfig's portfolio_gate_* fields by suffix, none at its default. Until the rename the prefix was lean_gate_.
 GATE_SETTINGS = {"venue": "binance", "min_final_equity": 1.2, "max_drawdown_pct": 11.0, "min_trades": 7, "rank_top_k": 3,
-                 "gross_cap": 1.5, "net_cap": 1.25, "single_pair_cap": 0.75, "side_mode": "both", "score_threshold": 0.5,
-                 "hold_score_threshold": 0.25, "hold_buffer_k": 2, "stop_mode": "none", "rebalance_hours": 4,
-                 "rebalance_minutes": 30, "risk_per_trade": 0.05, "leverage_cap": 3.0}
+                 "gross_cap": 1.5, "net_cap": 1.25, "single_pair_cap": 0.75, "side_mode": "short", "score_threshold": 0.5,
+                 "hold_score_threshold": 0.25, "hold_buffer_k": 2, "rebalance_hours": 4,
+                 "rebalance_minutes": 30, "leverage_cap": 3.0}
 
 # Installed as `claude`: that channel passes an allowlisted environment, hence the AGENT_MARKET_ names.
 FAKE_AGENT = """#!{python}
@@ -792,7 +792,7 @@ def test_holdout_look_ledger_counts_distinct_fingerprints_per_window(
     assert look("b", cfg, [down]) == (2, 4)  # same expression, opposite direction
     loose = mining.MiningConfig(real_test3=("2024-03-25 00:00", "2024-05-20"), portfolio_gate_min_trades=1)
     assert look("b", loose, [down]) == (3, 5)  # a changed gate threshold; the window is the same instant
-    changes = ({"portfolio_gate_rank_top_k": 7}, {"timeframe": "4h"}, {"purify_exposures": "market"},
+    changes = ({"portfolio_gate_rank_top_k": 7}, {"timeframe": "1h"}, {"purify_exposures": "market"},
                {"pair_reference": "ETH/USDT"}, {"llm_min_feature_coverage": 0.9})
     for n, other in enumerate(changes, start=1):
         changed = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"), portfolio_gate_min_trades=1, **other)
@@ -808,8 +808,8 @@ def test_holdout_look_ledger_counts_distinct_fingerprints_per_window(
 
     assert look("b", loose, two(5)) == (10, 13)
     assert look("b", loose, two(9)) == (11, 14)  # same expressions and IC signs, other weights in the gate
-    monkeypatch.setenv("RP_DAILY_LOSS_LIMIT", "0.01")
-    assert look("b", loose, two(9)) == (12, 15)  # an RP_* variable changes the gate's risk settings
+    monkeypatch.setenv("RP_GROSS_CAP", "0.5")
+    assert look("b", loose, two(9)) == (11, 15)  # RP_* env vars are ignored: no new look fingerprint
     assert look("c", mining.MiningConfig(real_test3=("2024-06-01", "2024-07-01")), [up]) == (1, 1)  # another window
 
     rows = [json.loads(line) for line in (tmp_path / "factor_lab" / "holdout_looks.jsonl").read_text().splitlines()]
@@ -1178,7 +1178,7 @@ def test_holdout_audit_drops_rows_and_masks_labels_at_or_after_real_test3_end(
 
 # Dollar ledger (factor_pnl): VAL3 pruning on pre-holdout rows, read-only REAL_TEST3 bill ---------------
 
-CHURN = "alpha_sig + 6 * noise_a"  # positive VAL3 gross that fees and slippage turn negative: a fee vampire
+CHURN = "alpha_sig - 7.3 * noise_h + 0.1 * flip_sig"  # positive VAL3 gross that fees and slippage turn negative: a fee vampire
 
 
 def test_val3_dollar_ledger_prunes_fee_vampire_before_freeze_and_holdout_bill_is_export_only(

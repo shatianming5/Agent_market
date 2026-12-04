@@ -47,12 +47,9 @@ def cmd_shadow_step(args) -> None:
         gross_cap=args.gross_cap,
         net_cap=args.net_cap,
         single_pair_cap=args.single_pair_cap,
-        edge_mode=args.edge_mode,
         score_threshold=args.score_threshold,
         hold_score_threshold=args.hold_score_threshold,
         hold_buffer_k=args.hold_buffer_k,
-        stop_mode=args.stop_mode,
-        risk_per_trade=args.risk_per_trade,
         leverage_cap=args.leverage_cap,
         tau_cg_cgpro_hours=args.tau_cg_cgpro_hours,
         tau_funding_hours=args.tau_funding_hours,
@@ -109,26 +106,23 @@ def add_shadow_parsers(sub) -> None:
     ss.add_argument("--consensus-brake-file", default=None, help="optional Layer 3 consensus brake JSON path")
     ss.add_argument("--capital-usd", type=float, default=None)
     ss.add_argument("--min-notional-usd", type=float, default=10.0)
-    ss.add_argument("--risk-profile", default="unified", choices=["aggressive", "unified"])
+    ss.add_argument("--risk-profile", default="unified", choices=["unified"])
     ss.add_argument("--rebalance-hours", type=int, default=None)
     ss.add_argument("--side-mode", default=None, choices=["both", "long", "short"])
     ss.add_argument("--top-k", type=int, default=None)
     ss.add_argument("--gross-cap", type=float, default=None)
     ss.add_argument("--net-cap", type=float, default=None)
     ss.add_argument("--single-pair-cap", type=float, default=None)
-    ss.add_argument("--edge-mode", default=None, choices=["off", "rolling_ic"])
     ss.add_argument("--score-threshold", type=float, default=None)
     ss.add_argument("--hold-score-threshold", type=float, default=None)
     ss.add_argument("--hold-buffer-k", type=int, default=None)
-    ss.add_argument("--stop-mode", default=None, choices=["stateful", "none"])
-    ss.add_argument("--risk-per-trade", type=float, default=None)
     ss.add_argument("--leverage-cap", type=float, default=None)
     ss.add_argument("--tau-cg-cgpro-hours", type=float, default=None)
     ss.add_argument("--tau-funding-hours", type=float, default=None)
     ss.add_argument("--failclosed-policy", default=None, choices=["hold_freeze", "flatten_zero"])
     ss.add_argument("--strict-sidecar-failclosed", action="store_true", default=None)
     ss.add_argument("--basis", default=None, choices=["lean_k2", "raw", "k0", "lean_k1", "lean_k3", "n8"])
-    ss.add_argument("--weighting", default=None, choices=["top_k_2", "top_k_5", "full_universe", "legacy"])
+    ss.add_argument("--weighting", default=None, choices=["top_k_2", "full_universe"])
     ss.add_argument("--ewma-lambda", type=float, default=None)
     ss.add_argument("--horizon-mode", default=None, choices=["mh_decay_roll_4h_12h_24h", "mh_equal_roll_4h_12h_24h", "single_4h"])
     ss.set_defaults(func=cmd_shadow_step)
