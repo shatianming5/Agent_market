@@ -142,6 +142,21 @@ def _inherit_cache_defaults(tag: str, cache_dir: Optional[str | Path], no_cache:
     return cache_dir, no_cache
 
 
+def _resolve_purify_basis(
+    tag: str,
+    purify_basis: Optional[str],
+    purify_exposures: str | Sequence[str],
+) -> str:
+    if purify_basis is not None and str(purify_basis).strip():
+        return str(purify_basis).strip()
+    cfg = _load_run_config(tag)
+    if cfg.get("purify_basis"):
+        return str(cfg["purify_basis"]).strip()
+    if parse_exposure_groups(purify_exposures) != DEFAULT_EXPOSURE_GROUPS:
+        return "n8"
+    return "lean_k2"
+
+
 def _purify_config(
     *,
     mode: str,
@@ -149,19 +164,28 @@ def _purify_config(
     standardize: str,
     neutralize: str,
     exposures: str | Sequence[str],
+    basis: Optional[str] = None,
     cache_dir: Optional[str | Path] = None,
     no_cache: bool = False,
     panel_fingerprint_hint: str = "",
 ) -> PurifyConfig:
+    parsed_exposures = parse_exposure_groups(exposures)
+    if basis is not None and str(basis).strip():
+        eff_basis = str(basis).strip()
+    elif parsed_exposures != DEFAULT_EXPOSURE_GROUPS:
+        eff_basis = "n8"
+    else:
+        eff_basis = "lean_k2"
     return PurifyConfig(
         mode=str(mode or "off").lower(),
         winsor=str(winsor or "mad").lower(),
         standardize=str(standardize or "zscore").lower(),
         neutralize=str(neutralize or "ridge").lower(),
-        exposures=parse_exposure_groups(exposures),
+        exposures=parsed_exposures,
         cache_dir=str(cache_dir) if cache_dir is not None else None,
         no_cache=bool(no_cache),
         panel_fingerprint=panel_fingerprint_hint,
+        basis=eff_basis,
     )
 
 
@@ -292,6 +316,7 @@ def factor_report(
     tag: str,
     n: int = 200,
     purify_mode: str = "off",
+    purify_basis: Optional[str] = None,
     purify_winsor: str = "mad",
     purify_standardize: str = "zscore",
     purify_neutralize: str = "ridge",
@@ -318,6 +343,7 @@ def factor_report(
         data_venue=data_venue,
         pairs=pairs,
     )
+    eff_basis = _resolve_purify_basis(tag, purify_basis, purify_exposures)
     cache_dir, no_cache = _inherit_cache_defaults(tag, cache_dir, no_cache)
     cfg = mining.MiningConfig(
         timeframe=timeframe,
@@ -328,6 +354,7 @@ def factor_report(
         data_venue=data_venue,
         pairs=pairs,
         purify_mode=purify_mode,
+        purify_basis=eff_basis,
         purify_winsor=purify_winsor,
         purify_standardize=purify_standardize,
         purify_neutralize=purify_neutralize,
@@ -743,6 +770,7 @@ def exposure_report(
     tag: str,
     n: int = 200,
     purify_mode: str = "blend",
+    purify_basis: Optional[str] = None,
     purify_winsor: str = "mad",
     purify_standardize: str = "zscore",
     purify_neutralize: str = "ridge",
@@ -772,6 +800,7 @@ def exposure_report(
         data_venue=data_venue,
         pairs=pairs,
     )
+    eff_basis = _resolve_purify_basis(tag, purify_basis, purify_exposures)
     cache_dir, no_cache = _inherit_cache_defaults(tag, cache_dir, no_cache)
     big, _ = mining.build_big(
         timeframe=timeframe,
@@ -793,6 +822,7 @@ def exposure_report(
         data_venue=data_venue,
         pairs=pairs,
         purify_mode=purify_mode,
+        purify_basis=eff_basis,
         purify_winsor=purify_winsor,
         purify_standardize=purify_standardize,
         purify_neutralize=purify_neutralize,
@@ -806,6 +836,7 @@ def exposure_report(
         standardize=purify_standardize,
         neutralize=purify_neutralize,
         exposures=purify_exposures,
+        basis=eff_basis,
         cache_dir=cache_dir,
         no_cache=no_cache,
         panel_fingerprint_hint=panel_fingerprint(big),

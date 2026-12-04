@@ -15,7 +15,7 @@ from . import fitness as F
 from . import tensor_factor
 from .cache import CACHE_VERSION, get_cache, panel_fingerprint, stable_hash
 from .mining_state import CandidateRecord, MiningConfig, _record_rejection
-from .purification import PurifyConfig, parse_exposure_groups
+from .purification import PurifyConfig, normalize_basis, parse_exposure_groups
 from .timeframes import lane_manifest, normalize_lane, parse_label_horizons
 
 
@@ -107,6 +107,7 @@ def _purify_config(cfg: MiningConfig) -> PurifyConfig:
         ridge_alpha=float(cfg.purify_ridge_alpha),
         cache_dir=str(cfg.cache_dir) if getattr(cfg, "cache_dir", None) else None,
         no_cache=bool(getattr(cfg, "no_cache", False)),
+        basis=normalize_basis(getattr(cfg, "purify_basis", "lean_k2")),
     )
 
 
@@ -134,12 +135,14 @@ def _purify_config_for_panel(big: pd.DataFrame, cfg: MiningConfig) -> PurifyConf
         cache_dir=base.cache_dir,
         no_cache=base.no_cache,
         panel_fingerprint=panel_fingerprint(big),
+        basis=base.basis,
     )
 
 
 def _purify_payload(pcfg: PurifyConfig) -> Dict[str, Any]:
     return {
         "mode": pcfg.mode,
+        "basis": normalize_basis(getattr(pcfg, "basis", "lean_k2")),
         "winsor": pcfg.winsor,
         "standardize": pcfg.standardize,
         "neutralize": pcfg.neutralize,
@@ -171,6 +174,7 @@ def _eval_payload(big: pd.DataFrame, expr: str, cfg: MiningConfig) -> Dict[str, 
         "fee_rate": float(cfg.fee_rate),
         "slippage": float(cfg.slippage),
         "purify": _purify_payload(_purify_config_for_panel(big, cfg)),
+        "nw_maxlags": int(getattr(cfg, "nw_maxlags", 12) or 12),
         "alpha_objective": _alpha_objective(cfg),
         "pure_residual_gates": _pure_residual_gates(cfg) if _pure_residual_enabled(cfg) else None,
     }
@@ -401,10 +405,39 @@ def spearman(x, y) -> float:
     return float(xa.rank(method="average").corr(ya.rank(method="average")))
 
 
+def _xs_rank_ic_series_wide(factor_wide: pd.DataFrame, fwd_wide: pd.DataFrame, *, min_pairs: int = 3) -> np.ndarray:
+    if factor_wide.empty or fwd_wide.empty:
+        return np.zeros(0, dtype=np.float64)
+    f_al, y_al = factor_wide.align(fwd_wide, join="inner", axis=0)
+    cols = f_al.columns.intersection(y_al.columns)
+    if len(cols) < min_pairs:
+        return np.zeros(0, dtype=np.float64)
+    f_mat = f_al[cols].to_numpy(dtype=np.float64)
+    y_mat = y_al[cols].to_numpy(dtype=np.float64)
+    ics = np.full(f_mat.shape[0], np.nan, dtype=np.float64)
+    for t in range(f_mat.shape[0]):
+        fv = f_mat[t]
+        yv = y_mat[t]
+        m = np.isfinite(fv) & np.isfinite(yv)
+        if int(m.sum()) < min_pairs:
+            continue
+        fa, ya = fv[m], yv[m]
+        if float(np.std(fa)) <= 1e-12 or float(np.std(ya)) <= 1e-12:
+            continue
+        fr = pd.Series(fa).rank(method="average").to_numpy(dtype=np.float64)
+        yr = pd.Series(ya).rank(method="average").to_numpy(dtype=np.float64)
+        if float(np.std(fr)) <= 1e-12 or float(np.std(yr)) <= 1e-12:
+            continue
+        ics[t] = float(np.corrcoef(fr, yr)[0, 1])
+    return ics
+
+
 def _eval_composite_series(big: pd.DataFrame, factor: pd.Series, cfg: MiningConfig,
                            return_oos_series: bool) -> Dict:
     factor_wide_parts: Dict[str, pd.Series] = {}
     fwd_wide_parts: Dict[str, pd.Series] = {}
+    train_wide_parts: Dict[str, pd.Series] = {}
+    train_fwd_wide_parts: Dict[str, pd.Series] = {}
     ts_ics_per_pair_window: List[List[float]] = []
     train_ics: List[float] = []
     per_pair_val_ic: List[float] = []
@@ -432,6 +465,10 @@ def _eval_composite_series(big: pd.DataFrame, factor: pd.Series, cfg: MiningConf
         per_win = F.ics_by_windows(s_arr, fwd, sub["date"], cfg.val_windows)
         ts_ics_per_pair_window.append(per_win)
         turnovers.append(F.turnover(s_arr[m_tr.values]))
+        if m_tr.sum() > 0:
+            ds_tr = pd.Series(dates[m_tr.values])
+            train_wide_parts[pair] = pd.Series(s_arr[m_tr.values], index=ds_tr.values)
+            train_fwd_wide_parts[pair] = pd.Series(fwd[m_tr.values], index=ds_tr.values)
         ds_val = pd.Series(dates[m_val_full.values])
         if m_val_full.sum() > 0:
             factor_wide_parts[pair] = pd.Series(s_arr[m_val_full.values],
@@ -451,12 +488,20 @@ def _eval_composite_series(big: pd.DataFrame, factor: pd.Series, cfg: MiningConf
     arr = np.asarray(ts_ics_per_pair_window, dtype=np.float64)
     per_window_cross_pair = [float(np.nanmean(arr[:, w])) for w in range(arr.shape[1])]
 
-    if factor_wide_parts:
-        factor_wide = pd.DataFrame(factor_wide_parts).sort_index()
-        fwd_wide = pd.DataFrame(fwd_wide_parts).sort_index()
-        xs_ic = F.cross_sectional_ic(factor_wide, fwd_wide)
-    else:
-        xs_ic = 0.0
+    xs_ic_series_tr = (
+        _xs_rank_ic_series_wide(pd.DataFrame(train_wide_parts).sort_index(), pd.DataFrame(train_fwd_wide_parts).sort_index())
+        if train_wide_parts else np.zeros(0, dtype=np.float64)
+    )
+    xs_ic_series_val = (
+        _xs_rank_ic_series_wide(pd.DataFrame(factor_wide_parts).sort_index(), pd.DataFrame(fwd_wide_parts).sort_index())
+        if factor_wide_parts else np.zeros(0, dtype=np.float64)
+    )
+    xs_ic_tr = float(np.nanmean(xs_ic_series_tr)) if np.isfinite(xs_ic_series_tr).any() else 0.0
+    xs_ic = float(np.nanmean(xs_ic_series_val)) if np.isfinite(xs_ic_series_val).any() else 0.0
+    nw_stats = F.xs_newey_west_tstat_segmented(
+        [xs_ic_series_tr, xs_ic_series_val],
+        maxlags=int(getattr(cfg, "nw_maxlags", 12) or 12),
+    )
 
     turnover_mean = float(np.mean(turnovers)) if turnovers else 0.0
     fcfg = F.FitnessConfig(
@@ -481,6 +526,10 @@ def _eval_composite_series(big: pd.DataFrame, factor: pd.Series, cfg: MiningConf
         "oos_ic": float(fit["combined_ic"]),
         "ts_agg": float(fit["ts_agg"]),
         "xs_ic": float(xs_ic),
+        "xs_ic_train": float(xs_ic_tr),
+        "xs_ic_val": float(xs_ic),
+        "xs_nw_tstat": float(nw_stats["t_stat"]),
+        "xs_nw_p_value": float(nw_stats["p_value"]),
         "turnover": turnover_mean,
         "cost_mult": fit["cost_mult"],
         "sign_agree": sign_agree,

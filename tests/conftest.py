@@ -16,6 +16,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+_existing_pp = os.environ.get("PYTHONPATH", "")
+os.environ["PYTHONPATH"] = f"{SRC}{os.pathsep}{ROOT}" + (f"{os.pathsep}{_existing_pp}" if _existing_pp else "")
 
 
 def _bootstrap_isolated_io_roots() -> None:

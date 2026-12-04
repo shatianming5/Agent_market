@@ -96,61 +96,39 @@ def test_mine_cli_rejects_reversed_split_window() -> None:
         args.func(args)
 
 
-def test_llm_required_stops_when_no_usable_llm_candidate(tmp_path, monkeypatch) -> None:
-    import json
-    from pathlib import Path
+def test_mine_cli_defaults_and_phase3_purify_holdout_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts import factor_lab
 
-    import numpy as np
-    import pandas as pd
+    captured: list = []
+    monkeypatch.setattr(factor_lab.mining, "mine", lambda cfg, *, tag, resume: captured.append(cfg) or [])
+    parser = factor_lab.build_parser()
 
-    from agent_market.factor_lab import mining
+    args_default = parser.parse_args(["mine", "--rounds", "1"])
+    args_default.func(args_default)
+    assert captured[-1].purify_basis == "lean_k2"
+    assert captured[-1].stop_before_holdout is True
 
-    monkeypatch.setattr(mining, "LAB_STATE", tmp_path / "factor_lab")
-    feat_file = tmp_path / "freqai_features_real.json"
-    feat_file.write_text(json.dumps({"features": []}), encoding="utf-8")
-    monkeypatch.setattr(mining, "FEATURE_FILE", feat_file)
-    monkeypatch.setattr(mining, "_open_hub_client", lambda tag: None)
-    dates = pd.date_range("2025-01-01", periods=400, freq="1h", tz="UTC")
-    frame = pd.DataFrame(
-        {
-            "date": dates,
-            "__pair__": ["BTC/USDT"] * len(dates),
-            "__fwd_ret__": np.linspace(-0.01, 0.01, len(dates)),
-            "close": np.linspace(100.0, 120.0, len(dates)),
-        }
-    )
-    monkeypatch.setattr(mining, "build_big", lambda **kwargs: (frame, ["close"]))
-    monkeypatch.setattr(mining, "load_seeds", lambda: ["close"])
-    monkeypatch.setattr(
-        mining,
-        "eval_ic",
-        lambda *args, **kwargs: {
-            "status": "ok",
-            "passes": True,
-            "train_ic": 0.05,
-            "oos_ic": 0.05,
-            "sign_agree": 1,
-            "combined": 0.05,
-            "fitness": 0.05,
-        },
-    )
-    monkeypatch.setattr(mining, "_llm_generate", lambda *args, **kwargs: [])
+    args_custom = parser.parse_args(["mine", "--purify-basis", "lean_k3", "--run-holdout", "--real-test3", "2026-01-01:2026-02-01"])
+    args_custom.func(args_custom)
+    assert captured[-1].purify_basis == "lean_k3"
+    assert captured[-1].stop_before_holdout is False
+    assert captured[-1].real_test3 == ("2026-01-01", "2026-02-01")
 
-    cfg = mining.MiningConfig(
-        rounds=1,
-        top_k=1,
-        use_llm=True,
-        llm_required=True,
-        py_per_loop=0,
-        ic_gate=0.0,
-        sign_gate=0,
-        novelty_gate=1.0,
-        hard_corr_gate=1.0,
-        no_cache=True,
-    )
+    args_missing_rt3 = parser.parse_args(["mine", "--run-holdout"])
+    with pytest.raises(SystemExit, match="--run-holdout requires explicit --real-test3"):
+        args_missing_rt3.func(args_missing_rt3)
 
-    with pytest.raises(RuntimeError, match="LLM required"):
-        mining.mine(cfg, tag="unit_llm_required", resume=False)
+    args_stop = parser.parse_args(["mine", "--stop-before-holdout"])
+    args_stop.func(args_stop)
+    assert captured[-1].stop_before_holdout is True
+
+    # --llm-per-loop remains supported while dead --llm / --llm-required flags were removed
+    args_lpl = parser.parse_args(["mine", "--llm-per-loop", "2"])
+    args_lpl.func(args_lpl)
+    assert captured[-1].llm_per_loop == 2
+    for dead_flag in (["--llm"], ["--llm-required"]):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["mine", *dead_flag])
 
 
 def test_mine_cli_refuses_the_removed_agent_channels_and_flags(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -171,23 +149,15 @@ def test_mine_cli_refuses_the_removed_agent_channels_and_flags(monkeypatch: pyte
     assert [cfg.agent for cfg in captured] == ["auto", "claude", "openai"]
 
 
-def test_legacy_llm_generate_ignores_the_provider_named_in_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    from dataclasses import dataclass
+def test_mine_cli_rejects_removed_subcommands_and_legacy_switch() -> None:
+    from scripts import factor_lab
 
-    from agent_market.factor_lab import mining
-    from agent_market.freqai import llm
-
-    @dataclass
-    class EnvConfig(llm.LLMConfig):  # the default that LLM_PROVIDER=opencode leaves: an agent in the repository
-        provider: str = "opencode"
-
-    seen: list = []
-    monkeypatch.setattr(llm, "LLMConfig", EnvConfig)
-    monkeypatch.setattr(llm, "request_completion",
-                        lambda prompt, config, **_: seen.append(config.provider) or ('{"factors": []}', None))
-
-    assert mining._llm_generate(mining.MiningConfig(), [], "close", 1) == []  # noqa: SLF001
-    assert seen == ["openai_compatible"]
+    parser = factor_lab.build_parser()
+    for subcmd in ("backtest", "rl", "combo", "strategy-loop"):
+        with pytest.raises(SystemExit):
+            parser.parse_args([subcmd])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["mine", "--legacy-loop"])
 
 
 def test_mine_cli_takes_the_portfolio_gate_options_and_rejects_their_old_names(

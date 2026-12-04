@@ -4,7 +4,6 @@ import json
 import os
 import re
 import signal
-import shutil
 import threading
 import textwrap
 import time
@@ -79,7 +78,6 @@ DEFAULT_MODEL = os.environ.get("LLM_MODEL") or os.environ.get("OPENAI_MODEL") or
 DEFAULT_API_KEY = os.environ.get("LLM_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
 DEFAULT_TIMEOUT = float(os.environ.get("LLM_TIMEOUT", "45"))
 DEFAULT_PROVIDER = os.environ.get("LLM_PROVIDER") or "openai_compatible"
-DEFAULT_AGENT_URL = os.environ.get("OPENCODE_URL") or ""
 DEFAULT_WORKSPACE = os.environ.get("LLM_WORKSPACE") or str(PROJECT_ROOT)
 DEFAULT_AGENT_MAX_TURNS = int(os.environ.get("LLM_AGENT_MAX_TURNS", "12"))
 DEFAULT_AGENT_STALE_TIMEOUT = float(os.environ.get("LLM_AGENT_STALE_TIMEOUT", "180"))
@@ -118,10 +116,10 @@ ALLOWED_FUNCTIONS = [
 
 @dataclass
 class LLMConfig:
-    """???? LLM ?????"""
+    """LLM configuration for OpenAI-compatible factor generation."""
 
     base_url: str = DEFAULT_BASE_URL
-    agent_url: str = DEFAULT_AGENT_URL
+    agent_url: str = ""
     api_key: str = DEFAULT_API_KEY
     model: str = DEFAULT_MODEL
     provider: str = DEFAULT_PROVIDER
@@ -139,7 +137,7 @@ class LLMConfig:
     def from_args(cls, args: Any) -> "LLMConfig":
         return cls(
             base_url=getattr(args, "llm_base_url", DEFAULT_BASE_URL) or DEFAULT_BASE_URL,
-            agent_url=getattr(args, "llm_agent_url", DEFAULT_AGENT_URL) or DEFAULT_AGENT_URL,
+            agent_url=getattr(args, "llm_agent_url", "") or "",
             api_key=getattr(args, "llm_api_key", DEFAULT_API_KEY) or DEFAULT_API_KEY,
             model=getattr(args, "llm_model", DEFAULT_MODEL) or DEFAULT_MODEL,
             provider=getattr(args, "llm_provider", DEFAULT_PROVIDER) or DEFAULT_PROVIDER,
@@ -156,59 +154,6 @@ class LLMConfig:
                 or DEFAULT_REASONING_EFFORT
             ),
         )
-
-
-def _request_completion_via_opencode(
-    prompt: str,
-    config: LLMConfig,
-    *,
-    system_prompt: str,
-) -> Tuple[str, Optional[Dict[str, Any]]]:
-    from agent_market.agents.executor import OpenCodeExecutor  # noqa: WPS433
-
-    model = str(config.model or os.environ.get("OPENCODE_MODEL") or "").strip()
-    if not model:
-        raise ValueError("OpenCode provider requires llm_model or OPENCODE_MODEL.")
-
-    workspace = Path(str(config.workspace or DEFAULT_WORKSPACE)).expanduser()
-    if not workspace.is_absolute():
-        workspace = (PROJECT_ROOT / workspace).resolve()
-    else:
-        workspace = workspace.resolve()
-
-    if not workspace.exists():
-        raise ValueError(f"OpenCode workspace does not exist: {workspace}")
-
-    agent_url = str(config.agent_url or "").strip() or None
-    if agent_url is None and not shutil.which("opencode"):
-        raise ValueError("OpenCode provider requested but `opencode` CLI is not available and no llm_agent_url/OPENCODE_URL was provided.")
-
-    full_prompt = textwrap.dedent(
-        f"""
-        {system_prompt}
-
-        You are operating as the factor-mining agent for this repository.
-        You may inspect repo files when helpful.
-        Respond with exactly one JSON object and no surrounding prose.
-
-        User task:
-        {prompt}
-        """
-    ).strip()
-
-    executor = OpenCodeExecutor(
-        repo=workspace,
-        model=model,
-        base_url=agent_url,
-        max_turns=max(1, int(config.max_turns)),
-        stale_timeout=max(30.0, float(config.stale_timeout)),
-        max_retries=max(0, int(config.retries)),
-    )
-    try:
-        result = executor.run(full_prompt)
-        return result.assistant_text, result.usage
-    finally:
-        executor.close()
 
 
 def _feature_metadata_map(feature_cfg: Dict) -> Dict[str, Dict]:
@@ -547,7 +492,7 @@ def build_refine_prompt(
         4. Keep expressions numerically stable
 
         Strategies to try:
-        - If weak on some pairs: add cross-asset normalization (ts_z, robust_z, rank_xs)
+        - If weak on some pairs: add time-series normalization (ts_z, robust_z)
         - If autocorrelation too high: use shorter windows or pct_change
         - If autocorrelation too low: add ema smoothing
         - If turnover too high: add regime filter (adx > threshold)
@@ -564,17 +509,11 @@ def request_completion(
     *,
     system_prompt: str = "You are an expert quantitative factor engineer. Always reply with valid JSON.",
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
-    provider = str(config.provider or DEFAULT_PROVIDER).strip().lower() or "openai_compatible"
-
-    if provider in ("opencode", "auto"):
-        try:
-            return _request_completion_via_opencode(prompt, config, system_prompt=system_prompt)
-        except Exception:
-            if provider == "opencode":
-                raise
-
+    provider = str(getattr(config, "provider", "") or os.environ.get("LLM_PROVIDER") or "").strip().lower()
+    if provider == "opencode":
+        raise ValueError("OpenCode provider has been removed; use openai_compatible")
     if not config.api_key:
-        raise ValueError("?? LLM ???????? API Key?")
+        raise ValueError("Missing LLM API key (set OPENAI_API_KEY or LLM_API_KEY)")
 
     # Allow OPENAI_API_BASE for OpenAI-compatible gateways.
     if not config.base_url:

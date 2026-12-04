@@ -1,15 +1,15 @@
-"""Factor Lab — unified CLI for factor mining / validation / backtest / deployment.
+"""Factor Lab — unified CLI for factor mining / validation / portfolio / deployment.
 
 Subcommands:
-  data      download raw OHLCV / funding data
-  features  merge engineered features (mtf4h / xs / pair / funding / micro)
-  mine      run iterative factor mining (IC + composition + optional LLM)
-  validate  sub-period stability + random baseline audit
-  backtest  walk-forward (training + freqtrade backtesting)
-  deploy    list / switch / describe factor libraries
+  data        download raw OHLCV / funding data
+  features    merge engineered features (mtf4h / xs / pair / funding / micro)
+  mine        run 5-stage agentic factor mining (Lean_K2 purification + optional tensor factors)
+  validate    sub-period stability + random baseline audit (explicit --start / --end required)
+  factor-pnl  dollar P&L bill and per-factor contribution
+  deploy      list / switch / describe factor libraries
 
 Examples:
-  # Full data bootstrap (one-time, ~2-4 hours)
+  # Full data bootstrap
   python scripts/factor_lab.py data kucoin --timeframe 1h --years 3
   python scripts/factor_lab.py data kucoin --timeframe 4h --years 3
   python scripts/factor_lab.py data funding
@@ -18,21 +18,11 @@ Examples:
   # Merge all feature types into 1h feathers
   python scripts/factor_lab.py features all
 
-  # Run 50-round mining (no LLM, Python-only — fast)
-  python scripts/factor_lab.py mine --tag exp1 --rounds 50 --legacy-loop
+  # Run agentic mining (stops before REAL_TEST3 holdout by default)
+  python scripts/factor_lab.py mine --tag exp1 --rounds 5 --factor-kind tensor
 
-  # Run 200-round mining with GPT-5.4 (via cli-proxy)
-  python scripts/factor_lab.py mine --tag exp2 --rounds 200 --llm --legacy-loop
-
-  # Export top-30 from a legacy-loop mining run (an agentic run writes its own gated export)
-  python scripts/factor_lab.py mine-export --tag exp1 --n 30
-
-  # Validate a factor library
-  python scripts/factor_lab.py validate user_data/freqai_expressions_exp1.json
-
-  # Walk-forward with a specific factor library
-  python scripts/factor_lab.py deploy switch freqai_expressions_exp1.json
-  python scripts/factor_lab.py backtest --tag exp1 --train-months 6
+  # Validate a factor library over an explicit window
+  python scripts/factor_lab.py validate user_data/freqai_expressions_exp1.json --start 2025-11-02 --end 2026-02-27
 
   # Deploy management
   python scripts/factor_lab.py deploy list
@@ -53,7 +43,6 @@ from .commands_data import (
     cmd_exposure_report,
     cmd_cache,
     cmd_memory_audit,
-    cmd_backtest,
 )
 from .commands_mining import (
     cmd_mine,
@@ -78,7 +67,7 @@ def _pass_rate(value: str) -> float:
 
 def build_parser():
     p = argparse.ArgumentParser(
-        prog="factor_lab", description="Unified factor mining / backtest framework",
+        prog="factor_lab", description="Unified factor mining / validation / portfolio framework",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -217,9 +206,6 @@ def build_parser():
                     help="target mode: raw forward return or pair-relative forward return")
     m.add_argument("--pair-reference", default="BTC/USDT",
                     help="[label-mode=pair_*] reference pair, default BTC/USDT")
-    m.add_argument("--llm", action="store_true", help="enable LLM generation")
-    m.add_argument("--llm-required", action="store_true",
-                    help="[llm] fail the mining loop if a round produces no usable LLM candidate")
     m.add_argument("--llm-timeout", type=float, default=120.0)
     m.add_argument("--llm-retries", type=int, default=3)
     m.add_argument("--llm-max-tokens", type=int, default=0,
@@ -231,6 +217,9 @@ def build_parser():
                     help="override default seed pool with single JSON file (for persona mining)")
     m.add_argument("--purify-mode", default="off", choices=["off", "clean", "neutralized", "blend"],
                     help="optional purification score mode; off preserves legacy behavior")
+    m.add_argument("--purify-basis", default="lean_k2",
+                    choices=["lean_k2", "lean_k1", "lean_k3", "raw", "k0", "n8"],
+                    help="[purify] cross-sectional neutralization basis (default: lean_k2)")
     m.add_argument("--purify-winsor", default="mad", choices=["mad", "quantile", "iqr", "none"],
                     help="[purify] cross-sectional winsorization method")
     m.add_argument("--purify-standardize", default="zscore",
@@ -282,9 +271,6 @@ def build_parser():
     m.add_argument("--portfolio-gate-risk-per-trade", type=float, default=0.08)
     m.add_argument("--portfolio-gate-leverage-cap", type=float, default=5.0)
     m.add_argument("--no-resume", dest="resume", action="store_false", default=True)
-    # Agentic workflow (default). --legacy-loop restores the previous batch miner.
-    m.add_argument("--legacy-loop", action="store_true",
-                    help="run the legacy seed/py/LLM batch loop instead of the 5-stage agentic workflow")
     m.add_argument("--agent", choices=["auto", "claude", "openai"], default="auto",
                     help="[agentic] external agent; auto is the `claude` CLI and fails closed without it. claude is "
                          "confined by tool permissions to its loop directory and the probe command; openai has no tools")
@@ -305,8 +291,10 @@ def build_parser():
     m.add_argument("--factor-kind", choices=["dsl", "tensor"], default="dsl",
                     help="[agentic] tensor: the agent writes candidates.py with restricted-Python (T, N) functions "
                          "probed in batch (AST whitelist, prefix-invariance gate, batch kernel)")
-    m.add_argument("--stop-before-holdout", action="store_true",
-                    help="[agentic] stop after VAL3 pruning and write the frozen selection; REAL_TEST3 is not touched")
+    m.add_argument("--stop-before-holdout", dest="stop_before_holdout", action="store_true", default=True,
+                    help="[agentic] stop after VAL3 pruning and write the frozen selection (default: True)")
+    m.add_argument("--run-holdout", "--no-stop-before-holdout", dest="stop_before_holdout", action="store_false",
+                    help="[agentic] also run REAL_TEST3 factor audit, dollar bill and FMZ portfolio gate")
     m.set_defaults(func=cmd_mine)
 
     me = sub.add_parser("mine-export", help="export top-N from a mining checkpoint; never writes the gated "
@@ -425,35 +413,9 @@ def build_parser():
     # validate
     v = sub.add_parser("validate", help="validate a factor library")
     v.add_argument("factors", help="path to freqai_expressions_*.json")
+    v.add_argument("--start", required=True, help="explicit validation window start (YYYY-MM-DD)")
+    v.add_argument("--end", required=True, help="explicit validation window end (YYYY-MM-DD)")
     v.set_defaults(func=cmd_validate)
-
-    # backtest
-    b = sub.add_parser("backtest", help="walk-forward backtest")
-    b.add_argument("--tag", default="default")
-    b.add_argument("--train-months", type=int, default=6)
-    b.add_argument("--strategy", default="ELExitATRLSCls")
-    b.add_argument("--ft-config", default="user_data/config_okx_futures_backtest.json")
-    b.add_argument("--model", default="lightgbm",
-                    choices=["lightgbm", "xgboost", "catboost", "stacked", "ridge_classifier"],
-                    help="model adapter name (must be registered in ModelRegistry)")
-    b.add_argument("--anchor", default=None,
-                    help="test_start anchor date YYYY-MM-DD (default = 2025-10-09)")
-    b.add_argument("--num-windows", type=int, default=0,
-                    help="limit walk-forward to first N windows (0 = no limit)")
-    b.add_argument("--data-start", default=None,
-                    help="override feasible data_start YYYY-MM-DD")
-    b.add_argument("--data-end", default=None,
-                    help="override feasible data_end YYYY-MM-DD")
-    b.add_argument("--expressions-file", default=None,
-                    help="override expressions library (default: user_data/freqai_expressions.json)")
-    b.add_argument("--exit-label-period", type=int, default=0,
-                    help="if >0, also train a short-horizon exit model (e.g. 6 bars); "
-                         "strategy uses it for exit decisions via AGENT_EXIT_MODEL_DIR")
-    b.add_argument("--datadir", default=None,
-                    help="override freqtrade --datadir (useful when feathers have extra cols)")
-    b.add_argument("--n-estimators", type=int, default=0,
-                    help="override model n_estimators / num_boost_round (0 = default)")
-    b.set_defaults(func=cmd_backtest)
 
     add_strategy_parsers(sub)
     add_coinglass_parsers(sub)

@@ -321,6 +321,7 @@ def test_rank_signal_trading_start_preserves_edge_warmup_without_carrying_positi
         edge_lookback_hours=4,
         edge_min_periods=1,
         edge_deadband=0.0,
+        rebalance_anchor="window_start",
     )
 
     signals, _ = rp.build_rank_signals(
@@ -335,6 +336,40 @@ def test_rank_signal_trading_start_preserves_edge_warmup_without_carrying_positi
     assert bool(first_trading_date["rp_rebalance"].all())
     assert float(first_trading_date["rp_edge_sign"].iloc[0]) == 1.0
     assert first_trading_date.loc[first_trading_date["pair"] == "P0/USDT", "rp_side"].iloc[0] == -1
+
+
+def test_rank_signal_utc_epoch_anchor_invariant_to_trading_start() -> None:
+    """Default rebalance_anchor='utc_epoch' anchors rebalances to 1970-01-01T00:00Z regardless of trading_start."""
+    pairs = [f"P{i}/USDT" for i in range(4)]
+    dates = pd.date_range("2026-01-01 00:00:00", periods=6, freq="1h", tz="UTC")
+    score_frame = pd.DataFrame({
+        "date": np.repeat(dates, len(pairs)),
+        "__pair__": pairs * len(dates),
+        "rp_score": [0.0, 1.0, 2.0, 3.0] * len(dates),
+        "rp_score_z": [-1.2, -0.4, 0.4, 1.2] * len(dates),
+    })
+    venue_rows = [
+        {"date": d, "__pair__": p, "open": 100.0, "high": 100.1, "low": 99.9, "close": 100.0, "volume": 1000.0}
+        for d in dates for p in pairs
+    ]
+    venue = pd.DataFrame(venue_rows)
+    cfg = rp.RiskConfig(
+        gross_cap=1.0, net_cap=1.0, single_pair_cap=1.0, risk_per_trade=0.02,
+        top_k=1, min_pairs_for_top_k=4, low_pair_top_k=1, side_mode="short",
+        min_abs_score_z=0.0, rebalance_hours=2, edge_mode="off",
+    )
+    assert cfg.rebalance_anchor == "utc_epoch"
+    sig_even, _ = rp.build_rank_signals(score_frame, venue, cfg, trading_start=dates[0])
+    sig_odd, _ = rp.build_rank_signals(score_frame, venue, cfg, trading_start=dates[1])
+    # dates[1] is 01:00Z (odd UTC hour): NOT a utc_epoch 2h rebalance; dates[2] (02:00Z) & dates[4] (04:00Z) ARE!
+    reb_odd = sig_odd.groupby("date")["rp_rebalance"].first()
+    assert bool(reb_odd.loc[dates[1]]) is False
+    assert bool(reb_odd.loc[dates[2]]) is True
+    assert bool(reb_odd.loc[dates[4]]) is True
+    # Overlapping rebalance timestamps (dates[2:]) produce identical weights regardless of trading_start
+    m_even = sig_even[sig_even["date"] >= dates[2]].sort_values(["date", "pair"])["rp_target_weight"].to_numpy()
+    m_odd = sig_odd[sig_odd["date"] >= dates[2]].sort_values(["date", "pair"])["rp_target_weight"].to_numpy()
+    np.testing.assert_allclose(m_even, m_odd, atol=1e-12)
 
 
 def test_rank_signal_reuses_precomputed_risk_columns() -> None:
@@ -717,3 +752,165 @@ def test_account_risk_controller_modes_are_reproducible() -> None:
     controller = rp.AccountRiskController(cfg)
     assert controller.update("2026-01-01T00:00:00Z", 1.0).mode == "normal"
     assert controller.update("2026-01-08T00:00:00Z", 0.87).mode == "drawdown_safe"
+
+
+def test_add_causal_edge_columns_requires_valid_timeframe() -> None:
+    """Minor #3: add_causal_edge_columns rejects empty/missing/invalid cfg.timeframe instead of falling back to '1h'."""
+    dates = pd.date_range("2026-01-01", periods=6, freq="4h", tz="UTC")
+    merged = pd.DataFrame({
+        "date": list(dates) * 2,
+        "__pair__": ["BTC/USDT"] * 6 + ["ETH/USDT"] * 6,
+        "close": [100.0 + i for i in range(6)] + [200.0 - i for i in range(6)],
+        "rp_score": [1.0] * 6 + [-1.0] * 6,
+        "rp_score_z": [1.0] * 6 + [-1.0] * 6,
+    })
+    for bad_tf in ("", "   ", None, "99m"):
+        bad_cfg = rp.RiskConfig(edge_mode="rolling_ic", timeframe=bad_tf)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            rp.add_causal_edge_columns(merged, bad_cfg)
+
+    ok_cfg = rp.RiskConfig(edge_mode="rolling_ic", edge_lookback_hours=12, edge_min_periods=4, timeframe="4h")
+    out = rp.add_causal_edge_columns(merged, ok_cfg)
+    assert {"rp_edge_ic", "rp_edge_sign", "rp_sort_score"}.issubset(out.columns)
+
+
+def test_rank_sweep_strict_failclosed_on_stale_or_missing_sidecars(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Minor #3: rank_sweep passes strict_failclosed=True and halts on stale/NaN or missing sidecar columns."""
+    from agent_market.factor_lab import holdout_audit
+
+    udir = tmp_path / "user_data"
+    fut_dir = udir / "data" / "okx" / "futures"
+    cg_dir = udir / "data" / "coinglass"
+    fut_dir.mkdir(parents=True, exist_ok=True)
+    cg_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(udir))
+    monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
+
+    pairs = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "DOGE/USDT"]
+    dates = pd.date_range("2025-11-15", periods=400, freq="4h", tz="UTC")
+    eval_start = "2026-01-10"
+    eval_end = "2026-01-20"
+    eval_start_ts = pd.Timestamp(eval_start, tz="UTC")
+
+    rng = np.random.default_rng(19)
+    for j, pair in enumerate(pairs):
+        close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.005, len(dates))))
+        ohlcv = pd.DataFrame({
+            "date": dates,
+            "open": np.r_[close[0], close[:-1]],
+            "high": close * 1.002,
+            "low": close * 0.998,
+            "close": close,
+            "volume": np.full(len(dates), 1000.0),
+        })
+        ohlcv.to_feather(fut_dir / f"{rp._pair_file_token(pair)}-4h-futures.feather")  # noqa: SLF001
+
+        # Stale Coinglass sidecar stopping >12h before eval_start so merge_asof (tau=8h) leaves NaN in [eval_start, eval_end)
+        cg_mask = dates < (eval_start_ts - pd.Timedelta(hours=12))
+        cg_dates = dates[cg_mask]
+        cg_vals = np.linspace(1e6, 2e6, len(cg_dates)) + j * 1e4
+        cg_df = pd.DataFrame({
+            "date": cg_dates,
+            "cg_oi_close": cg_vals,
+            "cg_funding_close": np.full(len(cg_dates), 0.0001 * (j + 1)),
+            "cg_liq_long_usd": np.full(len(cg_dates), 50_000.0),
+            "cg_liq_short_usd": np.full(len(cg_dates), 20_000.0),
+        })
+        cg_df.to_feather(cg_dir / f"{pair.replace('/', '_')}-4h-cg.feather")
+
+    def _write_state(path, expressions: list[str]) -> None:
+        path.write_text(json.dumps({
+            "config": {"timeframe": "4h", "data_venue": "okx", "data_dir": str(fut_dir), "pairs": pairs},
+            "survivors": [
+                {
+                    "expression": expr,
+                    "origin": "unit",
+                    "neutralized_ic": 0.05,
+                    "oos_ic": 0.05,
+                    "sign_agree": 8,
+                    "residual_ic_ratio": 1.0,
+                }
+                for expr in expressions
+            ],
+        }), encoding="utf-8")
+
+    state_sidecar = tmp_path / "state_sidecar.json"
+    _write_state(state_sidecar, ["cg_oi_usd"])
+
+    with holdout_audit._suppress_sub_looks():  # noqa: SLF001
+        # 1. Stale/NaN sidecar column triggers strict_failclosed=True halt across the evaluation window
+        summary_stale = rp.rank_sweep(
+            tag="fc_stale",
+            venue="okx",
+            timeframe="4h",
+            data_venue="okx",
+            pairs=pairs,
+            risk_profile="unified",
+            start=eval_start,
+            end=eval_end,
+            gross_caps=(1.0,),
+            top_ks=(2,),
+            side_modes=("both",),
+            score_thresholds=(0.0,),
+            rebalance_hours_values=(48,),
+            candidate_state=state_sidecar,
+            recompute_corr=False,
+        )
+        assert summary_stale["scores"]["strict_failclosed"] is True
+        assert summary_stale["scores"]["failclosed_halt"] is True
+        assert summary_stale["scores"]["failclosed_halted_bars"] > 0
+        assert summary_stale["scores"]["failclosed_reasons"] == ["stale_or_nan_sidecar:cg_oi_usd"]
+        res_stale = summary_stale["results"][0]
+        assert res_stale["signal_report"]["failclosed_halted_bars"] > 0
+        assert res_stale["trades"] == 0
+        assert res_stale["end_equity"] == pytest.approx(1.0)
+
+        # 2. Completely missing sidecar directory: single-factor raises ValueError, multi-factor halts without partial renorm
+        for p in cg_dir.glob("*.feather"):
+            p.unlink()
+        cg_dir.rmdir()
+
+        with pytest.raises(ValueError, match="rank ensemble could not evaluate any selected factors"):
+            rp.rank_sweep(
+                tag="fc_missing_single",
+                venue="okx",
+                timeframe="4h",
+                data_venue="okx",
+                pairs=pairs,
+                risk_profile="unified",
+                start=eval_start,
+                end=eval_end,
+                gross_caps=(1.0,),
+                top_ks=(2,),
+                side_modes=("both",),
+                score_thresholds=(0.0,),
+                rebalance_hours_values=(48,),
+                candidate_state=state_sidecar,
+                recompute_corr=False,
+            )
+
+        state_mixed = tmp_path / "state_mixed.json"
+        _write_state(state_mixed, ["close", "cg_oi_usd"])
+        summary_mixed = rp.rank_sweep(
+            tag="fc_missing_mixed",
+            venue="okx",
+            timeframe="4h",
+            data_venue="okx",
+            pairs=pairs,
+            risk_profile="unified",
+            start=eval_start,
+            end=eval_end,
+            gross_caps=(1.0,),
+            top_ks=(2,),
+            side_modes=("both",),
+            score_thresholds=(0.0,),
+            rebalance_hours_values=(48,),
+            candidate_state=state_mixed,
+            recompute_corr=False,
+        )
+        assert summary_mixed["scores"]["strict_failclosed"] is True
+        assert summary_mixed["scores"]["failclosed_halt"] is True
+        assert summary_mixed["scores"]["used_factor_count"] == 1
+        assert any("missing_required_sidecars:cg_oi_usd" in r for r in summary_mixed["scores"]["failclosed_reasons"])
+        assert summary_mixed["results"][0]["trades"] == 0
+        assert summary_mixed["results"][0]["end_equity"] == pytest.approx(1.0)

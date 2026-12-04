@@ -90,7 +90,7 @@ def test_strategy_startup_candles_cover_the_tensor_lookback(tmp_path, monkeypatc
     assert mod.ELRankPortfolioLeverageStrategy({}).startup_candle_count == w + 1
 
 
-def _strategy(tmp_path, monkeypatch, expression: str):
+def _strategy(tmp_path, monkeypatch, expression: str, *, timeframe: str | None = "1h"):
     import importlib.util
     from pathlib import Path
 
@@ -98,11 +98,21 @@ def _strategy(tmp_path, monkeypatch, expression: str):
     sf.write_text(json.dumps({"factors": [{"name": "f", "expression": expression, "neutralized_ic": 0.05}]}))
     monkeypatch.setenv("RP_SELECTED_FACTORS_FILE", str(sf))
     monkeypatch.setenv("RP_SIGNAL_MODE", "live")
+    if timeframe is not None:
+        monkeypatch.setenv("RP_TIMEFRAME", timeframe)
+    else:
+        monkeypatch.delenv("RP_TIMEFRAME", raising=False)
     path = Path(__file__).resolve().parents[1] / "user_data" / "strategies" / "ELRankPortfolioLeverageStrategy.py"
     spec = importlib.util.spec_from_file_location("startup_strat_mod2", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod.ELRankPortfolioLeverageStrategy({})
+
+
+def test_strategy_default_timeframe_fallback_is_4h(tmp_path, monkeypatch) -> None:
+    expr = tf.encode("def f(raw, ops, w):\n    return ops.ts_z(raw['close'], w)\n", "f", {"w": 12})
+    strat = _strategy(tmp_path, monkeypatch, expr, timeframe=None)
+    assert strat.timeframe == "4h"
 
 
 def test_startup_candles_cover_derived_column_warmup_and_live_scores_are_nonzero(tmp_path, monkeypatch) -> None:

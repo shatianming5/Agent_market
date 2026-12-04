@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import pytest
 
+from agent_market.factor_lab.mining import MiningConfig
 from agent_market.factor_lab.rank_portfolio import RiskConfig
-from agent_market.factor_lab.strategy_loop import StrategyLoopConfig, _rank_kwargs, validate_candidate
 from agent_market.factor_lab.timeframes import (
     lane_manifest,
     normalize_lane,
@@ -52,44 +49,22 @@ def test_rank_config_converts_rebalance_minutes_to_intraday_bars() -> None:
     assert cfg.rebalance_hours == 4
 
 
-def test_strategy_loop_rank_kwargs_inherit_intraday_config() -> None:
-    cfg = StrategyLoopConfig.from_args(
-        tag="unit",
-        timeframe="5m",
-        data_venue="okx",
-        evaluation_lane="auto",
-    )
-    kwargs = _rank_kwargs({"top_k": 3}, cfg, candidate_state=None, tag="unit")
+def test_mining_and_unified_risk_inherit_intraday_timeframe() -> None:
+    lane = normalize_lane("auto", timeframe="5m")
+    mcfg = MiningConfig(timeframe="5m", data_venue="okx")
+    rcfg = RiskConfig.from_profile("unified", timeframe="5m", rebalance_minutes=60)
 
-    assert cfg.evaluation_lane == "5m_micro"
-    assert kwargs["timeframe"] == "5m"
-    assert kwargs["data_venue"] == "okx"
-
-
-def test_strategy_loop_lane_sets_default_timeframe_when_not_overridden() -> None:
-    cfg = StrategyLoopConfig.from_args(tag="unit", evaluation_lane="15m_intraday")
-
-    assert cfg.timeframe == "15m"
-    assert cfg.evaluation_lane == "15m_intraday"
+    assert lane.lane == "5m_micro"
+    assert mcfg.timeframe == "5m"
+    assert mcfg.data_venue == "okx"
+    assert rcfg.timeframe == "5m"
+    assert rcfg.rebalance_hours == 12
+    assert rcfg.weighting == "top_k_2"
 
 
-def test_candidate_state_timeframe_mismatch_is_rejected(tmp_path: Path) -> None:
-    state = tmp_path / "state.json"
-    state.write_text(json.dumps({"timeframe": "15m", "evaluation_lane": "15m_intraday", "survivors": []}), encoding="utf-8")
-    candidate = tmp_path / "candidate.json"
-    candidate.write_text(
-        json.dumps(
-            {
-                "candidate_type": "rank_profile",
-                "rank_profile": {
-                    "timeframe": "5m",
-                    "evaluation_lane": "5m_micro",
-                    "candidate_state": str(state),
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
+def test_lane_sets_default_timeframe_when_normalized_by_lane_name() -> None:
+    lane = normalize_lane("15m_intraday")
 
-    with pytest.raises(ValueError, match="timeframe=15m"):
-        validate_candidate(candidate)
+    assert lane.timeframe == "15m"
+    assert lane.lane == "15m_intraday"
+

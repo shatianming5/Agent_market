@@ -4,7 +4,7 @@ Split out of mining.py; mining re-exports every name here.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from .paths import (DEFAULT_TRAIN, DEFAULT_OOS,
@@ -12,6 +12,7 @@ from .paths import (DEFAULT_TRAIN, DEFAULT_OOS,
                     DEFAULT_VAL_WINDOWS, DEFAULT_LABEL_PERIOD,
                     DEFAULT_CLASS_THRESHOLD)
 from .cache import DEFAULT_CACHE_DIR
+from .fitness import ProductionPromotionGateDefaults
 from .purification import DEFAULT_EXPOSURE_GROUPS
 
 
@@ -91,11 +92,14 @@ class MiningConfig:
     pairs: str = "auto"
     # Optional cross-sectional purification. Defaults keep legacy behavior.
     purify_mode: str = "off"  # off | clean | neutralized | blend
+    purify_basis: str = "lean_k2"  # lean_k2 | lean_k1 | lean_k3 | raw | k0 | n8
     purify_winsor: str = "mad"  # mad | quantile | iqr | none
     purify_standardize: str = "zscore"  # zscore | rank | rank_gaussianize | none
     purify_neutralize: str = "ridge"  # none | ols | ridge
     purify_exposures: str = ",".join(DEFAULT_EXPOSURE_GROUPS)
     purify_ridge_alpha: float = 1e-3
+    max_warmup_bars: int = 360
+    nw_maxlags: int = 12
     alpha_objective: str = "blend"  # blend | pure_residual
     prompt_profile: str = "default"  # default | residual_alpha_v2
     llm_filter_low_coverage: bool = True
@@ -128,7 +132,7 @@ class MiningConfig:
     portfolio_gate_risk_per_trade: float = 0.08
     portfolio_gate_leverage_cap: float = 5.0
     # Agentic factor workflow (workflow.py). Off for direct MiningConfig() use;
-    # the `mine` CLI turns it on unless --legacy-loop is passed.
+    # the `mine` CLI turns it on unconditionally.
     workflow_mode: bool = False
     agent: str = "auto"
     agent_model: str = ""
@@ -142,7 +146,8 @@ class MiningConfig:
     min_notional_usd: float = 10.0  # orders below this notional are skipped in the ledger
     prune_vampire_factors: bool = True  # drop VAL3 fee_vampire / loser factors before freezing
     factor_kind: str = "dsl"  # "dsl" | "tensor" (restricted-Python (T, N) functions, agentic workflow only)
-    stop_before_holdout: bool = False  # stop after VAL3 pruning: no REAL_TEST3 audit, bill or export
+    stop_before_holdout: bool = True  # B2: default stop after VAL3 pruning; no REAL_TEST3 audit, bill or export
+    promotion_gates: ProductionPromotionGateDefaults = field(default_factory=ProductionPromotionGateDefaults)
 
 
 # The portfolio_gate_* fields were lean_gate_* until the LEAN backtest gate was removed. Without this map a loader
@@ -192,7 +197,7 @@ class CandidateRecord:
     exposure_count: int = 0
     purify_mode: str = "off"
     eval_cache_key: str = ""
-    # Agentic workflow metadata (empty/zero for legacy-loop candidates).
+    # Agentic workflow metadata (empty/zero for non-workflow candidates).
     hypothesis: str = ""
     orthogonality_claim: str = ""
     holdout_ic: float = 0.0
@@ -252,7 +257,7 @@ def _new_rejection_summary() -> Dict[str, Any]:
 
 
 def _normalize_rejection_reason(reason: str) -> str:
-    if reason in {"corr_gate", "signature_quota", "duplicate", "already_evaluated"}:
+    if reason in {"corr_gate", "signature_quota", "duplicate", "already_evaluated", "duplicate_ast"}:
         return "duplicate_corr"
     if reason in {"family_quota", "not_selected", "ranked_below_cut"}:
         return "duplicate_corr"

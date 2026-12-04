@@ -5,6 +5,7 @@ Split out of mining.py; mining re-exports every name here.
 from __future__ import annotations
 
 import ast
+import copy
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -167,6 +168,58 @@ def canonical_signature(expr: str) -> str:
     except SyntaxError:
         return _canonical_fallback(raw)
     return _canonical_ast(tree)[:240]
+
+
+def canonical_ast_body_key(expr: str) -> str:
+    """Cross-function canonical AST body key: ignores function name and inlines scalar params."""
+    raw = str(expr or "").strip()
+    if not raw:
+        return ""
+    if not tensor_factor.is_tensor(raw):
+        try:
+            return "dsl:" + ast.unparse(ast.parse(raw, mode="eval"))
+        except SyntaxError:
+            return "dsl:" + _canonical_fallback(raw)
+    spec = tensor_factor.tensor_record(raw)
+    tree = ast.parse(spec["source"])
+    fn = tree.body[0]
+    if not isinstance(fn, ast.FunctionDef):
+        return "tensor:" + _canonical_fallback(raw)
+    pos_args = [a.arg for a in (fn.args.posonlyargs + fn.args.args)]
+    raw_name = pos_args[0] if len(pos_args) >= 1 else "raw"
+    ops_name = pos_args[1] if len(pos_args) >= 2 else "ops"
+    params = dict(spec.get("params") or {})
+
+    class _Norm(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            if isinstance(node.ctx, ast.Load):
+                if node.id == raw_name:
+                    return ast.copy_location(ast.Name(id="raw", ctx=ast.Load()), node)
+                if node.id == ops_name:
+                    return ast.copy_location(ast.Name(id="ops", ctx=ast.Load()), node)
+                if node.id in params and isinstance(params[node.id], (int, float, str, bool, type(None))):
+                    return ast.copy_location(ast.Constant(value=params[node.id]), node)
+            return node
+
+    norm_fn = copy.deepcopy(fn)
+    norm_fn.name = "factor"
+    if (
+        norm_fn.body
+        and isinstance(norm_fn.body[0], ast.Expr)
+        and isinstance(norm_fn.body[0].value, ast.Constant)
+        and isinstance(norm_fn.body[0].value.value, str)
+    ):
+        norm_fn.body = norm_fn.body[1:]
+    norm_fn.args = ast.arguments(
+        posonlyargs=[],
+        args=[ast.arg(arg="raw"), ast.arg(arg="ops")],
+        kwonlyargs=[],
+        kw_defaults=[],
+        defaults=[],
+    )
+    norm_fn = _Norm().visit(norm_fn)
+    ast.fix_missing_locations(norm_fn)
+    return "tensor:" + ast.unparse(norm_fn)
 
 
 def infer_family_tags(expr: str) -> Tuple[str, ...]:

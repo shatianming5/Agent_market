@@ -46,8 +46,10 @@ def test_winsor_zscore_neutralize_removes_linear_exposure() -> None:
     assert abs(float(grouped.mean().abs().max())) < 1e-9
     assert abs(float(grouped.std(ddof=0).dropna().median()) - 1.0) < 1e-6
 
+    assert purification.PurifyConfig().basis == "lean_k2"
     cfg = purification.PurifyConfig(
         mode="neutralized",
+        basis="n8",
         winsor="none",
         standardize="zscore",
         neutralize="ridge",
@@ -58,6 +60,27 @@ def test_winsor_zscore_neutralize_removes_linear_exposure() -> None:
     assert pur.diagnostics["exposure_count"] >= 1
     assert float(pur.neutralized.abs().mean()) < 1e-3
     assert float(pur.diagnostics["max_exposure_corr"]) < 0.05
+
+
+def test_lean_k2_degraded_fallback_diagnostics_when_close_missing_or_lt3_pairs() -> None:
+    panel = _panel()
+    no_close = panel.drop(columns=["close"]).copy()
+    pur_missing = purification.apply_purification(
+        no_close, no_close["alpha"], purification.PurifyConfig(mode="neutralized", basis="lean_k2"),
+    )
+    assert pur_missing.diagnostics["purify_basis"] == "degraded_cross_section:missing_close"
+    assert pur_missing.diagnostics["purify_basis_requested"] == "lean_k2"
+    assert pur_missing.diagnostics["purify_degraded"] is True
+    assert pur_missing.diagnostics["purify_fallback_reason"] == "missing_close"
+
+    two_pairs = panel.loc[panel["__pair__"].isin(["A/USDT", "B/USDT"])].copy()
+    pur_lt3 = purification.apply_purification(
+        two_pairs, two_pairs["alpha"], purification.PurifyConfig(mode="neutralized", basis="lean_k2"),
+    )
+    assert pur_lt3.diagnostics["purify_basis"] == "degraded_cross_section:lt_3_pairs"
+    assert pur_lt3.diagnostics["purify_basis_requested"] == "lean_k2"
+    assert pur_lt3.diagnostics["purify_degraded"] is True
+    assert pur_lt3.diagnostics["purify_fallback_reason"] == "lt_3_pairs"
 
 
 def test_neutralized_ic_preserves_independent_alpha_component() -> None:

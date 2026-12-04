@@ -56,6 +56,8 @@ def cmd_mine(args):
     train3 = _parse_date_range_arg(args.train3, name="--train3")
     val3 = _parse_date_range_arg(args.val3, name="--val3")
     real_test3 = _parse_date_range_arg(args.real_test3, name="--real-test3")
+    if not args.stop_before_holdout and real_test3 is None:
+        raise SystemExit("--run-holdout requires explicit --real-test3 START:END")
     val_windows = _parse_val_windows_arg(args.val_windows)
     if val_windows is None and val3 is not None:
         val_windows = (val3,)
@@ -75,7 +77,6 @@ def cmd_mine(args):
         **({"val3": val3} if val3 is not None else {}),
         **({"real_test3": real_test3} if real_test3 is not None else {}),
         **({"val_windows": val_windows} if val_windows is not None else {}),
-        use_llm=args.llm, llm_required=args.llm_required,
         llm_timeout=args.llm_timeout, llm_retries=args.llm_retries,
         llm_max_tokens=args.llm_max_tokens,
         llm_reasoning_effort=args.llm_reasoning_effort,
@@ -98,6 +99,7 @@ def cmd_mine(args):
         pairs=args.pairs,
         seed_file=args.seed_file,
         purify_mode=args.purify_mode,
+        purify_basis=args.purify_basis,
         purify_winsor=args.purify_winsor,
         purify_standardize=args.purify_standardize,
         purify_neutralize=args.purify_neutralize,
@@ -126,7 +128,7 @@ def cmd_mine(args):
         portfolio_gate_rebalance_minutes=args.portfolio_gate_rebalance_minutes,
         portfolio_gate_risk_per_trade=args.portfolio_gate_risk_per_trade,
         portfolio_gate_leverage_cap=args.portfolio_gate_leverage_cap,
-        workflow_mode=not args.legacy_loop,
+        workflow_mode=True,
         agent=args.agent,
         agent_model=args.model,
         max_turns=args.max_turns,
@@ -243,6 +245,8 @@ def cmd_rank_export(args):
 
 
 def cmd_rank_backtest(args):
+    if not getattr(args, "start", None) or not getattr(args, "end", None):
+        raise SystemExit("rank-backtest requires explicit --start and --end")
     result = rank_portfolio.rank_backtest(
         tag=args.tag,
         venue=args.venue,
@@ -305,6 +309,8 @@ def cmd_rank_backtest(args):
 def cmd_factor_pnl(args):
     from agent_market.factor_lab.factor_pnl import run_factor_pnl
 
+    if not getattr(args, "start", None) or not getattr(args, "end", None):
+        raise SystemExit("factor-pnl requires explicit --start and --end")
     report = run_factor_pnl(
         tag=args.tag, expressions_file=args.expressions_file, candidate_state=args.candidate_state,
         capital_usd=args.capital_usd, min_notional_usd=args.min_notional_usd, venue=args.venue,
@@ -316,6 +322,10 @@ def cmd_factor_pnl(args):
         hold_buffer_k=args.hold_buffer_k, stop_mode=args.stop_mode,
         rebalance_hours=args.rebalance_hours, rebalance_minutes=args.rebalance_minutes,
         leverage_cap=args.leverage_cap,
+        basis=getattr(args, "basis", "lean_k2"),
+        weighting=getattr(args, "weighting", "top_k_2"),
+        ewma_lambda=getattr(args, "ewma_lambda", 0.0),
+        horizon_mode=getattr(args, "horizon_mode", "mh_decay_roll_4h_12h_24h"),
     )
     p = report["portfolio"]
     print(f"portfolio net ${p['net_pnl_usd']:,.2f} = gross ${p['gross_pnl_usd']:,.2f} - fee ${p['fee_usd']:,.2f} "
@@ -328,6 +338,8 @@ def cmd_factor_pnl(args):
     print(f"-> {report['output']}")
 
 def cmd_rank_sweep(args):
+    if not getattr(args, "start", None) or not getattr(args, "end", None):
+        raise SystemExit("rank-sweep requires explicit --start and --end")
     gross_caps = [float(x) for x in str(args.gross_caps).split(",") if str(x).strip()]
     top_ks = [int(x) for x in str(args.top_ks).split(",") if str(x).strip()]
     side_modes = [str(x).strip() for x in str(args.side_modes).split(",") if str(x).strip()]

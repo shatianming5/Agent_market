@@ -1,4 +1,4 @@
-"""FMZ strategy of the `mine` REAL_TEST3 portfolio gate: replays target weights computed in the repo.
+"""FMZ strategy of the explicit-window portfolio gate: replays target weights computed in the repo.
 
 ``fmz_gate.build_source`` puts the data pack into ``PACK_B64`` and sends this file to FMZ's backtester with the
 request; it is never saved as an FMZ strategy. Everything above ``main()`` is plain Python and is tested locally;
@@ -45,7 +45,7 @@ class Controller:
         if week != self.week:
             self.week, self.week_eq = week, equity
         self.high = max(self.high, equity)
-        if (self.day_eq - equity) / self.day_eq >= self.daily_loss:
+        if self.daily_loss < 1.0 and (self.day_eq - equity) / self.day_eq >= self.daily_loss:
             return "daily_halt", 0.0
         if (self.week_eq - equity) / self.week_eq >= self.weekly_loss:
             return "weekly_safe", 1.0

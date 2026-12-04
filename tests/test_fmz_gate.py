@@ -56,9 +56,12 @@ def _cfg(**overrides) -> mining.MiningConfig:
     return mining.MiningConfig(**base)
 
 
-def _run(panel: pd.DataFrame, out_dir: Path, fmz=None, selected=SELECTED, **cfg):
+def _run(panel: pd.DataFrame, out_dir: Path, fmz=None, selected=SELECTED, window_start: str = START, window_end: str = END, **cfg):
     fmz = fmz or FakeFmz(bars_from_panel(panel))
-    return fmz_gate.run_gate(_cfg(**cfg), panel, selected, out_dir=out_dir, call=fmz, sleep=lambda s: None), fmz
+    return fmz_gate.run_gate(
+        _cfg(**cfg), panel, selected, window_start=window_start, window_end=window_end,
+        out_dir=out_dir, call=fmz, sleep=lambda s: None,
+    ), fmz
 
 
 def test_pack_holds_every_change_of_the_signals_the_local_ledger_prices(panel, monkeypatch) -> None:
@@ -93,7 +96,7 @@ def test_pack_holds_every_change_of_the_signals_the_local_ledger_prices(panel, m
     assert off_rebalance >= 1  # a stop exit between two rebalances is a change too
     assert pack["rebalances"] == rebalances and len(rebalances) > changes  # most rebalance bars change nothing
     assert pack["bar_sec"] == 4 * 3600 and pack["coins"] == sorted({c for t in pack["targets"].values() for c in t})
-    assert pack["risk"] == {"daily_loss_limit": 0.06, "weekly_loss_limit": 0.08, "drawdown_safe_mode": 0.2,
+    assert pack["risk"] == {"daily_loss_limit": 1.0, "weekly_loss_limit": 0.08, "drawdown_safe_mode": 0.2,
                             "leverage": 5, "min_notional_usd": 10.0, "stop_mode": "stateful"}
 
 
@@ -112,7 +115,7 @@ def test_warmup_reaches_back_over_the_longest_expression_window(panel, tmp_path)
     live, warmup = first_live(long, late)  # the window's first bar already has its score and its edge
     # the rolling edge (336h = 84 bars) reads the scores, so the expression's look-back comes on top of it
     assert live == pd.Timestamp(late, tz="UTC") and warmup["warmup_bars"] == 84 + 200 and warmup["panel_covers_warmup"]
-    gate, _ = _run(panel, tmp_path, selected=long, real_test3=(late, END))
+    gate, _ = _run(panel, tmp_path, selected=long, window_start=late, window_end=END, real_test3=(late, END))
     assert gate["result"]["signal_warmup"] == warmup
     # from START the panel holds 240 earlier bars, fewer than the 284 needed: the gate result says so
     gate, _ = _run(panel, tmp_path, selected=long)
@@ -169,18 +172,27 @@ def test_source_embeds_the_pack_and_compiles() -> None:
 
 def test_request_follows_the_mining_config(panel) -> None:
     risk_cfg = RiskConfig.from_profile("aggressive", timeframe="4h")
-    req = fmz_gate.build_request("SRC", _cfg(portfolio_gate_venue="binance", capital_usd=2500.0), risk_cfg)
+    req = fmz_gate.build_request(
+        "SRC", _cfg(portfolio_gate_venue="binance", capital_usd=2500.0), risk_cfg,
+        window_start=START, window_end=END,
+    )
     assert req == {"begin": "2024-02-10T00:00:00Z", "end": "2024-03-10T00:00:00Z", "period": "1h", "slippage": 0,
                    "source": "SRC", "language": "python",
                    "exchanges": [{"exchange": "Futures_Binance", "pair": "BTC_USDT", "balance": 2500.0,
                                   "fee_maker": 0.07, "fee_taker": 0.07}]}  # (fee 0.0004 + slippage 0.0003) * 100
     for timeframe, period in (("15m", "15m"), ("1h", "1h"), ("1d", "1h")):
         cfg = RiskConfig.from_profile("aggressive", timeframe=timeframe)
-        assert fmz_gate.build_request("SRC", _cfg(timeframe=timeframe), cfg)["period"] == period
+        assert fmz_gate.build_request(
+            "SRC", _cfg(timeframe=timeframe), cfg, window_start=START, window_end=END,
+        )["period"] == period
+    with pytest.raises(ValueError, match="explicit window_start and window_end"):
+        fmz_gate.build_request("SRC", _cfg(), risk_cfg, window_start="", window_end="")
 
 
 def test_controller_matches_account_risk_controller() -> None:
     cfg = RiskConfig.from_profile("aggressive", timeframe="4h")
+    assert cfg.daily_loss_limit == pytest.approx(1.0)
+    cfg.daily_loss_limit = 0.06  # Opt in explicitly to test daily_halt parity against fmz_gate_strategy.Controller
     repo = AccountRiskController(cfg)
     mine = strat.Controller(cfg.daily_loss_limit, cfg.weekly_loss_limit, cfg.drawdown_safe_mode)
     dates = pd.date_range("2026-03-01", periods=120, freq="4h", tz="UTC")
@@ -310,8 +322,19 @@ def test_gate_passes_and_records_the_run(panel, tmp_path: Path) -> None:
     # the strategy acts 30 s into each bar: one read per symbol and wake-up keeps FMZ's clock where it woke up
     assert {p[0] % 14_400_000 for p in saved["curve_pts"]} == {30_000} and result["max_bar_lag_sec"] == 30
     # the strategy counts entries from flat, like the local ledger's `trades`
+    # Note: on the terminal bar t = T - 2 (2024-03-09 16:00), fmz_gate_strategy calls trade_to right before
+    # Sleep hits EOFError (without booking its fee/PnL), whereas default fixed_contracts stops at horizon_live.
     local = factor_pnl.mining_window_dollars(panel, SELECTED, _cfg(), start=START, end=END)["portfolio"]
-    assert result["trades"] == saved["final_stats"]["trades"] == local["trades"]
+    sig_w, _, rcfg_w, _ = factor_pnl.mining_window_signals(panel, SELECTED, _cfg(), start=START, end=END)
+    local_cw = factor_pnl.simulate_dollar_ledger(
+        sig_w.loc[sig_w["date"] >= pd.Timestamp(START, tz="UTC")],
+        rcfg_w,
+        capital_usd=10_000.0,
+        min_notional_usd=10.0,
+        holding_mode="constant_weight",
+    )
+    assert result["trades"] == saved["final_stats"]["trades"] == local_cw["trades"]
+    assert local["trades"] <= result["trades"] <= local["trades"] + 1
 
 
 def _full(edit):
@@ -419,7 +442,7 @@ def test_gate_fails_closed_when_fmz_cannot_be_used_and_still_frees_the_slot(pane
 
 def test_gate_reads_the_key_file_itself_and_keeps_credentials_out_of_the_result(panel, tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(backtest, "KEY_FILE", tmp_path / "absent.json")
-    gate = fmz_gate.run_gate(_cfg(), panel, SELECTED, out_dir=tmp_path)
+    gate = fmz_gate.run_gate(_cfg(), panel, SELECTED, window_start=START, window_end=END, out_dir=tmp_path)
     assert gate["status"] == "failed" and "FileNotFoundError" in gate["reason"]
 
     key_file = tmp_path / "mcp.json"
@@ -432,7 +455,7 @@ def test_gate_reads_the_key_file_itself_and_keeps_credentials_out_of_the_result(
         raise urllib.error.HTTPError(req.full_url, 401, "denied", dict(req.header_items()), io.BytesIO())
 
     monkeypatch.setattr(backtest.urllib.request, "urlopen", refuse)
-    gate = fmz_gate.run_gate(_cfg(), panel, SELECTED, out_dir=tmp_path)
+    gate = fmz_gate.run_gate(_cfg(), panel, SELECTED, window_start=START, window_end=END, out_dir=tmp_path)
     assert gate["status"] == "failed" and gate["violations"] == ["RuntimeError: HTTP 401 on list_backtests"]
     assert not any(s in json.dumps(gate) for s in ("FAKE-SECRET", "FAKE-ACCESS", "fmz.invalid", "Bearer", "Authorization"))
 
@@ -443,12 +466,12 @@ def test_gate_reads_the_key_file_itself_and_keeps_credentials_out_of_the_result(
     for url, error in (("https://fmz.invalid/mcp?access=FAKE-ACCESS x", "InvalidURL"),
                        ("fmz.invalid/mcp?access=FAKE-ACCESS", "ValueError")):  # no scheme: Request() quotes the URL
         key_file.write_text(json.dumps({"mcp_url": url, "secret_key": "FAKE-SECRET"}))
-        gate = fmz_gate.run_gate(_cfg(), panel, SELECTED, out_dir=tmp_path)
+        gate = fmz_gate.run_gate(_cfg(), panel, SELECTED, window_start=START, window_end=END, out_dir=tmp_path)
         assert gate["status"] == "failed" and gate["violations"] == [f"RuntimeError: {error} on list_backtests"]
         assert not any(s in json.dumps(gate) for s in ("FAKE-SECRET", "FAKE-ACCESS", "fmz.invalid"))
 
     monkeypatch.setattr(backtest.urllib.request, "urlopen", real_urlopen)  # file:// opens no socket
     key_file.write_text(json.dumps({"mcp_url": "file:///fmz.invalid/mcp?access=FAKE-ACCESS", "secret_key": "FAKE-SECRET"}))
-    gate = fmz_gate.run_gate(_cfg(), panel, SELECTED, out_dir=tmp_path)  # urllib quotes the path and query it failed to open
+    gate = fmz_gate.run_gate(_cfg(), panel, SELECTED, window_start=START, window_end=END, out_dir=tmp_path)  # urllib quotes the path and query it failed to open
     assert gate["status"] == "failed" and gate["violations"] == ["RuntimeError: URLError on list_backtests"]
     assert not any(s in json.dumps(gate) for s in ("FAKE-SECRET", "FAKE-ACCESS", "fmz.invalid"))

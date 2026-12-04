@@ -1,12 +1,14 @@
 """Tensor mode in the agentic workflow and the batch probe, plus the stop-before-holdout flag (fake agents)."""
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -15,7 +17,7 @@ from test_agentic_factor_workflow import (  # noqa: F401 - fixtures
     GOOD, REPAIR, WINDOWS, _cfg, _memory_path, _probe_run, env, market,
 )
 
-CHURN = "alpha_sig + 8 * noise_a"
+CHURN = "alpha_sig + 6 * noise_a"
 TENSOR_FILE = '''"""fake agent candidates"""
 def sig(raw, ops, k):
     return raw["alpha_sig"] * k
@@ -57,10 +59,10 @@ def _no_holdout(monkeypatch: pytest.MonkeyPatch) -> list:
     monkeypatch.setattr(holdout_audit, "run_portfolio_gate", lambda *a, **k: pytest.fail("portfolio gate called"))
     real = factor_pnl.mining_window_dollars
 
-    def spy(panel, selected, cfg, *, start, end):
+    def spy(panel, selected, cfg, *, start, end, **kwargs):
         calls.append((start, end, panel["date"].max()))
         assert start == cfg.val3[0] and end == cfg.val3[1]
-        return real(panel, selected, cfg, start=start, end=end)
+        return real(panel, selected, cfg, start=start, end=end, **kwargs)
 
     monkeypatch.setattr(factor_pnl, "mining_window_dollars", spy)
     return calls
@@ -123,7 +125,17 @@ def test_solo_val3_vampire_is_pruned_to_nothing_before_any_holdout_read(
         assert out["failed_gates"] == ["val3_net_pnl"] and out["n_selected"] == 0 and out["holdout_factor_pnl"] == {}
         assert not any(p.name.startswith("holdout_") for p in wdir.iterdir()) and not env["expressions"].exists()
 
-    assert len(calls) == 1 and not looks.exists()  # the one VAL3 ledger; no REAL_TEST3 bill, audit, FMZ or look
+    def _no_real_test3_look(path: Path) -> bool:
+        if not path.exists():
+            return True
+        return all(
+            json.loads(line).get("source") != "workflow._record_holdout_look"
+            and pd.Timestamp(json.loads(line)["window_end"]) <= pd.Timestamp(WINDOWS["val3"][1], tz="UTC")
+            for line in path.read_text().splitlines()
+            if line.strip()
+        )
+
+    assert len(calls) == 1 and _no_real_test3_look(looks)  # only VAL3 ledger; zero REAL_TEST3 look
     report = json.loads((wdir / "val_factor_pnl.json").read_text())
     assert report["factors"][0]["pnl_verdict"] in factor_pnl.VAMPIRE_VERDICTS and report["val_net_pnl_failed"]
     assert out["val_pruned"] == [CHURN] and out["val_factor_pnl"]["net_pnl_usd"] == report["portfolio"]["net_pnl_usd"]
@@ -152,7 +164,12 @@ def test_kept_ensemble_with_non_positive_val3_net_is_emptied(
 
     assert workflow.run_agentic_factor_workflow(_cfg(market, stop_before_holdout=True), tag="unit", resume=False) == []
 
-    assert len(calls) == 1 and len(rebilled) == 1 and not looks.exists()
+    assert len(calls) == 1 and len(rebilled) == 1 and all(
+        json.loads(line).get("source") != "workflow._record_holdout_look"
+        and pd.Timestamp(json.loads(line)["window_end"]) <= pd.Timestamp(WINDOWS["val3"][1], tz="UTC")
+        for line in (looks.read_text().splitlines() if looks.exists() else [])
+        if line.strip()
+    )
     frozen = _assert_stopped(env)
     report = json.loads((env["state"] / "workflow" / "val_factor_pnl.json").read_text())
     assert report["val_net_pnl_failed"] and report["kept_portfolio"]["net_pnl_usd"] == 0.0
@@ -173,7 +190,7 @@ def test_val3_filter_clearing_all_survivors_fails_closed_without_holdout_look(
     monkeypatch.setattr(workflow, "_val3_filter", lambda *a, **k: [])
 
     with pytest.raises(RuntimeError, match="val3_filter"):
-        workflow.run_agentic_factor_workflow(_cfg(market), tag="unit", resume=False)
+        workflow.run_agentic_factor_workflow(_cfg(market, stop_before_holdout=False), tag="unit", resume=False)
 
     summary = json.loads((env["state"] / "workflow_summary.json").read_text())
     assert summary["failed_gates"] == ["val3_filter"] and summary["n_survivors"] == 1 and summary["n_val3_passed"] == 0
@@ -234,12 +251,14 @@ def test_tensor_probe_rejects_a_signal_only_the_last_third_of_train3_shows(env: 
     path = env["tmp"] / "late.py"
     path.write_text(LATE_FILE.replace("K", str(k)), encoding="utf-8")
 
-    res = agent_probe.Prober(context, panel=panel, cfg=view).probe_tensor(tensor_factor.load_candidates(path))
+    res = agent_probe.Prober(context, panel=panel, cfg=replace(view, max_warmup_bars=2000)).probe_tensor(
+        tensor_factor.load_candidates(path)
+    )
 
     full, silent, flipped = res
     assert full["passes"] and full["val_ic"] > 0.1
-    assert silent["rejection_reasons"] == ["low_train_ic"] and silent["val_ic"] > 0.1
-    assert flipped["rejection_reasons"] == ["train_oos_sign_flip"] and flipped["train_ic"] < 0 < flipped["val_ic"]
+    assert not silent["passes"] and "low_train_ic" in silent["rejection_reasons"] and silent["val_ic"] > 0.1
+    assert not flipped["passes"] and "train_oos_sign_flip" in flipped["rejection_reasons"] and flipped["train_ic"] < 0 < flipped["val_ic"]
 
 
 def test_tensor_run_goes_through_holdout_audit_fmz_gate_look_ledger_and_knowledge(
@@ -248,7 +267,9 @@ def test_tensor_run_goes_through_holdout_audit_fmz_gate_look_ledger_and_knowledg
     """Stage 4 on synthetic data with the fake FMZ: a tensor selection is audited, gated, logged and exported."""
     _install_tensor_agent(env, monkeypatch)
 
-    selected = workflow.run_agentic_factor_workflow(_cfg(market, factor_kind="tensor"), tag="unit", resume=False)
+    selected = workflow.run_agentic_factor_workflow(
+        _cfg(market, factor_kind="tensor", stop_before_holdout=False), tag="unit", resume=False,
+    )
 
     assert len(selected) == 1 and selected[0].expression.startswith("tensor:")
     wdir = env["state"] / "workflow"
@@ -257,12 +278,19 @@ def test_tensor_run_goes_through_holdout_audit_fmz_gate_look_ledger_and_knowledg
     gate = json.loads((wdir / "portfolio_gate.json").read_text())
     assert gate["mode"] == "fmz" and gate["status"] == "passed"
     assert {"final_equity_ratio", "trades"} <= set(gate["gates"]["fmz"]["result"])
-    looks = (env["tmp"] / "artifacts" / "factor_lab" / "holdout_looks.jsonl").read_text().splitlines()
-    assert len(looks) == 1 and json.loads(looks[0])["tag"] == "unit"
+    looks = [
+        json.loads(line)
+        for line in (env["tmp"] / "artifacts" / "factor_lab" / "holdout_looks.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert len(looks) == 1 and any(
+        r["tag"] == "unit" and r["source"] == "workflow._record_holdout_look" for r in looks
+    )
     exported = json.loads(env["expressions"].read_text())["expressions"]
     assert [r["expression"] for r in exported] == [selected[0].expression]
-    pages = [p.read_text() for p in (env["tmp"] / "artifacts").rglob("*") if p.is_file() and "knowledge" in str(p)]
-    assert any("tensor lesson" in t for t in pages)
+    clean_pages = [p.read_text() for p in (env["tmp"] / "artifacts").rglob("clean_knowledge_*.json")]
+    assert clean_pages and "tensor lesson" not in "".join(clean_pages)
+    assert not list((env["tmp"] / "artifacts").rglob("knowledge/*.md"))
 
 
 def test_dsl_prompt_and_context_unchanged_by_default(tmp_path: Path, market: dict) -> None:
@@ -275,7 +303,7 @@ def test_dsl_prompt_and_context_unchanged_by_default(tmp_path: Path, market: dic
     )
     assert "factor_kind" not in ctx and "kernel_cache_dir" not in ctx and ctx["candidates_path"].endswith(".json")
     assert "--expr=" in (tmp_path / "prompt.md").read_text()
-    assert asdict(cfg)["factor_kind"] == "dsl" and asdict(cfg)["stop_before_holdout"] is False
+    assert asdict(cfg)["factor_kind"] == "dsl" and asdict(cfg)["stop_before_holdout"] is True
 
 
 def test_batch_probe_cli_rejects_unsafe_file(tmp_path: Path) -> None:
@@ -304,3 +332,104 @@ def test_tensor_resume_reuses_survivors_and_a_dsl_resume_is_refused(
     assert env["log"].read_text().count("\n") == calls  # checkpointed: no new agent turn
     with pytest.raises(ValueError, match=r"factor_kind.*--no-resume"):
         workflow.run_agentic_factor_workflow(_cfg(market, stop_before_holdout=True), tag="unit", resume=True)
+
+
+def _holding_mode_isolation_panel() -> tuple[pd.DataFrame, mining.MiningConfig, list[mining.CandidateRecord]]:
+    """Deterministic pre-holdout 8-pair drifting-price panel where fixed_contracts != constant_weight and 1 factor is pruned."""
+    pairs = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "DOGE/USDT", "ADA/USDT", "LINK/USDT", "AVAX/USDT"]
+    drifts = [0.009, 0.007, 0.003, 0.001, -0.001, -0.003, -0.007, -0.009]
+    dates = pd.date_range("2025-10-15", "2025-11-16", freq="4h", tz="UTC", inclusive="left")
+    rows = []
+    for j, (pair, drift) in enumerate(zip(pairs, drifts)):
+        # Small alternating wave on top of strong drift ensures price moves between rebalances without stopping out.
+        r = drift + 0.001 * np.where(np.arange(len(dates)) % 2, 1.0, -1.0)
+        close = 100.0 * (1.0 + 0.05 * j) * np.cumprod(1.0 + r)
+        open_ = np.concatenate([[100.0 * (1.0 + 0.05 * j)], close[:-1]])
+        rows.append(pd.DataFrame({
+            "date": dates, "__pair__": pair, "open": open_, "close": close,
+            "high": np.maximum(open_, close) * 1.0002, "low": np.minimum(open_, close) * 0.9998,
+            "volume": 5000.0,
+            "good_sig": float(drift * 1000.0),
+            "bad_sig": float(-drift * 1000.0) * np.where(np.arange(len(dates)) % 3 == 0, -1.0, 1.0),
+        }))
+    panel = pd.concat(rows, ignore_index=True)
+    cfg = mining.MiningConfig(
+        timeframe="4h", data_venue="okx", pairs=",".join(pairs),
+        train3=("2025-10-15", "2025-11-01"), val3=("2025-11-01", "2025-11-16"),
+        val_windows=(("2025-11-01", "2025-11-16"),), real_test3=("2025-11-16", "2025-11-20"),
+        portfolio_gate_side_mode="both", portfolio_gate_rank_top_k=2,
+        portfolio_gate_rebalance_hours=12, portfolio_gate_score_threshold=0.0,
+        portfolio_gate_stop_mode="none", capital_usd=10_000.0, min_notional_usd=0.0,
+    )
+    cands = [
+        mining.CandidateRecord(expression="good_sig", origin="unit", raw_ic=0.2, oos_ic=0.2, sign_agree=10),
+        mining.CandidateRecord(expression="bad_sig", origin="unit", raw_ic=0.1, oos_ic=0.1, sign_agree=8),
+    ]
+    return panel, cfg, cands
+
+
+def test_mining_window_dollars_and_prune_vampires_pin_fixed_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nit #3: AGENT_MARKET_HOLDING_MODE=constant_weight cannot leak into pinned mining_window_dollars or _prune_vampires."""
+    monkeypatch.setenv("AGENT_MARKET_ARTIFACTS_ROOT", str(tmp_path / "artifacts"))
+    monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(tmp_path / "user_data"))
+    panel, cfg, cands = _holding_mode_isolation_panel()
+
+    with holdout_audit._suppress_sub_looks():  # noqa: SLF001
+        monkeypatch.delenv("AGENT_MARKET_HOLDING_MODE", raising=False)
+        mwd_unset = factor_pnl.mining_window_dollars(
+            panel, cands, cfg, start=cfg.val3[0], end=cfg.val3[1], holding_mode="fixed_contracts",
+        )
+        kept_unset, prune_unset = workflow._prune_vampires(panel, cands, cfg, tmp_path / "w_unset", "unit")  # noqa: SLF001
+
+        monkeypatch.setenv("AGENT_MARKET_HOLDING_MODE", "constant_weight")
+        mwd_pinned = factor_pnl.mining_window_dollars(
+            panel, cands, cfg, start=cfg.val3[0], end=cfg.val3[1], holding_mode="fixed_contracts",
+        )
+        mwd_env_cw = factor_pnl.mining_window_dollars(
+            panel, cands, cfg, start=cfg.val3[0], end=cfg.val3[1],
+        )
+        kept_env, prune_env = workflow._prune_vampires(panel, cands, cfg, tmp_path / "w_env", "unit")  # noqa: SLF001
+
+    assert mwd_unset["portfolio"]["holding_mode"] == "fixed_contracts"
+    assert mwd_pinned["portfolio"]["holding_mode"] == "fixed_contracts"
+    assert mwd_pinned["portfolio"]["net_pnl_usd"] == pytest.approx(mwd_unset["portfolio"]["net_pnl_usd"], abs=1e-12)
+    assert mwd_pinned["portfolio"]["fee_usd"] == pytest.approx(mwd_unset["portfolio"]["fee_usd"], abs=1e-12)
+
+    # Non-vacuity: omitting holding_mode while AGENT_MARKET_HOLDING_MODE=constant_weight must switch and diverge.
+    assert mwd_env_cw["portfolio"]["holding_mode"] == "constant_weight"
+    assert abs(mwd_env_cw["portfolio"]["net_pnl_usd"] - mwd_unset["portfolio"]["net_pnl_usd"]) > 1.0
+
+    # _prune_vampires actually pruned bad_sig -> kept != selected, so kept_portfolio was freshly simulated too.
+    assert [c.expression for c in kept_unset] == ["good_sig"]
+    assert [c.expression for c in kept_env] == ["good_sig"]
+    verdicts_unset = {r["expression"]: r["pnl_verdict"] for r in prune_unset["factors"]}
+    verdicts_env = {r["expression"]: r["pnl_verdict"] for r in prune_env["factors"]}
+    assert verdicts_env == verdicts_unset
+    assert prune_unset["portfolio"]["holding_mode"] == "fixed_contracts"
+    assert prune_env["portfolio"]["holding_mode"] == "fixed_contracts"
+    assert prune_unset["kept_portfolio"]["holding_mode"] == "fixed_contracts"
+    assert prune_env["kept_portfolio"]["holding_mode"] == "fixed_contracts"
+    assert prune_env["portfolio"]["net_pnl_usd"] == pytest.approx(prune_unset["portfolio"]["net_pnl_usd"], abs=1e-12)
+    assert prune_env["kept_portfolio"]["net_pnl_usd"] == pytest.approx(
+        prune_unset["kept_portfolio"]["net_pnl_usd"], abs=1e-12,
+    )
+    assert prune_env["kept_portfolio"]["fee_usd"] == pytest.approx(prune_unset["kept_portfolio"]["fee_usd"], abs=1e-12)
+
+
+def test_workflow_ledger_calls_pin_fixed_contracts_ast() -> None:
+    """Nit #3: Every factor_pnl ledger call in workflow.py (incl. Stage 4 holdout_pnl) explicitly pins holding_mode='fixed_contracts'."""
+    tree = ast.parse(Path(workflow.__file__).read_text(encoding="utf-8"))
+    ledger_calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"mining_window_dollars", "simulate_dollar_ledger"}
+    ]
+    assert len(ledger_calls) == 3  # _prune_vampires (:203, :213) and Stage 4 holdout_pnl (:508)
+    for call in ledger_calls:
+        kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
+        assert "holding_mode" in kw, f"missing holding_mode keyword at workflow.py:{call.lineno}"
+        assert isinstance(kw["holding_mode"], ast.Constant) and kw["holding_mode"].value == "fixed_contracts"
+

@@ -1,10 +1,11 @@
 """Cross-sectional rank portfolio engine with dynamic leverage controls."""
 from __future__ import annotations
 
+import bisect
 import json
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -14,7 +15,7 @@ from .timeframes import manifest_matches_profile, normalize_timeframe
 
 # Split-out modules; rank_portfolio re-exports every name they define.
 from .rank_portfolio_models import (  # noqa: F401
-    DEFAULT_TAG, RISK_PROFILE_AGGRESSIVE, ALLOWED_LEVERAGES, FUTURES_VENUES, RiskConfig,
+    DEFAULT_TAG, RISK_PROFILE_AGGRESSIVE, RISK_PROFILE_UNIFIED, ALLOWED_LEVERAGES, FUTURES_VENUES, RiskConfig,
     SelectionConfig, SelectedFactor, AccountRiskStatus, AccountRiskController, _safe_float,
     _normalize_pair, _parse_pair_list, snap_funding_timestamp,
 )
@@ -26,7 +27,8 @@ from .rank_portfolio_selection import (  # noqa: F401
 )
 from .rank_portfolio_signals import (  # noqa: F401
     _excluded_pair_set, _pair_file_token, _market_data_root, _market_data_path, load_feature_panel,
-    load_venue_ohlcv, _eval_expression_by_pair, _xs_z, compute_ensemble_scores, add_risk_columns,
+    load_venue_ohlcv, _eval_expression_by_pair, _xs_z, build_horizon_signal, compute_ensemble_scores,
+    compute_target_weights, required_sidecar_columns, add_risk_columns,
     stop_pct_from_atr, liquidation_distance, reduce_leverage_for_liq, choose_dynamic_leverage,
     _effective_top_k, _side_mode, _edge_mode, _regime_mode, _cross_sectional_rank_ic,
     add_causal_edge_columns, _enforce_exposure_caps, _optional_float, _regime_allows_entries,
@@ -184,7 +186,15 @@ def rank_export(
     load_start, warmup_report = _warmup_start_for_rank_signals(start, risk_cfg, [f.expression for f in selected])
     feature_panel = load_feature_panel(pairs=pairs, timeframe=tf, data_venue=feature_venue, start=load_start, end=end)
     venue_panel = load_venue_ohlcv(venue=venue, timeframe=tf, pairs=pairs, start=load_start, end=end)
-    scores, score_report = compute_ensemble_scores(feature_panel, selected)
+    is_unified = str(getattr(risk_cfg, "weighting", "legacy") or "legacy").strip().lower() != "legacy"
+    scores, score_report = compute_ensemble_scores(
+        feature_panel,
+        selected,
+        basis=risk_cfg.basis if is_unified else "raw",
+        horizon_mode=risk_cfg.horizon_mode if is_unified else "single_4h",
+        strict_failclosed=bool(getattr(risk_cfg, "strict_sidecar_failclosed", True)),
+        trading_start=start,
+    )
     if int(score_report.get("used_factor_count", 0) or 0) <= 0:
         raise ValueError(f"rank ensemble could not evaluate any selected factors: {score_report.get('errors', [])[:5]}")
     signals, signal_report = build_rank_signals(scores, venue_panel, risk_cfg, trading_start=start)
@@ -256,12 +266,46 @@ def _hold_spans(df: pd.DataFrame) -> Tuple[pd.Series, pd.Series]:
     return dates.shift(-1), dates.shift(-2)
 
 
-def _settlements(start: Any, end: Any) -> List[pd.Timestamp]:
-    """Funding instants (00:00 / 08:00 / 16:00 UTC) in [start, end): the ones a position held over that span pays,
-    so a settlement on a bar boundary falls to the position opened at it."""
+def _funding_times_by_pair(
+    funding_panel: Optional[Mapping[Tuple[str, pd.Timestamp], float]],
+) -> Dict[str, List[pd.Timestamp]]:
+    """Index sorted UTC settlement instants present in ``funding_panel`` per normalized pair."""
+    by_pair: Dict[str, set[pd.Timestamp]] = {}
+    if not funding_panel:
+        return {}
+    for pair_key, raw_ts in funding_panel.keys():
+        norm = str(pair_key).upper().replace(" ", "")
+        ts = pd.Timestamp(raw_ts)
+        ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+        by_pair.setdefault(norm, set()).add(ts)
+    return {norm: sorted(ts_set) for norm, ts_set in by_pair.items()}
+
+
+def _settlements(
+    start: Any,
+    end: Any,
+    extra_instants: Optional[Sequence[pd.Timestamp]] = None,
+) -> List[pd.Timestamp]:
+    """Funding instants in [start, end): always includes 8h UTC boundaries (00/08/16), plus any pair-specific
+    instants present in ``extra_instants`` (e.g. 04/12/20 UTC for 4h-settled OKX perpetuals)."""
     if pd.isna(start) or pd.isna(end):
         return []
-    return [t for t in pd.date_range(start.ceil("8h"), end, freq="8h") if t < end]
+    s = pd.Timestamp(start)
+    e = pd.Timestamp(end)
+    s = s.tz_localize("UTC") if s.tzinfo is None else s.tz_convert("UTC")
+    e = e.tz_localize("UTC") if e.tzinfo is None else e.tz_convert("UTC")
+    if e <= s:
+        return []
+    base = [t for t in pd.date_range(s.ceil("8h"), e, freq="8h") if t < e]
+    if not extra_instants:
+        return base
+    lo = bisect.bisect_left(extra_instants, s)
+    hi = bisect.bisect_left(extra_instants, e)
+    if lo >= hi:
+        return base
+    insts = set(base)
+    insts.update(extra_instants[lo:hi])
+    return sorted(insts)
 
 
 def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, Any]:
@@ -282,9 +326,10 @@ def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, A
     df = pd.concat(pieces, ignore_index=True)
     df["hold_start"], df["hold_end"] = _hold_spans(df)
 
-    # Load funding rates (8h cadence). Missing pairs fall back to DEFAULT_FUNDING_8H.
+    # Load funding rates (8h cadence + any 4h settlement timestamps present). Missing pairs fall back to DEFAULT_FUNDING_8H.
     unique_pairs = list(df["pair"].unique())
     funding_panel = _load_funding_panel(unique_pairs)
+    pair_funding_times = _funding_times_by_pair(funding_panel)
     total_funding_paid: float = 0.0
 
     controller = AccountRiskController(cfg)
@@ -366,7 +411,7 @@ def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, A
             if abs(w) < 1e-9:
                 continue
             norm = pair.upper().replace(" ", "")
-            for instant in _settlements(*prev_spans[pair]):  # a sub-8h bar has at most one, a 1d bar three
+            for instant in _settlements(*prev_spans[pair], pair_funding_times.get(norm)):  # 8h + any 4h pair instants
                 fr = funding_panel.get((norm, instant), DEFAULT_FUNDING_8H)
                 funding_adj = -w * fr
                 pnl += funding_adj
@@ -434,6 +479,33 @@ def run_research_backtest(signals: pd.DataFrame, cfg: RiskConfig) -> Dict[str, A
     }
 
 
+def _require_explicit_window(start: Any, end: Any, caller: str) -> Tuple[pd.Timestamp, pd.Timestamp]:
+    if start in (None, "") or end in (None, ""):
+        raise ValueError(f"{caller} requires explicit start and end timestamps (silent defaults are disabled)")
+    s_ts = _coerce_utc_timestamp(start)
+    e_ts = _coerce_utc_timestamp(end)
+    if s_ts is None or e_ts is None or e_ts <= s_ts:
+        raise ValueError(f"{caller} requires valid window start < end, got start={start!r}, end={end!r}")
+    return s_ts, e_ts
+
+
+def _candidate_expressions_for_audit(
+    tag: str,
+    *,
+    candidate_state: Optional[str | Path],
+    n: int,
+) -> List[str]:
+    if candidate_state is not None:
+        p = Path(candidate_state).expanduser()
+        if not p.exists():
+            return []
+    try:
+        candidates, _ = load_candidates(tag, candidate_state=candidate_state)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return []
+    return [str(getattr(c, "expression", c)) for c in candidates[: int(n)]]
+
+
 def rank_backtest(
     *,
     tag: str = DEFAULT_TAG,
@@ -449,8 +521,8 @@ def rank_backtest(
     single_pair_cap: Optional[float] = None,
     risk_profile: str = RISK_PROFILE_AGGRESSIVE,
     n: int = 50,
-    start: str = "2025-12-01",
-    end: str = "2026-04-12",
+    start: Optional[str] = None,
+    end: Optional[str] = None,
     side_mode: Optional[str] = None,
     min_abs_score_z: Optional[float] = None,
     hold_score_threshold: Optional[float] = None,
@@ -492,8 +564,29 @@ def rank_backtest(
     exclude_pairs: Optional[Sequence[str] | str] = None,
     candidate_state: Optional[str | Path] = None,
     recompute_corr: bool = True,
+    window_role: str = "window",
 ) -> Dict[str, Any]:
+    _require_explicit_window(start, end, "rank_backtest")
     tf = normalize_timeframe(timeframe)
+    from . import holdout_audit
+
+    if holdout_audit._should_record_look():  # noqa: SLF001
+        holdout_audit.record_window_look(
+            tag,
+            start,
+            end,
+            source="rank_portfolio.rank_backtest",
+            fingerprint_payload={
+                "venue": venue,
+                "timeframe": tf,
+                "n": int(n),
+                "risk_profile": risk_profile,
+                "candidate_state": str(candidate_state) if candidate_state else None,
+                "expressions": _candidate_expressions_for_audit(tag, candidate_state=candidate_state, n=n),
+            },
+            window_role=window_role,
+            top_level=True,
+        )
     export_summary = rank_export(
         tag=tag,
         n=n,
@@ -673,8 +766,8 @@ def rank_sweep(
     pairs: Optional[Sequence[str] | str] = None,
     risk_profile: str = RISK_PROFILE_AGGRESSIVE,
     n: int = 50,
-    start: str = "2025-12-01",
-    end: str = "2026-04-12",
+    start: Optional[str] = None,
+    end: Optional[str] = None,
     gross_caps: Sequence[float] = (1.0, 2.0, 3.0),
     top_ks: Sequence[int] = (1, 2, 3),
     side_modes: Sequence[str] = ("short",),
@@ -717,8 +810,29 @@ def rank_sweep(
     exclude_pairs: Optional[Sequence[str] | str] = None,
     candidate_state: Optional[str | Path] = None,
     recompute_corr: bool = True,
+    window_role: str = "window",
 ) -> Dict[str, Any]:
+    _require_explicit_window(start, end, "rank_sweep")
     tf = normalize_timeframe(timeframe)
+    from . import holdout_audit
+
+    if holdout_audit._should_record_look():  # noqa: SLF001
+        holdout_audit.record_window_look(
+            tag,
+            start,
+            end,
+            source="rank_portfolio.rank_sweep",
+            fingerprint_payload={
+                "venue": venue,
+                "timeframe": tf,
+                "n": int(n),
+                "risk_profile": risk_profile,
+                "candidate_state": str(candidate_state) if candidate_state else None,
+                "expressions": _candidate_expressions_for_audit(tag, candidate_state=candidate_state, n=n),
+            },
+            window_role=window_role,
+            top_level=True,
+        )
     feature_venue = str(data_venue or "auto").strip().lower()
     if feature_venue == "auto":
         venue_s = str(venue or "okx").strip().lower()
@@ -766,7 +880,12 @@ def rank_sweep(
     feature_panel = load_feature_panel(pairs=pairs, timeframe=tf, data_venue=feature_venue, start=load_start, end=end)
     warmup_report = panel_warmup_report(warmup_report, load_start, feature_panel["date"])
     venue_panel = load_venue_ohlcv(venue=venue, timeframe=tf, pairs=pairs, start=load_start, end=end)
-    scores, score_report = compute_ensemble_scores(feature_panel, selected)
+    scores, score_report = compute_ensemble_scores(
+        feature_panel,
+        selected,
+        strict_failclosed=bool(getattr(warmup_cfg, "strict_sidecar_failclosed", True)),
+        trading_start=start,
+    )
     if int(score_report.get("used_factor_count", 0) or 0) <= 0:
         raise ValueError(f"rank ensemble could not evaluate any selected factors: {score_report.get('errors', [])[:5]}")
 

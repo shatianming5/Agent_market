@@ -1,12 +1,10 @@
-"""factor_lab CLI subparsers from rank-export through shadow-step/shadow-reconcile (rank portfolio, strategy loop, rank-sweep, rl, combo, deploy, hub, shadow)."""
+"""factor_lab CLI subparsers from rank-export through shadow-step/shadow-reconcile (rank portfolio, rank-sweep, deploy, hub, shadow)."""
 from __future__ import annotations
 
 import os
 
 from .commands_data import (
     cmd_deploy,
-    cmd_rl,
-    cmd_combo,
     cmd_hub,
 )
 from .commands_mining import (
@@ -14,12 +12,6 @@ from .commands_mining import (
     cmd_rank_backtest,
     cmd_rank_sweep,
     cmd_factor_pnl,
-)
-from .commands_strategy import (
-    cmd_strategy_loop,
-    cmd_strategy_loop_eval,
-    cmd_strategy_loop_replay,
-    cmd_strategy_loop_doctor,
 )
 from .commands_shadow import add_shadow_parsers
 from .common import FUTURES_VENUE_CHOICES, DATA_VENUE_CHOICES
@@ -126,8 +118,8 @@ def add_strategy_parsers(sub):
     rb.add_argument("--single-pair-cap", type=float, default=2.0)
     rb.add_argument("--risk-profile", default="aggressive", choices=["aggressive"])
     rb.add_argument("--n", type=int, default=50)
-    rb.add_argument("--start", default="2025-12-01")
-    rb.add_argument("--end", default="2026-04-12")
+    rb.add_argument("--start", required=True, help="explicit evaluation start date YYYY-MM-DD")
+    rb.add_argument("--end", required=True, help="explicit evaluation end date YYYY-MM-DD")
     rb.add_argument("--side-mode", default="short", choices=["both", "long", "short"])
     rb.add_argument("--score-threshold", type=float, default=1.5,
                     help="minimum abs(rp_score_z) required for new entries")
@@ -213,8 +205,13 @@ def add_strategy_parsers(sub):
                     help="pair universe: default, auto/all, or comma-separated pairs; default inherits mining tag config")
     fp.add_argument("--n", type=int, default=30, help="first N factors of the file, in file order (no selection gates)")
     fp.add_argument("--risk-profile", default="aggressive", choices=["aggressive"])
-    fp.add_argument("--start", default="2025-12-01")
-    fp.add_argument("--end", default="2026-04-12")
+    fp.add_argument("--start", required=True, help="explicit evaluation start date YYYY-MM-DD")
+    fp.add_argument("--end", required=True, help="explicit evaluation end date YYYY-MM-DD")
+    fp.add_argument("--basis", default="lean_k2", choices=["lean_k2", "lean_k1", "lean_k3", "raw", "k0", "n8"])
+    fp.add_argument("--weighting", default="top_k_2", choices=["top_k_2", "full_universe", "legacy"])
+    fp.add_argument("--ewma-lambda", type=float, default=0.0)
+    fp.add_argument("--horizon-mode", default="mh_decay_roll_4h_12h_24h",
+                    choices=["mh_decay_roll_4h_12h_24h", "single_4h"])
     fp.add_argument("--top-k", type=int, default=None)
     fp.add_argument("--gross-cap", type=float, default=None)
     fp.add_argument("--net-cap", type=float, default=None)
@@ -232,126 +229,6 @@ def add_strategy_parsers(sub):
     fp.add_argument("--out-dir", default=None, help="default artifacts/factor_lab/factor_pnl/<tag>")
     fp.set_defaults(func=cmd_factor_pnl)
 
-    sl = sub.add_parser("strategy-loop", help="agentic rank/factor strategy loop with checkpoint/resume")
-    sl.add_argument("--tag", default="gpt54_purealpha_v2_full1000_fix1")
-    sl.add_argument("--venue", default="okx", choices=FUTURES_VENUE_CHOICES)
-    sl.add_argument("--timeframe", default="1h", choices=["1m", "5m", "15m", "1h", "4h"])
-    sl.add_argument("--lane", default="auto", choices=["auto", "1h", "4h", "15m_intraday", "5m_micro", "1m_micro"])
-    sl.add_argument("--data-venue", default="auto", choices=DATA_VENUE_CHOICES)
-    sl.add_argument("--agent", default="hermes", choices=["hermes", "openai", "opencode"],
-                    help="candidate-generation agent; openai uses direct OpenAI-compatible chat, OpenCode is legacy")
-    sl.add_argument("--model", default=(os.environ.get("HERMES_MODEL") or os.environ.get("LLM_MODEL") or os.environ.get("OPENAI_MODEL") or os.environ.get("OPENCODE_MODEL") or ""))
-    sl.add_argument("--risk-profile", default="aggressive", choices=["aggressive"])
-    sl.add_argument("--max-iterations", type=int, default=30)
-    sl.add_argument("--timerange", default="20251201-20260412",
-                    help="holdout window as YYYYMMDD-YYYYMMDD")
-    sl.add_argument("--run-id", default=None, help="existing run id for --resume, or explicit id for a new run")
-    sl.add_argument("--resume", action="store_true", help="resume from checkpoint.json without repeating completed phases")
-    sl.add_argument("--n", type=int, default=50, help="factor count for rank-profile candidates")
-    sl.add_argument("--max-turns", type=int, default=30)
-    sl.add_argument("--stale-timeout", type=float, default=180.0)
-    sl.add_argument("--max-retries", type=int, default=2)
-    sl.add_argument("--candidate-type", default="rank_profile",
-                    choices=["auto", "rank_profile", "freqtrade_strategy"],
-                    help="force the agent to generate rank params or a Freqtrade strategy")
-    sl.add_argument("--opencode-mode", default="cli", choices=["server", "cli", "auto"],
-                    help="legacy OpenCode only: server uses runner_fsm OpenCode server; cli uses direct `opencode run`; auto falls back to cli")
-    sl.add_argument("--hermes-provider", default=os.environ.get("HERMES_PROVIDER", ""),
-                    help="Hermes provider override, e.g. openai-codex/openrouter/nous; default lets Hermes auto-select")
-    sl.add_argument("--hermes-toolsets", default=os.environ.get("HERMES_TOOLSETS", "terminal,file"),
-                    help="comma-separated Hermes toolsets for candidate generation")
-    sl.add_argument("--hermes-reasoning-effort", default=os.environ.get("HERMES_REASONING_EFFORT", ""),
-                    choices=["", "none", "minimal", "low", "medium", "high", "xhigh"],
-                    help="Hermes agent.reasoning_effort override for compatible models")
-    sl.add_argument("--hermes-yolo", action="store_true",
-                    help="pass --yolo to Hermes for fully non-interactive tool execution")
-    sl.add_argument("--candidate-state", default=None,
-                    help="freeze factor candidates to a specific mining state JSON instead of latest checkpoint")
-    sl.add_argument("--no-corr-recompute", action="store_true",
-                    help="skip rank-series recomputation; default inherits optimized_profile.json when available")
-    sl.add_argument("--baseline-profile", default=None,
-                    help="optimized_profile.json to use as the baseline/default rank profile")
-    sl.add_argument("--formal", action="store_true",
-                    help="private-fund-grade preset: two-stage eval, composite score, final promotion, triple holdout, at least Pareto verification")
-    sl.add_argument("--eval-mode", default="two_stage", choices=["research", "two_stage", "freqtrade"],
-                    help="research only, two-stage research->fixed Freqtrade validation, or force Freqtrade stage")
-    sl.add_argument("--score-mode", default="composite", choices=["research", "freqtrade", "composite"],
-                    help="promotion/leaderboard score source; composite uses research gates and Freqtrade ranking")
-    sl.add_argument("--promote-policy", default="immediate", choices=["immediate", "final", "none"],
-                    help="immediate writes global winners as they appear; final writes only the run-local best at completion")
-    sl.add_argument("--validation-protocol", default="single", choices=["single", "triple_holdout", "walkforward"],
-                    help="single preserves legacy behavior; triple_holdout separates search/validation/blind windows")
-    sl.add_argument("--search-timerange", default="20251201-20260228",
-                    help="triple_holdout search window as YYYYMMDD-YYYYMMDD")
-    sl.add_argument("--validation-timerange", default="20260301-20260331",
-                    help="triple_holdout validation leaderboard window as YYYYMMDD-YYYYMMDD")
-    sl.add_argument("--blind-timerange", default="20260401-20260412",
-                    help="triple_holdout final blind window as YYYYMMDD-YYYYMMDD")
-    sl.add_argument("--verify-policy", default="none", choices=["pareto", "best", "all", "none"],
-                    help="which candidates get lookahead/recursive verification; triple_holdout promotion requires passed gates")
-    sl.add_argument("--pareto-size-per-axis", type=int, default=3,
-                    help="number of deduped candidates retained per Pareto axis")
-    sl.add_argument("--benchmark-suite", default="",
-                    help="existing frozen benchmark manifest/directory; required for formal promotion")
-    sl.add_argument("--no-promote", action="store_true",
-                    help="score candidates but do not write optimized_profile.json or strategy files")
-    sl.set_defaults(func=cmd_strategy_loop)
-
-    sle = sub.add_parser("strategy-loop-eval", help="validate/backtest/score one strategy-loop candidate")
-    sle.add_argument("--candidate", required=True, help="path to candidate.json")
-    sle.add_argument("--tag", default="gpt54_purealpha_v2_full1000_fix1")
-    sle.add_argument("--venue", default="okx", choices=FUTURES_VENUE_CHOICES)
-    sle.add_argument("--timeframe", default="1h", choices=["1m", "5m", "15m", "1h", "4h"])
-    sle.add_argument("--lane", default="auto", choices=["auto", "1h", "4h", "15m_intraday", "5m_micro", "1m_micro"])
-    sle.add_argument("--data-venue", default="auto", choices=DATA_VENUE_CHOICES)
-    sle.add_argument("--risk-profile", default="aggressive", choices=["aggressive"])
-    sle.add_argument("--timerange", default="20251201-20260412",
-                     help="holdout window as YYYYMMDD-YYYYMMDD")
-    sle.add_argument("--n", type=int, default=50, help="factor count for rank-profile candidates")
-    sle.add_argument("--run-id", default=None)
-    sle.add_argument("--candidate-state", default=None,
-                     help="freeze factor candidates to a specific mining state JSON instead of latest checkpoint")
-    sle.add_argument("--no-corr-recompute", action="store_true",
-                     help="skip rank-series recomputation; default inherits optimized_profile.json when available")
-    sle.add_argument("--baseline-profile", default=None,
-                     help="optimized_profile.json to use as the baseline/default rank profile")
-    sle.add_argument("--eval-mode", default="research", choices=["research", "two_stage", "freqtrade"])
-    sle.add_argument("--score-mode", default="research", choices=["research", "freqtrade", "composite"])
-    sle.add_argument("--promote-policy", default="immediate", choices=["immediate", "final", "none"])
-    sle.add_argument("--validation-protocol", default="single", choices=["single", "triple_holdout", "walkforward"])
-    sle.add_argument("--search-timerange", default="20251201-20260228")
-    sle.add_argument("--validation-timerange", default="20260301-20260331")
-    sle.add_argument("--blind-timerange", default="20260401-20260412")
-    sle.add_argument("--verify-policy", default="none", choices=["pareto", "best", "all", "none"])
-    sle.add_argument("--pareto-size-per-axis", type=int, default=3)
-    sle.add_argument("--benchmark-suite", default="",
-                     help="existing frozen benchmark manifest/directory; required for formal promotion")
-    sle.add_argument("--promote", action="store_true",
-                     help="allow formal promotion if the candidate passes full holdout gates")
-    sle.set_defaults(func=cmd_strategy_loop_eval)
-
-    slr = sub.add_parser("strategy-loop-replay", help="replay optimized_profile.json research and fixed Freqtrade baselines")
-    slr.add_argument("--tag", default="gpt54_purealpha_v2_full1000_fix1")
-    slr.add_argument("--venue", default="okx", choices=FUTURES_VENUE_CHOICES)
-    slr.add_argument("--risk-profile", default="aggressive", choices=["aggressive"])
-    slr.add_argument("--timerange", default="20251201-20260412",
-                     help="holdout window as YYYYMMDD-YYYYMMDD")
-    slr.add_argument("--baseline-profile", default=None,
-                     help="optimized_profile.json to replay; defaults to artifacts/rank_portfolio/<tag>/optimized_profile.json")
-    slr.add_argument("--skip-freqtrade", action="store_true",
-                     help="only replay the research rank_backtest stage")
-    slr.set_defaults(func=cmd_strategy_loop_replay)
-
-    sld = sub.add_parser("strategy-loop-doctor", help="audit a strategy-loop run for formal promotion readiness")
-    sld.add_argument("--run-id", required=True, help="factor_strategy_loop run id")
-    sld.add_argument("--no-strict-formal", action="store_true",
-                     help="do not require triple_holdout + verify_policy=pareto + promote_policy=final")
-    sld.add_argument("--no-write", action="store_true",
-                     help="do not write doctor_latest.json into the run directory")
-    sld.add_argument("--no-fail", action="store_true",
-                     help="always exit 0 even when the doctor finds blockers")
-    sld.set_defaults(func=cmd_strategy_loop_doctor)
-
     rs = sub.add_parser("rank-sweep", help="sweep rank-portfolio top-k and gross-cap settings")
     rs.add_argument("--tag", default="gpt54_purealpha_v2_full1000_fix1")
     rs.add_argument("--venue", default="okx", choices=FUTURES_VENUE_CHOICES)
@@ -362,8 +239,8 @@ def add_strategy_parsers(sub):
                     help="pair universe: default, auto/all, or comma-separated pairs; default inherits mining tag config")
     rs.add_argument("--risk-profile", default="aggressive", choices=["aggressive"])
     rs.add_argument("--n", type=int, default=50)
-    rs.add_argument("--start", default="2025-12-01")
-    rs.add_argument("--end", default="2026-04-12")
+    rs.add_argument("--start", required=True, help="explicit evaluation start date YYYY-MM-DD")
+    rs.add_argument("--end", required=True, help="explicit evaluation end date YYYY-MM-DD")
     rs.add_argument("--gross-caps", default="1,2,3")
     rs.add_argument("--top-ks", default="1,2,3")
     rs.add_argument("--side-modes", default="short")
@@ -428,60 +305,6 @@ def add_strategy_parsers(sub):
                     help="skip rank-series recomputation for fast diagnostics")
     rs.set_defaults(pair_edge_leverage=None)
     rs.set_defaults(func=cmd_rank_sweep)
-
-    # rl — PPO training + OOS rollout evaluation
-    r = sub.add_parser("rl", help="train PPO agent / rollout OOS evaluation")
-    r.add_argument("action", choices=["train", "eval", "bc-pretrain", "bc-eval"],
-                    help="train PPO / eval PPO / pretrain BC / eval BC policy")
-    r.add_argument("--tag", default="ppo_gfactors")
-    r.add_argument("--expressions", default="user_data/freqai_expressions.json",
-                    help="factor library to use as state features")
-    r.add_argument("--timeframe", default="1h", choices=["1m", "5m", "15m", "1h", "4h", "1d"])
-    r.add_argument("--timesteps", type=int, default=50_000,
-                    help="[train only] total PPO timesteps")
-    r.add_argument("--window-size", type=int, default=0,
-                    help=">0 appends OHLCV window (activates CNN feature extractor)")
-    r.add_argument("--timerange-start", default=None, help="[eval only] YYYY-MM-DD")
-    r.add_argument("--timerange-end", default=None, help="[eval only] YYYY-MM-DD")
-    r.add_argument("--reward-profile", default="default",
-                    choices=["default", "strict"],
-                    help="reward preset; strict raises fees, lowers hold penalty")
-    r.add_argument("--env-class", default="trading",
-                    choices=["trading", "target_position", "threshold", "trade"],
-                    help="trading=buy/sell/hold; target_position={-1,0,+1}; threshold=阈值选择; trade=trade-level 自动止盈止损")
-    r.add_argument("--algo-class", default="ppo", choices=["ppo", "recurrent_ppo"],
-                    help="recurrent_ppo = sb3-contrib RecurrentPPO with LSTM policy")
-    r.add_argument("--policy", default="MlpPolicy",
-                    help="MlpPolicy / MlpLstmPolicy (auto-set for recurrent_ppo)")
-    r.add_argument("--pairs", default=None,
-                    help="comma-separated pair restriction for curriculum (e.g. 'BTC/USDT')")
-    r.add_argument("--bc-epochs", type=int, default=5,
-                    help="[bc-pretrain] supervised CE epochs on teacher labels")
-    r.set_defaults(func=cmd_rl)
-
-    # combo — GA-based combinatorial discovery
-    cb = sub.add_parser("combo",
-                        help="GA搜索最优因子组合（Ridge-fit linear combo, walk-forward-lite IC fitness）")
-    cb.add_argument("--tag", default="combo_ga")
-    cb.add_argument("--combo-size", type=int, default=13,
-                    help="factors per combo (match g-factors-13)")
-    cb.add_argument("--pool-size", type=int, default=300,
-                    help="max candidate factors pulled from Hub")
-    cb.add_argument("--min-abs-ic", type=float, default=0.08,
-                    help="minimum |IC| to include a factor in the pool")
-    cb.add_argument("--population", type=int, default=30)
-    cb.add_argument("--generations", type=int, default=50)
-    cb.add_argument("--jaccard-gate", type=float, default=0.7,
-                    help="reject offspring that share >= this fraction of members with an existing combo")
-    cb.add_argument("--dedupe-gate", type=float, default=0.9,
-                    help="drop candidates whose |Spearman rank corr| vs a kept one >= gate (BTC ref)")
-    cb.add_argument("--timeframe", default="1h", choices=["1m", "5m", "15m", "1h", "4h", "1d"])
-    cb.add_argument("--include-snooped", action="store_true",
-                    help="legacy mode: include factors whose selection used OOS (snoop_level != clean)")
-    cb.add_argument("--seed", type=int, default=42)
-    cb.add_argument("--top-n", type=int, default=3,
-                    help="export this many top combos as freqai_expressions_<tag>_topN.json")
-    cb.set_defaults(func=cmd_combo)
 
     # deploy
     dp = sub.add_parser("deploy", help="manage factor library deployment")

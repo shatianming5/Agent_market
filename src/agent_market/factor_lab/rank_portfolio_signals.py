@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 from agent_market import paths as repo_paths
 from agent_market.freqai.features import apply_configured_features
-from . import tensor_factor
+from . import purification, tensor_factor
 from .paths import DEFAULT_PAIRS, FEATURE_FILE, KUCOIN_DIR, OKX_FUTURES_DIR, feather_for_pair, resolve_feature_file
 from .timeframes import bars_for_hours, normalize_timeframe, timeframe_minutes
 from .rank_portfolio_models import (
@@ -144,6 +144,118 @@ def _eval_expression_by_pair(panel: pd.DataFrame, expression: str) -> pd.Series:
     return tensor_factor.factor_values(panel, expression)  # DSL per pair or tensor (T, N), one evaluator
 
 
+def _row_median_2d(x: np.ndarray) -> np.ndarray:
+    """NaN-skipping median along axis=-1, keepdims."""
+    arr = np.where(np.isfinite(x), x, np.nan)
+    srt = np.sort(arr, axis=-1)
+    cnt = np.sum(~np.isnan(arr), axis=-1, keepdims=True)
+    lo = np.take_along_axis(srt, np.maximum((cnt - 1) // 2, 0), axis=-1)
+    hi = np.take_along_axis(srt, np.maximum(cnt // 2, 0), axis=-1)
+    return np.where(cnt > 0, (lo + hi) / 2.0, np.nan)
+
+
+def _mad_zscore_xs_2d(mat: np.ndarray) -> np.ndarray:
+    """Cross-sectional MAD-winsorized z-score matching Phase 2 (5*1.4826*MAD clip, ddof=0)."""
+    x = np.asarray(mat, dtype=np.float64)
+    x = np.where(np.isfinite(x), x, np.nan)
+    med = _row_median_2d(x)
+    mad = _row_median_2d(np.abs(x - med))
+    width = 5.0 * 1.4826 * mad
+    xc = np.where(mad > 1e-12, np.clip(x, med - width, med + width), x)
+    ok = np.isfinite(xc)
+    cnt = np.maximum(ok.sum(axis=-1, keepdims=True), 1)
+    xc0 = np.where(ok, xc, 0.0)
+    mu = xc0.sum(axis=-1, keepdims=True) / cnt
+    diff = np.where(ok, xc - mu, 0.0)
+    sd = np.sqrt((diff * diff).sum(axis=-1, keepdims=True) / cnt)
+    z = np.where(sd > 1e-12, diff / (sd + 1e-9), 0.0)
+    return np.where(np.isfinite(x), z, np.nan)
+
+
+def _xs_z_2d(mat: np.ndarray) -> np.ndarray:
+    """Cross-sectional z-score without .fillna(0.0) masking."""
+    x = np.asarray(mat, dtype=np.float64)
+    x = np.where(np.isfinite(x), x, np.nan)
+    ok = np.isfinite(x)
+    cnt = np.maximum(ok.sum(axis=-1, keepdims=True), 1)
+    x0 = np.where(ok, x, 0.0)
+    mu = x0.sum(axis=-1, keepdims=True) / cnt
+    diff = np.where(ok, x - mu, 0.0)
+    sd = np.sqrt((diff * diff).sum(axis=-1, keepdims=True) / cnt)
+    z = np.where(ok, diff / (sd + 1e-9), 0.0)
+    return np.where(np.isfinite(x), z, np.nan)
+
+
+def _causal_roll_mean_2d(mat: np.ndarray, window: int) -> np.ndarray:
+    """Causal trailing mean along axis=0 over `window` bars (NaN-aware, min_periods=1 if any finite)."""
+    if window <= 1:
+        return np.array(mat, dtype=np.float64, copy=True)
+    t_cnt, n_cnt = mat.shape
+    out = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+    for t in range(t_cnt):
+        s = max(0, t - window + 1)
+        sl = mat[s : t + 1]
+        ok = np.isfinite(sl)
+        cnt = ok.sum(axis=0)
+        val = np.sum(np.where(ok, sl, 0.0), axis=0)
+        out[t] = np.where(cnt > 0, val / np.maximum(cnt, 1), np.nan)
+    return out
+
+
+def _causal_bucket_resample_2d(mat: np.ndarray, bucket_bars: int) -> np.ndarray:
+    """Causal upward resample: aggregate closed bucket [k*B .. (k+1)*B - 1], emit ONLY at/after close, ffill."""
+    if bucket_bars <= 1:
+        return np.array(mat, dtype=np.float64, copy=True)
+    rolled = _causal_roll_mean_2d(mat, bucket_bars)
+    t_cnt, n_cnt = mat.shape
+    out = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+    last_val = np.full(n_cnt, np.nan, dtype=np.float64)
+    for t in range(t_cnt):
+        if (t + 1) % bucket_bars == 0:
+            last_val = rolled[t].copy()
+        out[t] = np.where(np.isfinite(mat[t]), last_val, np.nan)
+    return out
+
+
+def build_horizon_signal(mat_base: np.ndarray, horizon_mode: str = "mh_decay_roll_4h_12h_24h") -> np.ndarray:
+    """Construct causal single- or multi-horizon signal from basis-projected matrix (T, N)."""
+    mode = str(horizon_mode or "single_4h").strip().lower()
+    arr = np.asarray(mat_base, dtype=np.float64)
+    if mode in {"single_4h", "single"}:
+        return arr
+    z4 = _mad_zscore_xs_2d(arr)
+    if mode in {"mh_equal_roll_4h_12h_24h", "mh_decay_roll_4h_12h_24h"}:
+        z12 = _mad_zscore_xs_2d(_causal_roll_mean_2d(z4, 3))
+        z24 = _mad_zscore_xs_2d(_causal_roll_mean_2d(z4, 6))
+        weights = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0) if "equal" in mode else (0.50, 0.30, 0.20)
+    elif mode in {"mh_equal_bucket_4h_12h_24h", "mh_decay_bucket_4h_12h_24h"}:
+        z12 = _mad_zscore_xs_2d(_causal_bucket_resample_2d(z4, 3))
+        z24 = _mad_zscore_xs_2d(_causal_bucket_resample_2d(z4, 6))
+        weights = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0) if "equal" in mode else (0.50, 0.30, 0.20)
+    else:
+        raise ValueError(f"unsupported horizon_mode={horizon_mode!r}")
+
+    valid = np.isfinite(z4) & np.isfinite(z12) & np.isfinite(z24)
+    blend = weights[0] * np.nan_to_num(z4) + weights[1] * np.nan_to_num(z12) + weights[2] * np.nan_to_num(z24)
+    return np.where(valid, blend, np.nan)
+
+
+_FUND_SIDECAR_COLS = frozenset({
+    "funding_rate", "funding_rate_8h_equiv", "funding_rate_4h_cashflow",
+    "funding_abs_ma24", "funding_cumsum_72", "funding_shift_8h", "funding_z_200",
+})
+
+
+def required_sidecar_columns(expression: str) -> set[str]:
+    """Sidecar feature columns referenced by an expression (for U3=(B) fail-closed checks)."""
+    cols = _expression_columns(expression)
+    return {
+        c for c in cols
+        if c in _FUND_SIDECAR_COLS
+        or c.startswith(("funding_", "cg_", "cg4h_", "lsr_"))
+    }
+
+
 def _xs_z(values: pd.Series, dates: pd.Series) -> pd.Series:
     s = pd.Series(values, index=values.index, dtype="float64").replace([np.inf, -np.inf], np.nan)
     date_key = pd.Series(pd.to_datetime(pd.Series(dates).to_numpy(), utc=True), index=s.index)
@@ -151,36 +263,162 @@ def _xs_z(values: pd.Series, dates: pd.Series) -> pd.Series:
     sq_mean = s.pow(2).groupby(date_key, sort=False).transform("mean")
     std = np.sqrt((sq_mean - mean.pow(2)).clip(lower=0.0))
     z = (s - mean) / (std + 1e-9)
-    return z.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    return z.replace([np.inf, -np.inf], np.nan)
 
 
 def compute_ensemble_scores(
     feature_panel: pd.DataFrame,
     selected_factors: Sequence[SelectedFactor | Dict[str, Any]],
+    *,
+    basis: str = "raw",
+    horizon_mode: str = "single_4h",
+    strict_failclosed: bool = False,
+    tradable_mask: Optional[np.ndarray] = None,
+    trading_start: Optional[Any] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     panel = feature_panel.copy()
     if "__pair__" not in panel.columns:
         raise ValueError("feature_panel must include __pair__")
     panel["date"] = pd.to_datetime(panel["date"], utc=True)
-    score = pd.Series(0.0, index=panel.index, dtype="float64")
-    errors: List[Dict[str, str]] = []
-    used = 0
     factors = [
         f if isinstance(f, SelectedFactor) else SelectedFactor(**{k: f[k] for k in SelectedFactor.__dataclass_fields__ if k in f})
         for f in selected_factors
     ]
+    basis_norm = str(basis or "raw").strip().lower()
+    horizon_norm = str(horizon_mode or "single_4h").strip().lower()
+
+    dates = np.sort(panel["date"].unique())
+    pairs = sorted(panel["__pair__"].astype(str).unique())
+    t_cnt, n_cnt = len(dates), len(pairs)
+    t_codes = np.searchsorted(dates, panel["date"].to_numpy())
+    p_codes = np.searchsorted(np.asarray(pairs, dtype=object), panel["__pair__"].astype(str).to_numpy())
+
+    if tradable_mask is not None:
+        active_2d = np.asarray(tradable_mask, dtype=bool)
+    elif {"close", "volume"}.issubset(panel.columns):
+        close_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+        vol_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+        close_2d[t_codes, p_codes] = pd.to_numeric(panel["close"], errors="coerce").to_numpy(dtype=np.float64)
+        vol_2d[t_codes, p_codes] = pd.to_numeric(panel["volume"], errors="coerce").to_numpy(dtype=np.float64)
+        active_2d = np.isfinite(close_2d) & (close_2d > 0.0) & np.isfinite(vol_2d) & (vol_2d > 0.0)
+    elif "close" in panel.columns:
+        close_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+        close_2d[t_codes, p_codes] = pd.to_numeric(panel["close"], errors="coerce").to_numpy(dtype=np.float64)
+        active_2d = np.isfinite(close_2d) & (close_2d > 0.0)
+    else:
+        active_2d = np.ones((t_cnt, n_cnt), dtype=bool)
+
+    exposures_3d: Optional[np.ndarray] = None
+    if basis_norm in {"lean_k2", "lean_k3"} and "close" in panel.columns:
+        close_exp = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+        close_exp[t_codes, p_codes] = pd.to_numeric(panel["close"], errors="coerce").to_numpy(dtype=np.float64)
+        rv_72_2d: Optional[np.ndarray] = None
+        if "rv_72" in panel.columns:
+            rv_72_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+            rv_72_2d[t_codes, p_codes] = pd.to_numeric(panel["rv_72"], errors="coerce").to_numpy(dtype=np.float64)
+        try:
+            exposures_3d, _ = purification.build_lean_exposures(
+                close_exp,
+                pairs,
+                rv_72=rv_72_2d,
+                active_mask=active_2d,
+            )
+        except Exception:
+            exposures_3d = None
+
+    req_sidecars: set[str] = set()
+    for f in factors:
+        req_sidecars |= required_sidecar_columns(f.expression)
+
+    trading_start_ts = _coerce_utc_timestamp(trading_start)
+    dates_idx = pd.DatetimeIndex(pd.to_datetime(dates, utc=True))
+    eval_mask = (
+        np.asarray(dates_idx >= trading_start_ts, dtype=bool)
+        if trading_start_ts is not None
+        else np.ones(t_cnt, dtype=bool)
+    )
+
+    halt_bars = np.zeros(t_cnt, dtype=bool)
+    failclosed_reasons: List[str] = []
+    if strict_failclosed and req_sidecars:
+        missing_cols = sorted(c for c in req_sidecars if c not in panel.columns)
+        if missing_cols:
+            halt_bars |= eval_mask
+            failclosed_reasons.append(f"missing_required_sidecars:{','.join(missing_cols[:8])}")
+        else:
+            for col in sorted(req_sidecars):
+                col_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+                col_2d[t_codes, p_codes] = pd.to_numeric(panel[col], errors="coerce").to_numpy(dtype=np.float64)
+                bad_bar = np.any(active_2d & eval_mask[:, None] & (~np.isfinite(col_2d)), axis=1)
+                if np.any(bad_bar):
+                    halt_bars |= bad_bar
+                    failclosed_reasons.append(f"stale_or_nan_sidecar:{col}")
+
+    errors: List[Dict[str, str]] = []
+    used = 0
+    z_grids: List[Tuple[float, np.ndarray]] = []
+    total_w = sum(max(0.0, float(f.weight)) for f in factors)
+    use_mad = basis_norm not in {"raw", "k0", "off", "none"} or horizon_norm not in {"single_4h", "single"}
+
     for factor in factors:
+        w = float(factor.weight) / total_w if total_w > 0 else (1.0 / max(1, len(factors)))
         try:
             raw = _eval_expression_by_pair(panel, factor.expression)
-            directed = raw * float(factor.direction)
-            score = score + _xs_z(directed, panel["date"]) * float(factor.weight)
+            directed = pd.to_numeric(raw, errors="coerce").to_numpy(dtype=np.float64) * float(factor.direction)
+            mat = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+            mat[t_codes, p_codes] = directed
+            mat = np.where(active_2d & np.isfinite(mat), mat, np.nan)
+            if basis_norm not in {"raw", "k0", "off", "none"}:
+                mat = purification.neutralize_xs(
+                    mat,
+                    exposures_3d=exposures_3d,
+                    basis=basis_norm,
+                    active_mask=active_2d,
+                )
+            if horizon_norm not in {"single_4h", "single"}:
+                mat = build_horizon_signal(mat, horizon_norm)
+            z_mat = _mad_zscore_xs_2d(mat) if use_mad else _xs_z_2d(mat)
+            z_grids.append((w, z_mat))
             used += 1
         except Exception as exc:  # noqa: BLE001
             errors.append({"name": factor.name, "expression": factor.expression, "error": str(exc)[:240]})
+            if strict_failclosed:
+                halt_bars[:] = True
+                failclosed_reasons.append(f"factor_eval_error:{factor.name}")
+
+    # Block partial-factor renormalization: a cell is valid only when ALL factors are finite.
+    if used == len(factors) and z_grids:
+        combined_2d = np.zeros((t_cnt, n_cnt), dtype=np.float64)
+        all_finite = np.ones((t_cnt, n_cnt), dtype=bool)
+        for w, z_mat in z_grids:
+            all_finite &= np.isfinite(z_mat)
+            combined_2d += w * np.where(np.isfinite(z_mat), z_mat, 0.0)
+        combined_2d = np.where(all_finite & active_2d, combined_2d, np.nan)
+        score_z_2d = _mad_zscore_xs_2d(combined_2d) if use_mad else _xs_z_2d(combined_2d)
+    else:
+        combined_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+        score_z_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+        if factors and strict_failclosed:
+            halt_bars[:] = True
+
     out = panel[["date", "__pair__"]].copy()
-    out["rp_score"] = score.replace([np.inf, -np.inf], np.nan)
-    out["rp_score_z"] = _xs_z(out["rp_score"], out["date"])
-    return out, {"factor_count": len(factors), "used_factor_count": used, "errors": errors[:100]}
+    out["rp_score"] = combined_2d[t_codes, p_codes]
+    out["rp_score_z"] = score_z_2d[t_codes, p_codes]
+    out["rp_failclosed_halt"] = halt_bars[t_codes]
+    out.attrs["rp_purified"] = basis_norm not in {"raw", "k0", "off", "none"}
+    out.attrs["rp_horizon_applied"] = horizon_norm not in {"single_4h", "single"}
+    return out, {
+        "factor_count": len(factors),
+        "used_factor_count": used,
+        "errors": errors[:100],
+        "basis": basis_norm,
+        "horizon_mode": horizon_norm,
+        "strict_failclosed": bool(strict_failclosed),
+        "required_sidecar_columns": sorted(req_sidecars),
+        "failclosed_halt": bool(np.any(halt_bars)),
+        "failclosed_halted_bars": int(np.sum(halt_bars)),
+        "failclosed_reasons": sorted(set(failclosed_reasons)),
+    }
 
 
 def add_risk_columns(venue_panel: pd.DataFrame, *, timeframe: str = "1h") -> pd.DataFrame:
@@ -317,11 +555,313 @@ def choose_dynamic_leverage(
     )
 
 
-def _effective_top_k(valid_count: int, cfg: RiskConfig) -> int:
+def _effective_top_k(
+    valid_count: int,
+    cfg: Optional[RiskConfig] = None,
+    *,
+    top_k: int = 2,
+    min_pairs: int = 8,
+    low_k: int = 2,
+) -> int:
     if valid_count < 4:
         return 0
-    k = int(cfg.top_k) if valid_count >= int(cfg.min_pairs_for_top_k) else int(cfg.low_pair_top_k)
+    if cfg is not None:
+        k_hi = int(cfg.top_k)
+        min_p = int(cfg.min_pairs_for_top_k)
+        k_lo = int(cfg.low_pair_top_k)
+    else:
+        k_hi = int(top_k)
+        min_p = int(min_pairs)
+        k_lo = int(low_k)
+    k = k_hi if valid_count >= min_p else k_lo
     return max(1, min(k, valid_count // 2))
+
+
+def _xs_rank_weights_2d(score_2d: np.ndarray) -> np.ndarray:
+    t_cnt, n_cnt = score_2d.shape
+    out = np.zeros((t_cnt, n_cnt), dtype=np.float64)
+    for t in range(t_cnt):
+        row = score_2d[t]
+        valid = np.flatnonzero(np.isfinite(row))
+        n_val = len(valid)
+        if n_val < 4:
+            continue
+        vals = row[valid]
+        if np.all(vals == vals[0]):
+            continue
+        ranks = pd.Series(vals).rank(method="average").to_numpy(dtype=np.float64)
+        pct = ranks / float(n_val)
+        centered = pct - float(np.mean(pct))
+        gross = float(np.sum(np.abs(centered)))
+        if gross > 1e-12:
+            out[t, valid] = centered / gross
+    return out
+
+
+def _topk_effective_weights_2d(
+    score_2d: np.ndarray,
+    tradable_mask: np.ndarray,
+    *,
+    top_k: int,
+    min_pairs_for_top_k: int = 8,
+    low_pair_top_k: int = 2,
+) -> np.ndarray:
+    t_cnt, n_cnt = score_2d.shape
+    out = np.zeros((t_cnt, n_cnt), dtype=np.float64)
+    for t in range(t_cnt):
+        row = score_2d[t]
+        valid = np.flatnonzero(np.isfinite(row) & tradable_mask[t])
+        k_eff = _effective_top_k(
+            len(valid),
+            top_k=top_k,
+            min_pairs=min_pairs_for_top_k,
+            low_k=low_pair_top_k,
+        )
+        if k_eff <= 0:
+            continue
+        order = valid[np.argsort(row[valid], kind="stable")]
+        shorts, longs = order[:k_eff], order[-k_eff:]
+        if row[longs[0]] <= row[shorts[-1]]:
+            continue
+        out[t, longs] = 0.5 / k_eff
+        out[t, shorts] = -0.5 / k_eff
+    return out
+
+
+def _require_timeframe(cfg: Any) -> str:
+    raw_tf = getattr(cfg, "timeframe", None)
+    if raw_tf is None or not str(raw_tf).strip():
+        raise ValueError("timeframe must be a non-empty valid timeframe string")
+    return normalize_timeframe(str(raw_tf).strip())
+
+
+def _resolve_rebalance_anchor(rebalance_anchor: Optional[str], cfg: Optional[RiskConfig] = None) -> str:
+    raw = getattr(cfg, "rebalance_anchor", "utc_epoch") if rebalance_anchor is None else rebalance_anchor
+    anchor = str(raw or "").strip().lower()
+    if anchor not in {"utc_epoch", "window_start"}:
+        raise ValueError(f"rebalance_anchor must be 'utc_epoch' or 'window_start', got {raw!r}")
+    return anchor
+
+
+def _rebalance_bar_mask(
+    eval_vec: np.ndarray,
+    *,
+    reb_i: int,
+    dates: Optional[pd.DatetimeIndex | Sequence[Any]] = None,
+    bar_minutes: int = 240,
+    epoch_anchor: Any = None,
+) -> np.ndarray:
+    """Return boolean mask of bars where rebalance triggers.
+
+    When ``dates`` is provided, phase is anchored to ``epoch_anchor`` (or UTC
+    ``1970-01-01T00:00:00Z`` when None) so rolling windows stay phase-invariant.
+    When ``dates`` is None, preserves sequential 0-based ``step_i % reb_i == 0``.
+    """
+    eval_arr = np.asarray(eval_vec, dtype=bool)
+    reb_step = max(1, int(reb_i))
+    if dates is not None:
+        dates_idx = pd.DatetimeIndex(pd.to_datetime(dates, utc=True)).as_unit("ns")
+        if len(dates_idx) != len(eval_arr):
+            raise ValueError(f"dates length {len(dates_idx)} must match eval_vec length {len(eval_arr)}")
+        if int(bar_minutes) <= 0:
+            raise ValueError(f"bar_minutes must be > 0, got {bar_minutes!r}")
+        anchor_ts = _coerce_utc_timestamp(epoch_anchor)
+        if anchor_ts is None:
+            anchor_ts = pd.Timestamp("1970-01-01T00:00:00Z")
+        anchor_ns = int(anchor_ts.as_unit("ns").value)
+        step_ns = int(bar_minutes) * 60 * 1_000_000_000
+        bar_idx = (dates_idx.asi8 - anchor_ns) // step_ns
+        return eval_arr & ((bar_idx % reb_step) == 0)
+
+    out = np.zeros(len(eval_arr), dtype=bool)
+    step_i = 0
+    for t in range(len(eval_arr)):
+        if not bool(eval_arr[t]):
+            step_i = 0
+            continue
+        if step_i % reb_step == 0:
+            out[t] = True
+        step_i += 1
+    return out
+
+
+def compute_target_weights(
+    panel_scores: np.ndarray,
+    tradable_mask: np.ndarray,
+    *,
+    exposures: Optional[np.ndarray] = None,
+    basis: str = "lean_k2",
+    weighting: str = "top_k_2",
+    reb: int = 12,
+    lam: float = 0.0,
+    gross_cap: float = 1.0,
+    max_weight: Optional[float] = None,
+    horizon_mode: str = "mh_decay_roll_4h_12h_24h",
+    min_pairs_for_top_k: int = 8,
+    low_pair_top_k: int = 2,
+    halt_mask: Optional[np.ndarray] = None,
+    failclosed_policy: str = "hold_freeze",
+    active_eval_mask: Optional[np.ndarray] = None,
+    neutralize_scores: bool = True,
+    apply_horizon: bool = True,
+    ridge_alpha: float = 1e-3,
+    winsor_k: float = 5.0,
+    close_prices: Optional[np.ndarray] = None,
+    pairs: Optional[Sequence[str]] = None,
+    rv_72: Optional[np.ndarray] = None,
+    dates: Optional[pd.DatetimeIndex | Sequence[Any]] = None,
+    bar_minutes: int = 240,
+    epoch_anchor: Optional[Any] = None,
+    rebalance_anchor: Optional[str] = None,
+) -> np.ndarray:
+    """Single pure causal portfolio weight pipeline shared across research, FMZ gate, live, shadow, and Freqtrade."""
+    anchor = _resolve_rebalance_anchor(rebalance_anchor)
+    scores = np.asarray(panel_scores, dtype=np.float64)
+    mask = np.asarray(tradable_mask, dtype=bool)
+    if scores.ndim != 2 or mask.shape != scores.shape:
+        raise ValueError(f"panel_scores {scores.shape} and tradable_mask {mask.shape} must be matching 2D arrays")
+
+    t_cnt, n_cnt = scores.shape
+    scores = np.where(mask & np.isfinite(scores), scores, np.nan)
+
+    basis_norm = str(basis or "lean_k2").strip().lower()
+    if neutralize_scores and basis_norm not in {"raw", "k0", "off", "none"}:
+        exp_3d = exposures
+        if exp_3d is None and close_prices is not None and pairs is not None and basis_norm in {"lean_k2", "lean_k3"}:
+            exp_3d, _ = purification.build_lean_exposures(
+                close_prices,
+                pairs,
+                rv_72=rv_72,
+                active_mask=mask,
+            )
+        scores = purification.neutralize_xs(
+            scores,
+            exposures_3d=exp_3d,
+            basis=basis_norm,
+            ridge_alpha=float(ridge_alpha),
+            active_mask=mask,
+            winsor_k=float(winsor_k),
+        )
+
+    if apply_horizon:
+        scores = build_horizon_signal(scores, horizon_mode)
+
+    scores = np.where(mask & np.isfinite(scores), scores, np.nan)
+
+    w_mode = str(weighting or "top_k_2").strip().lower()
+    if w_mode in {"full_universe", "xs_rank"}:
+        w_raw = _xs_rank_weights_2d(scores)
+    elif w_mode == "top_k_2":
+        w_raw = _topk_effective_weights_2d(
+            scores, mask, top_k=2, min_pairs_for_top_k=min_pairs_for_top_k, low_pair_top_k=low_pair_top_k
+        )
+    elif w_mode == "top_k_5":
+        w_raw = _topk_effective_weights_2d(
+            scores, mask, top_k=5, min_pairs_for_top_k=min_pairs_for_top_k, low_pair_top_k=low_pair_top_k
+        )
+    elif w_mode.startswith("top_k_"):
+        try:
+            k_val = int(w_mode.split("top_k_", 1)[1])
+        except ValueError as exc:
+            raise ValueError(f"unsupported weighting={weighting!r}") from exc
+        if k_val < 1:
+            raise ValueError(f"top_k must be >= 1, got {weighting!r}")
+        w_raw = _topk_effective_weights_2d(
+            scores, mask, top_k=k_val, min_pairs_for_top_k=min_pairs_for_top_k, low_pair_top_k=low_pair_top_k
+        )
+    elif w_mode in {"top_k", "unified"}:
+        w_raw = _topk_effective_weights_2d(
+            scores, mask, top_k=2, min_pairs_for_top_k=min_pairs_for_top_k, low_pair_top_k=low_pair_top_k
+        )
+    else:
+        raise ValueError(f"unsupported weighting={weighting!r}")
+
+    policy = str(failclosed_policy or "hold_freeze").strip().lower()
+    if policy not in {"hold_freeze", "flatten_zero"}:
+        raise ValueError(f"unsupported failclosed_policy={failclosed_policy!r}")
+
+    halt_vec = np.asarray(halt_mask, dtype=bool) if halt_mask is not None else None
+    if halt_vec is not None and halt_vec.shape != (t_cnt,):
+        raise ValueError(f"halt_mask shape {halt_vec.shape} must match ({t_cnt},)")
+    eval_vec = np.asarray(active_eval_mask, dtype=bool) if active_eval_mask is not None else np.ones(t_cnt, dtype=bool)
+    if eval_vec.shape != (t_cnt,):
+        raise ValueError(f"active_eval_mask shape {eval_vec.shape} must match ({t_cnt},)")
+
+    reb_i = max(1, int(reb))
+    if rebalance_anchor is not None:
+        if anchor == "utc_epoch":
+            eff_epoch_anchor = None
+        elif epoch_anchor is not None:
+            eff_epoch_anchor = epoch_anchor
+        elif dates is not None and eval_vec.any():
+            eff_epoch_anchor = pd.DatetimeIndex(pd.to_datetime(dates, utc=True))[eval_vec][0]
+        else:
+            eff_epoch_anchor = None
+    else:
+        eff_epoch_anchor = epoch_anchor
+    rebal_mask = _rebalance_bar_mask(
+        eval_vec,
+        reb_i=reb_i,
+        dates=dates,
+        bar_minutes=bar_minutes,
+        epoch_anchor=eff_epoch_anchor,
+    )
+    lam_f = float(lam)
+    cap_f = max(0.0, float(gross_cap))
+    mw_f = float(max_weight) if (max_weight is not None and float(max_weight) > 0.0) else None
+
+    out = np.zeros((t_cnt, n_cnt), dtype=np.float64)
+    prev = np.zeros(n_cnt, dtype=np.float64)
+
+    for t in range(t_cnt):
+        if not bool(eval_vec[t]):
+            prev = np.zeros(n_cnt, dtype=np.float64)
+            continue
+        if halt_vec is not None and bool(halt_vec[t]):
+            if policy == "hold_freeze":
+                prev = np.where(mask[t], prev, 0.0)
+            else:
+                prev = np.zeros(n_cnt, dtype=np.float64)
+            out[t] = prev
+            continue
+        if bool(rebal_mask[t]):
+            wt = np.where(mask[t], w_raw[t], 0.0)
+            if np.abs(wt).sum() <= 1e-12 or cap_f <= 0.0:
+                cur = np.zeros(n_cnt, dtype=np.float64)
+            else:
+                cur = wt if (lam_f <= 0.0 or np.abs(prev).sum() <= 1e-12) else (lam_f * prev + (1.0 - lam_f) * wt)
+                cur = np.where(mask[t], cur, 0.0)
+                live = mask[t]
+                nz = live & (np.abs(cur) > 1e-12)
+                if nz.any():
+                    cur[nz] = cur[nz] - np.mean(cur[nz])
+                g = float(np.abs(cur).sum())
+                cur = cur * (cap_f / g) if g > 1e-12 else np.zeros(n_cnt, dtype=np.float64)
+                if mw_f is not None and np.any(np.abs(cur) > mw_f + 1e-12):
+                    for _ in range(4):
+                        cur = np.clip(cur, -mw_f, mw_f)
+                        nz_clip = live & (np.abs(cur) > 1e-12)
+                        if nz_clip.any():
+                            cur[nz_clip] = cur[nz_clip] - np.mean(cur[nz_clip])
+                        g2 = float(np.abs(cur).sum())
+                        if g2 > cap_f and g2 > 1e-12:
+                            cur = cur * (cap_f / g2)
+                        if np.all(np.abs(cur) <= mw_f + 1e-9) and abs(float(np.sum(cur))) <= 1e-9:
+                            break
+                    if np.any(np.abs(cur) > mw_f + 1e-9):
+                        pos = np.clip(cur, 0.0, mw_f)
+                        neg = np.clip(cur, -mw_f, 0.0)
+                        ps, ns = float(pos.sum()), float(-neg.sum())
+                        bal = min(ps, ns, 0.5 * cap_f)
+                        if bal > 1e-12:
+                            cur = (pos * (bal / ps) if ps > 0 else 0.0) + (neg * (bal / ns) if ns > 0 else 0.0)
+                        else:
+                            cur = np.zeros(n_cnt, dtype=np.float64)
+            prev = cur
+        else:
+            prev = np.where(mask[t], prev, 0.0)
+        out[t] = prev
+    return out
 
 
 def _side_mode(cfg: RiskConfig) -> str:
@@ -382,7 +922,7 @@ def add_causal_edge_columns(merged: pd.DataFrame, cfg: RiskConfig) -> pd.DataFra
     )
     by_pair = out.sort_values(["__pair__", "date"]).groupby("__pair__", sort=False)
     ic_by_date = out.groupby("date", sort=True)[["rp_score", "rp_fwd_ret"]].apply(_cross_sectional_rank_ic)
-    tf = normalize_timeframe(getattr(cfg, "timeframe", "1h"))
+    tf = _require_timeframe(cfg)
     lookback = max(1, bars_for_hours(float(getattr(cfg, "edge_lookback_hours", 336) or 336), tf))
     min_period_hours = float(getattr(cfg, "edge_min_periods", getattr(cfg, "edge_lookback_hours", 336)) or getattr(cfg, "edge_lookback_hours", 336))
     min_periods = max(1, min(lookback, bars_for_hours(min_period_hours, tf)))
@@ -673,11 +1213,10 @@ def _warmup_start_for_rank_signals(start: Optional[str], cfg: RiskConfig, expres
                                    ) -> Tuple[Optional[str], Dict[str, Any]]:
     """Where to start loading so that the bar at ``start`` already has its risk columns, its rolling edge and
     the longest look-back of ``expressions``."""
+    tf = _require_timeframe(cfg)
     start_ts = _coerce_utc_timestamp(start)
     if start_ts is None:
         return start, {"enabled": False, "requested_start": str(start) if start else None}
-
-    tf = normalize_timeframe(getattr(cfg, "timeframe", "1h"))
     risk_warmup_hours = int(max(24 * 30, 96, 72, 24))
     edge_warmup_hours = 0
     if _edge_mode(cfg) == "rolling_ic":
@@ -720,13 +1259,25 @@ def panel_warmup_report(warmup: Dict[str, Any], load_start: Optional[str], dates
     return {**warmup, "panel_start": first.isoformat(), "panel_covers_warmup": covers}
 
 
-def build_rank_signals(
+def _is_unified_weight_mode(cfg: RiskConfig) -> bool:
+    w_mode = str(getattr(cfg, "weighting", "legacy") or "legacy").strip().lower()
+    if w_mode in {"legacy", "discrete", "slot"}:
+        return False
+    return w_mode in {"top_k_2", "top_k_5", "full_universe", "xs_rank", "top_k", "unified"} or w_mode.startswith("top_k_")
+
+
+def _build_rank_signals_unified(
     score_frame: pd.DataFrame,
     venue_panel: pd.DataFrame,
     cfg: RiskConfig,
     *,
     trading_start: Optional[Any] = None,
+    halt_mask: Optional[np.ndarray] = None,
+    tradable_mask: Optional[np.ndarray] = None,
+    rebalance_anchor: Optional[str] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    tf = _require_timeframe(cfg)
+    anchor = _resolve_rebalance_anchor(rebalance_anchor, cfg)
     risk_columns = {
         "rp_atr_pct",
         "rp_mom_24h",
@@ -742,7 +1293,217 @@ def build_rank_signals(
         venue = venue_panel.copy()
         venue["date"] = pd.to_datetime(venue["date"], utc=True)
     else:
-        venue = add_risk_columns(venue_panel, timeframe=getattr(cfg, "timeframe", "1h"))
+        venue = add_risk_columns(venue_panel, timeframe=tf)
+
+    scores = score_frame.copy()
+    scores["date"] = pd.to_datetime(scores["date"], utc=True)
+    merged = venue.merge(scores, on=["date", "__pair__"], how="left")
+    merged["rp_score"] = pd.to_numeric(merged["rp_score"], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    merged["rp_score_z"] = pd.to_numeric(merged["rp_score_z"], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    merged["rp_edge_ic"] = 0.0
+    merged["rp_edge_sign"] = 1.0
+    merged["rp_pair_edge_ic"] = 0.0
+    merged["rp_pair_edge_sign"] = 0.0
+    merged["rp_sort_score"] = merged["rp_score"].astype("float64")
+    merged["rp_sort_score_z"] = merged["rp_score_z"].astype("float64")
+
+    dates = np.sort(merged["date"].unique())
+    pairs = sorted(merged["__pair__"].astype(str).unique())
+    t_cnt, n_cnt = len(dates), len(pairs)
+    t_codes = np.searchsorted(dates, merged["date"].to_numpy())
+    p_codes = np.searchsorted(np.asarray(pairs, dtype=object), merged["__pair__"].astype(str).to_numpy())
+
+    score_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+    score_2d[t_codes, p_codes] = merged["rp_score"].to_numpy(dtype=np.float64)
+    close_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+    close_2d[t_codes, p_codes] = pd.to_numeric(merged["close"], errors="coerce").to_numpy(dtype=np.float64)
+    vol_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+    if "volume" in merged.columns:
+        vol_2d[t_codes, p_codes] = pd.to_numeric(merged["volume"], errors="coerce").to_numpy(dtype=np.float64)
+
+    tradable_2d = np.isfinite(close_2d) & (close_2d > 0.0)
+    if "volume" in merged.columns and np.any(np.isfinite(vol_2d)):
+        tradable_2d &= np.isfinite(vol_2d) & (vol_2d > 0.0)
+    excluded = _excluded_pair_set(cfg)
+    if excluded:
+        col_ok = np.array([p not in excluded for p in pairs], dtype=bool)
+        tradable_2d &= col_ok[None, :]
+    if tradable_mask is not None:
+        tradable_2d &= np.asarray(tradable_mask, dtype=bool)
+
+    halt_vec = np.zeros(t_cnt, dtype=bool)
+    if halt_mask is not None:
+        halt_vec |= np.asarray(halt_mask, dtype=bool)
+    if "rp_failclosed_halt" in merged.columns:
+        fc_2d = np.zeros((t_cnt, n_cnt), dtype=bool)
+        fc_2d[t_codes, p_codes] = merged["rp_failclosed_halt"].fillna(False).astype(bool).to_numpy()
+        halt_vec |= np.any(fc_2d, axis=1)
+
+    trading_start_ts = _coerce_utc_timestamp(trading_start)
+    dates_idx = pd.DatetimeIndex(pd.to_datetime(dates, utc=True))
+    eval_mask = np.asarray(dates_idx >= trading_start_ts, dtype=bool) if trading_start_ts is not None else np.ones(t_cnt, dtype=bool)
+    bar_minutes = timeframe_minutes(tf)
+    epoch_anchor_ts = None if anchor == "utc_epoch" else trading_start_ts
+
+    reb = max(1, int(getattr(cfg, "rebalance_bars", 0) or getattr(cfg, "rebalance_hours", 12) or 12))
+    lam = float(getattr(cfg, "ewma_lambda", 0.0) or 0.0)
+    basis = str(getattr(cfg, "basis", "lean_k2") or "lean_k2")
+    weighting = str(getattr(cfg, "weighting", "top_k_2") or "top_k_2")
+    horizon_mode = str(getattr(cfg, "horizon_mode", "mh_decay_roll_4h_12h_24h") or "mh_decay_roll_4h_12h_24h")
+    failclosed_policy = str(getattr(cfg, "failclosed_policy", "hold_freeze") or "hold_freeze")
+    gross_cap = float(getattr(cfg, "gross_cap", 1.0))
+    single_cap = getattr(cfg, "single_pair_cap", None)
+    max_weight = float(single_cap) if (single_cap is not None and 0.0 < float(single_cap) < gross_cap) else None
+
+    already_purified = bool(score_frame.attrs.get("rp_purified", False))
+    already_horizon = bool(score_frame.attrs.get("rp_horizon_applied", False))
+    w_2d = compute_target_weights(
+        score_2d,
+        tradable_2d,
+        basis=basis,
+        weighting=weighting,
+        reb=reb,
+        lam=lam,
+        gross_cap=gross_cap,
+        max_weight=max_weight,
+        horizon_mode=horizon_mode,
+        min_pairs_for_top_k=int(getattr(cfg, "min_pairs_for_top_k", 8) or 8),
+        low_pair_top_k=int(getattr(cfg, "low_pair_top_k", 2) or 2),
+        halt_mask=halt_vec,
+        failclosed_policy=failclosed_policy,
+        active_eval_mask=eval_mask,
+        neutralize_scores=not already_purified,
+        apply_horizon=not already_horizon,
+        close_prices=close_2d,
+        pairs=pairs,
+        dates=dates_idx,
+        bar_minutes=bar_minutes,
+        epoch_anchor=epoch_anchor_ts,
+        rebalance_anchor=anchor,
+    )
+
+    rebal_vec = _rebalance_bar_mask(
+        eval_mask,
+        reb_i=reb,
+        dates=dates_idx,
+        bar_minutes=bar_minutes,
+        epoch_anchor=epoch_anchor_ts,
+    ) & (~halt_vec)
+
+    prev_w = np.zeros(n_cnt, dtype=np.float64)
+    exit_long_2d = np.zeros((t_cnt, n_cnt), dtype=bool)
+    exit_short_2d = np.zeros((t_cnt, n_cnt), dtype=bool)
+    for t in range(t_cnt):
+        if not eval_mask[t]:
+            prev_w = np.zeros(n_cnt, dtype=np.float64)
+            continue
+        exit_long_2d[t] = (prev_w > 1e-12) & (w_2d[t] <= 1e-12)
+        exit_short_2d[t] = (prev_w < -1e-12) & (w_2d[t] >= -1e-12)
+        prev_w = w_2d[t]
+
+    rank_2d = np.zeros((t_cnt, n_cnt), dtype=int)
+    for t in range(t_cnt):
+        ok = np.isfinite(score_2d[t]) & tradable_2d[t]
+        if ok.any():
+            rank_2d[t, ok] = pd.Series(score_2d[t, ok]).rank(method="first", ascending=False).astype(int).to_numpy()
+
+    merged["rp_rank"] = rank_2d[t_codes, p_codes]
+    w_flat = w_2d[t_codes, p_codes]
+    merged["rp_target_weight"] = w_flat
+    merged["rp_side"] = np.where(w_flat > 1e-12, 1, np.where(w_flat < -1e-12, -1, 0))
+    merged["rp_leverage"] = 1.0
+    merged["rp_stop_pct"] = merged["rp_atr_pct"].map(lambda x: stop_pct_from_atr(x, cfg))
+    merged["rp_liq_distance"] = liquidation_distance(1.0, maintenance_margin=cfg.maintenance_margin, fee_buffer=cfg.fee_buffer)
+    merged["rp_liq_reject"] = False
+    merged["rp_failclosed_halt"] = halt_vec[t_codes]
+    merged["rp_kill_mode"] = np.where(halt_vec[t_codes], "failclosed_halt", "normal")
+    merged["rp_rebalance"] = rebal_vec[t_codes]
+    merged["rp_exit_long"] = exit_long_2d[t_codes, p_codes]
+    merged["rp_exit_short"] = exit_short_2d[t_codes, p_codes]
+
+    if trading_start_ts is not None:
+        merged = merged.loc[merged["date"] >= trading_start_ts].copy()
+    signals = merged.sort_values(["date", "__pair__"]).reset_index(drop=True)
+    signals["pair"] = signals["__pair__"]
+
+    cols_first = [
+        "date", "pair", "rp_score", "rp_score_z", "rp_rank", "rp_side",
+        "rp_target_weight", "rp_leverage", "rp_stop_pct", "rp_kill_mode",
+        "rp_rebalance", "rp_failclosed_halt", "rp_edge_ic", "rp_edge_sign",
+        "rp_sort_score", "rp_sort_score_z", "rp_pair_edge_ic", "rp_pair_edge_sign",
+        "rp_atr_pct", "rp_mom_24h", "rp_mom_72h", "rp_volume_ratio",
+        "rp_ma_gap_96h", "rp_market_mom_24h", "rp_market_mom_72h", "rp_market_ma_gap_96h",
+        "rp_market_atr_pct", "rp_liq_distance", "rp_liq_reject", "rp_exit_long", "rp_exit_short",
+        "open", "high", "low", "close", "volume",
+    ]
+    keep = [c for c in cols_first if c in signals.columns]
+    other = [c for c in signals.columns if c not in keep and not c.startswith("__")]
+    signals = signals[keep + other]
+
+    exec_rebal_bars = rebal_vec & eval_mask & (np.sum(np.abs(w_2d), axis=1) > 1e-12)
+    max_abs_net_reb = float(np.max(np.abs(np.sum(w_2d[exec_rebal_bars], axis=1)))) if exec_rebal_bars.any() else 0.0
+    diagnostics = {
+        "timeframe": tf,
+        "rebalance_anchor": anchor,
+        "rebalance_bars": int(reb),
+        "rebalance_minutes": int(getattr(cfg, "rebalance_minutes", reb * 60) or reb * 60),
+        "basis": basis,
+        "weighting": weighting,
+        "ewma_lambda": lam,
+        "horizon_mode": horizon_mode,
+        "failclosed_policy": failclosed_policy,
+        "failclosed_halted_bars": int(np.sum(halt_vec & eval_mask)),
+        "rows": int(len(signals)),
+        "dates": int(signals["date"].nunique()),
+        "pairs": int(signals["pair"].nunique()),
+        "liquidation_rejects": 0,
+        "regime_blocks": 0,
+        "avg_gross": float(signals.groupby("date")["rp_target_weight"].apply(lambda s: s.abs().sum()).mean() or 0.0) if not signals.empty else 0.0,
+        "max_gross": float(signals.groupby("date")["rp_target_weight"].apply(lambda s: s.abs().sum()).max() or 0.0) if not signals.empty else 0.0,
+        "max_abs_net": float(signals.groupby("date")["rp_target_weight"].sum().abs().max() or 0.0) if not signals.empty else 0.0,
+        "max_abs_net_rebalance": max_abs_net_reb,
+    }
+    return signals, diagnostics
+
+
+def build_rank_signals(
+    score_frame: pd.DataFrame,
+    venue_panel: pd.DataFrame,
+    cfg: RiskConfig,
+    *,
+    trading_start: Optional[Any] = None,
+    halt_mask: Optional[np.ndarray] = None,
+    tradable_mask: Optional[np.ndarray] = None,
+    rebalance_anchor: Optional[str] = None,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    tf = _require_timeframe(cfg)
+    anchor = _resolve_rebalance_anchor(rebalance_anchor, cfg)
+    if _is_unified_weight_mode(cfg):
+        return _build_rank_signals_unified(
+            score_frame,
+            venue_panel,
+            cfg,
+            trading_start=trading_start,
+            halt_mask=halt_mask,
+            tradable_mask=tradable_mask,
+            rebalance_anchor=anchor,
+        )
+    risk_columns = {
+        "rp_atr_pct",
+        "rp_mom_24h",
+        "rp_mom_72h",
+        "rp_volume_ratio",
+        "rp_ma_gap_96h",
+        "rp_market_mom_24h",
+        "rp_market_mom_72h",
+        "rp_market_ma_gap_96h",
+        "rp_market_atr_pct",
+    }
+    if risk_columns.issubset(set(venue_panel.columns)):
+        venue = venue_panel.copy()
+        venue["date"] = pd.to_datetime(venue["date"], utc=True)
+    else:
+        venue = add_risk_columns(venue_panel, timeframe=tf)
     scores = score_frame.copy()
     scores["date"] = pd.to_datetime(scores["date"], utc=True)
     merged = venue.merge(scores, on=["date", "__pair__"], how="left")
@@ -768,6 +1529,7 @@ def build_rank_signals(
     side_mode = _side_mode(cfg)
     use_stop_signals = str(getattr(cfg, "stop_mode", "stateful") or "stateful").strip().lower() != "none"
     rebalance_bars = max(1, int(getattr(cfg, "rebalance_hours", 1) or 1))
+    step_ns = timeframe_minutes(tf) * 60 * 1_000_000_000
     trading_start_ts = _coerce_utc_timestamp(trading_start)
     trade_date_i = 0
     for _, group in merged.groupby("date", sort=True):
@@ -776,7 +1538,38 @@ def build_rank_signals(
             continue
         date_i = trade_date_i
         trade_date_i += 1
+        if anchor == "utc_epoch":
+            bar_idx = int(pd.Timestamp(group_date).as_unit("ns").value) // step_ns
+            is_rebalance_bar = (bar_idx % rebalance_bars) == 0
+        else:
+            is_rebalance_bar = (date_i % rebalance_bars) == 0
         g = group.copy()
+        if "rp_failclosed_halt" in g.columns and bool(g["rp_failclosed_halt"].fillna(False).astype(bool).any()):
+            g["rp_kill_mode"] = "failclosed_halt"
+            g["rp_rebalance"] = False
+            fc_policy = str(getattr(cfg, "failclosed_policy", "hold_freeze") or "hold_freeze").strip().lower()
+            if fc_policy == "flatten_zero":
+                for idx in g.index:
+                    pair = str(g.at[idx, "__pair__"])
+                    prev = held.pop(pair, None)
+                    if prev:
+                        if int(prev["side"]) > 0:
+                            g.at[idx, "rp_exit_long"] = True
+                        elif int(prev["side"]) < 0:
+                            g.at[idx, "rp_exit_short"] = True
+            else:
+                for idx in g.index:
+                    pair = str(g.at[idx, "__pair__"])
+                    prev = held.get(pair)
+                    if not prev:
+                        continue
+                    g.at[idx, "rp_side"] = int(prev["side"])
+                    g.at[idx, "rp_target_weight"] = float(prev["target_weight"])
+                    g.at[idx, "rp_leverage"] = float(prev["leverage"])
+                    g.at[idx, "rp_stop_pct"] = stop_pct_from_atr(g.at[idx, "rp_atr_pct"], cfg)
+                    g.at[idx, "rp_liq_distance"] = float(prev["liq_distance"])
+            rows.append(g)
+            continue
         valid = (
             g["rp_score"].notna()
             & np.isfinite(g["rp_score"])
@@ -807,7 +1600,7 @@ def build_rank_signals(
                 stp_d = float(prev.get("stop_pct", 0.02) or 0.02)
                 if adv >= liq_d or (use_stop_signals and adv >= stp_d):
                     held.pop(pair, None)
-        is_rebalance = (date_i % rebalance_bars) == 0
+        is_rebalance = is_rebalance_bar
         if not is_rebalance:
             for idx in g.index:
                 pair = str(g.at[idx, "__pair__"])
@@ -946,7 +1739,8 @@ def build_rank_signals(
     other = [c for c in signals.columns if c not in keep and not c.startswith("__")]
     signals = signals[keep + other]
     diagnostics = {
-        "timeframe": getattr(cfg, "timeframe", "1h"),
+        "timeframe": tf,
+        "rebalance_anchor": anchor,
         "rebalance_bars": int(rebalance_bars),
         "rebalance_minutes": int(getattr(cfg, "rebalance_minutes", rebalance_bars * 60) or rebalance_bars * 60),
         "rows": int(len(signals)),

@@ -1,9 +1,10 @@
-"""``mine`` REAL_TEST3 portfolio gate on FMZ's cloud backtester (weight replay).
+"""Explicit-window portfolio gate on FMZ's cloud backtester (weight replay).
 
 FMZ cannot evaluate the repo's factor DSL or read Coinglass / LSR data, so the frozen selection's target weights
-are computed here (``factor_pnl.mining_window_signals``, the signals behind ``holdout_factor_pnl``) and FMZ only
-executes them and keeps the account. The source is sent with the request and never saved to an FMZ strategy.
-``run_gate`` never raises: whatever goes wrong fails the gate.
+are computed here (``factor_pnl.mining_window_signals``) and FMZ only executes them and keeps the account. The
+source is sent with the request and never saved to an FMZ strategy.
+``run_gate`` requires explicit ``(window_start, window_end)`` (never falling back to ``cfg.real_test3``) and
+returns ``STATUS_FAILED`` if FMZ execution fails.
 """
 from __future__ import annotations
 
@@ -85,7 +86,25 @@ def build_source(pack: Mapping[str, Any]) -> str:
         PACK_PLACEHOLDER, base64.b64encode(zlib.compress(raw, level=9)).decode("ascii"))
 
 
-def build_request(source: str, cfg: MiningConfig, risk_cfg: RiskConfig) -> Dict[str, Any]:
+def _validate_window(window_start: Any, window_end: Any, caller: str) -> Tuple[pd.Timestamp, pd.Timestamp]:
+    if window_start in (None, "") or window_end in (None, ""):
+        raise ValueError(f"{caller} requires explicit window_start and window_end (no cfg.real_test3 fallback)")
+    s_ts = _coerce_utc_timestamp(window_start)
+    e_ts = _coerce_utc_timestamp(window_end)
+    if s_ts is None or e_ts is None or e_ts <= s_ts:
+        raise ValueError(f"{caller} requires window_start < window_end, got {window_start!r} .. {window_end!r}")
+    return s_ts, e_ts
+
+
+def build_request(
+    source: str,
+    cfg: MiningConfig,
+    risk_cfg: RiskConfig,
+    *,
+    window_start: Any,
+    window_end: Any,
+) -> Dict[str, Any]:
+    s_ts, e_ts = _validate_window(window_start, window_end, "fmz_gate.build_request")
     venue = _effective_portfolio_gate_venue(cfg)
     if venue not in FMZ_EXCHANGES:
         raise ValueError(f"the FMZ gate supports venues {sorted(FMZ_EXCHANGES)}, got {venue!r}")
@@ -94,7 +113,8 @@ def build_request(source: str, cfg: MiningConfig, risk_cfg: RiskConfig) -> Dict[
         raise ValueError(f"the FMZ gate cannot replay {risk_cfg.timeframe!r} signal bars")
     # FMZ slippage is in price ticks, not a ratio, so the ledger's slippage rate rides on the fee
     fee_pct = round((float(risk_cfg.fee_rate) + float(risk_cfg.slippage)) * 100.0, 8)
-    begin, end = (_coerce_utc_timestamp(v).strftime("%Y-%m-%dT%H:%M:%SZ") for v in cfg.real_test3)
+    begin = s_ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+    end = e_ts.strftime("%Y-%m-%dT%H:%M:%SZ")
     return {
         "begin": begin, "end": end, "period": ENGINE_PERIODS[min(minutes, 60)],
         "exchanges": [{"exchange": FMZ_EXCHANGES[venue], "pair": "BTC_USDT", "balance": float(cfg.capital_usd),
@@ -157,18 +177,33 @@ def judge(run: Mapping[str, Any], pack: Mapping[str, Any], thresholds: Mapping[s
                         "max_bar_lag_sec": max((t % bar_sec for t in ts), default=0)}, stats
 
 
-def _replay(cfg: MiningConfig, panel: pd.DataFrame, selected: Sequence[Any], thresholds: Mapping[str, Any],
-            out_dir: Path, call: fmz.Call, sleep: Callable[[float], None]) -> Tuple[List[str], Dict[str, Any]]:
-    start, end = cfg.real_test3
-    signals, errors, risk_cfg, warmup = factor_pnl.mining_window_signals(panel, selected, cfg, start=start, end=end)
+def _replay(
+    cfg: MiningConfig,
+    panel: pd.DataFrame,
+    selected: Sequence[Any],
+    thresholds: Mapping[str, Any],
+    out_dir: Path,
+    call: fmz.Call,
+    sleep: Callable[[float], None],
+    *,
+    window_start: Any,
+    window_end: Any,
+) -> Tuple[List[str], Dict[str, Any]]:
+    _validate_window(window_start, window_end, "fmz_gate._replay")
+    from . import holdout_audit
+
+    with holdout_audit._suppress_sub_looks():  # noqa: SLF001
+        signals, errors, risk_cfg, warmup = factor_pnl.mining_window_signals(
+            panel, selected, cfg, start=window_start, end=window_end
+        )
     if errors:  # the local ledger counts such a factor as zero; here the frozen set must evaluate in full
-        raise RuntimeError("factor(s) failed to evaluate on REAL_TEST3: "
+        raise RuntimeError(f"factor(s) failed to evaluate on [{window_start}, {window_end}): "
                            + "; ".join(f"{e['name']} ({e['error'][:80]})" for e in errors))
-    pack = build_pack(signals, risk_cfg, end=end, min_notional_usd=float(cfg.min_notional_usd))
+    pack = build_pack(signals, risk_cfg, end=window_end, min_notional_usd=float(cfg.min_notional_usd))
     source = build_source(pack)
-    request = build_request(source, cfg, risk_cfg)
+    request = build_request(source, cfg, risk_cfg, window_start=window_start, window_end=window_end)
     run = fmz.run_backtest(request, call, sleep)
-    violations, numbers, stats = judge(run, pack, thresholds, end=end)
+    violations, numbers, stats = judge(run, pack, thresholds, end=window_end)
     exchange = request["exchanges"][0]
     result = {
         "task_id": run["task_id"], "exchange": exchange["exchange"], "period": request["period"],
@@ -182,16 +217,56 @@ def _replay(cfg: MiningConfig, panel: pd.DataFrame, selected: Sequence[Any], thr
     return violations, result
 
 
-def run_gate(cfg: MiningConfig, panel: pd.DataFrame, selected: Sequence[Any], *, out_dir: Path,
-             call: Optional[fmz.Call] = None, sleep: Callable[[float], None] = time.sleep) -> Dict[str, Any]:
-    """Replay the frozen selection's REAL_TEST3 target weights on FMZ and judge the run against mine's thresholds."""
+def run_gate(
+    cfg: MiningConfig,
+    panel: pd.DataFrame,
+    selected: Sequence[Any],
+    *,
+    out_dir: Path,
+    window_start: Any,
+    window_end: Any,
+    call: Optional[fmz.Call] = None,
+    sleep: Callable[[float], None] = time.sleep,
+    window_role: str = "window",
+) -> Dict[str, Any]:
+    """Replay the frozen selection's explicit-window target weights on FMZ and judge against thresholds."""
+    _validate_window(window_start, window_end, "fmz_gate.run_gate")
+    from . import holdout_audit
+
+    if holdout_audit._should_record_look():  # noqa: SLF001
+        holdout_audit.record_window_look(
+            getattr(cfg, "tag", "fmz_gate"),
+            window_start,
+            window_end,
+            source="fmz_gate.run_gate",
+            fingerprint_payload={
+                "n_selected": len(selected),
+                "expressions": [
+                    str(c["expression"] if isinstance(c, Mapping) else getattr(c, "expression", c))
+                    for c in selected
+                ],
+                "out_dir": str(out_dir),
+            },
+            window_role=str(window_role),
+            top_level=True,
+        )
     thresholds = {
         "min_final_equity": float(cfg.portfolio_gate_min_final_equity),
         "max_drawdown_pct": float(cfg.portfolio_gate_max_drawdown_pct),
         "min_trades": int(cfg.portfolio_gate_min_trades),
     }
     try:
-        violations, result = _replay(cfg, panel, selected, thresholds, Path(out_dir), call or fmz.call_tool, sleep)
+        violations, result = _replay(
+            cfg,
+            panel,
+            selected,
+            thresholds,
+            Path(out_dir),
+            call or fmz.call_tool,
+            sleep,
+            window_start=window_start,
+            window_end=window_end,
+        )
     except Exception as exc:  # noqa: BLE001 - no key file, HTTP error, busy slot, engine error: all fail closed
         message = f"{type(exc).__name__}: {exc}"[:300]
         return {"status": STATUS_FAILED, "reason": f"FMZ backtest failed: {message}", "violations": [message],

@@ -1,4 +1,4 @@
-"""Factor Lab — unified factor mining / backtest / deployment framework.
+"""Factor Lab — unified factor mining / validation / portfolio / deployment framework.
 
 Usage (from project root):
   python scripts/factor_lab.py <command> [options]
@@ -6,9 +6,9 @@ Usage (from project root):
 Commands:
   data        download raw OHLCV / funding data
   features    merge engineered features (mtf4h, xs, pair, funding, micro) into feathers
-  mine        iterative factor mining (IC + model-driven + LLM + composition)
+  mine        iterative factor mining (agentic workflow, Lean_K2 purification)
   validate    sub-period stability + random-baseline + correlation audit
-  backtest    walk-forward with a factor set
+  factor-pnl  dollar P&L bill and per-factor contribution
   deploy      list / switch / describe factor libraries
 
 Artifacts:

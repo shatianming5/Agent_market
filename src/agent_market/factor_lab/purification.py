@@ -118,6 +118,22 @@ class PurifyConfig:
     cache_dir: str | None = None
     no_cache: bool = False
     panel_fingerprint: str = ""
+    basis: str = "lean_k2"
+
+
+def normalize_basis(basis: str | None) -> str:
+    raw = str(basis or "lean_k2").strip().lower()
+    if raw in {"raw", "k0"}:
+        return "raw"
+    if raw in {"lean_k1", "k1"}:
+        return "lean_k1"
+    if raw in {"lean_k2", "k2"}:
+        return "lean_k2"
+    if raw in {"lean_k3", "k3"}:
+        return "lean_k3"
+    if raw in {"n8", "n8_ridge"}:
+        return "n8"
+    raise ValueError(f"unknown purification basis: {basis!r}")
 
 
 @dataclass
@@ -211,7 +227,7 @@ def standardize_cross_section(
         centered = work["x"] - mean
         std = np.sqrt((centered ** 2).groupby(dates, sort=False).transform("mean"))
         out = (work["x"] - mean) / (std + 1e-9)
-        out = out.where(std > 1e-12, 0.0)
+        out = out.where(std > 1e-12, 0.0).where(work["x"].notna(), np.nan)
         return _safe_series(out, panel.index)
 
     if mode == "rank":
@@ -673,12 +689,297 @@ def residual_exposure_r2(panel: pd.DataFrame, clean: pd.Series, residual: pd.Ser
     return float(max(0.0, min(1.0, 1.0 - resid_ss / denom)))
 
 
+def _row_median_2d(x: np.ndarray) -> np.ndarray:
+    srt = np.sort(x, axis=-1)
+    cnt = np.sum(~np.isnan(x), axis=-1, keepdims=True)
+    lo = np.take_along_axis(srt, np.maximum((cnt - 1) // 2, 0), axis=-1)
+    hi = np.take_along_axis(srt, np.maximum(cnt // 2, 0), axis=-1)
+    return np.where(cnt > 0, (lo + hi) / 2.0, np.nan)
+
+
+def _mad_winsor_zscore_2d(scores_2d: np.ndarray, *, winsor_k: float = 5.0) -> np.ndarray:
+    x = np.asarray(scores_2d, dtype=np.float64)
+    if float(winsor_k) > 0.0:
+        with warnings.catch_warnings(), np.errstate(invalid="ignore", divide="ignore"):
+            warnings.simplefilter("ignore", RuntimeWarning)
+            med = _row_median_2d(x)
+            mad = _row_median_2d(np.abs(x - med))
+            width = float(winsor_k) * 1.4826 * mad
+            xc = np.where(mad > 1e-12, np.clip(x, med - width, med + width), x)
+    else:
+        xc = x
+    ok = np.isfinite(xc)
+    cnt = np.maximum(ok.sum(axis=-1, keepdims=True), 1)
+    xc0 = np.where(ok, xc, 0.0)
+    mu = xc0.sum(axis=-1, keepdims=True) / cnt
+    diff = np.where(ok, xc - mu, 0.0)
+    sd = np.sqrt((diff * diff).sum(axis=-1, keepdims=True) / cnt)
+    z = np.where(sd > 1e-12, diff / (sd + 1e-9), 0.0)
+    return np.where(np.isfinite(x), z, np.nan)
+
+
+def build_lean_exposures(
+    close: np.ndarray,
+    pairs: Sequence[str],
+    rv_72: np.ndarray | None = None,
+    *,
+    active_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build causal 72-bar (min_periods=24) BTC beta and rv_72 standardized (T, N, 1/2) exposures."""
+    px = np.asarray(close, dtype=np.float64)
+    if px.ndim != 2:
+        raise ValueError(f"close must be 2D (T, N), got shape {px.shape}")
+    t_cnt, n_cnt = px.shape
+    pair_list = [str(p) for p in pairs]
+    if len(pair_list) != n_cnt:
+        raise ValueError(f"pairs length {len(pair_list)} != close columns {n_cnt}")
+    mask = np.asarray(active_mask, dtype=bool) if active_mask is not None else np.isfinite(px)
+
+    ret1 = np.full_like(px, np.nan)
+    if t_cnt > 1:
+        prev = px[:-1]
+        cur = px[1:]
+        valid_r = np.isfinite(prev) & np.isfinite(cur) & (prev > 1e-12)
+        ret1[1:] = np.where(valid_r, cur / np.maximum(prev, 1e-12) - 1.0, np.nan)
+
+    btc_idx: int | None = None
+    for idx, p in enumerate(pair_list):
+        base = p.split(":", 1)[0].strip().upper()
+        if base == "BTC/USDT":
+            btc_idx = idx
+            break
+    if btc_idx is not None:
+        r_btc = ret1[:, btc_idx]
+    else:
+        with warnings.catch_warnings(), np.errstate(invalid="ignore", divide="ignore"):
+            warnings.simplefilter("ignore", RuntimeWarning)
+            r_btc = np.nanmean(ret1, axis=1)
+
+    s_btc = pd.Series(r_btc)
+    v_btc = s_btc.rolling(72, min_periods=24).var(ddof=0).to_numpy(dtype=np.float64)
+    beta = np.full_like(px, np.nan)
+    for j in range(n_cnt):
+        cov_j = pd.Series(ret1[:, j]).rolling(72, min_periods=24).cov(s_btc, ddof=0).to_numpy(dtype=np.float64)
+        fallback_val = 1.0 if (btc_idx is not None and j == btc_idx) else 0.0
+        b_j = np.where(np.isfinite(v_btc) & (v_btc > 1e-14) & np.isfinite(cov_j), cov_j / (v_btc + 1e-14), fallback_val)
+        beta[:, j] = np.where(np.isfinite(px[:, j]) & np.isfinite(b_j), b_j, np.nan)
+
+    if rv_72 is None:
+        rv_arr = np.full_like(px, np.nan)
+        for j in range(n_cnt):
+            rv_j = pd.Series(ret1[:, j]).rolling(72, min_periods=24).std(ddof=0).to_numpy(dtype=np.float64)
+            rv_arr[:, j] = np.where(np.isfinite(px[:, j]) & np.isfinite(rv_j), rv_j, np.nan)
+    else:
+        rv_arr = np.asarray(rv_72, dtype=np.float64)
+
+    def _std_masked(arr: np.ndarray) -> np.ndarray:
+        a = np.where(mask & np.isfinite(arr), arr, np.nan)
+        with warnings.catch_warnings(), np.errstate(invalid="ignore", divide="ignore"):
+            warnings.simplefilter("ignore", RuntimeWarning)
+            mu = np.nanmean(a, axis=1, keepdims=True)
+            sd = np.nanstd(a, axis=1, keepdims=True)
+        mu = np.where(np.isfinite(mu), mu, 0.0)
+        sd = np.where(np.isfinite(sd), sd, 0.0)
+        std = np.where(np.isfinite(a) & (sd > 1e-12), (a - mu) / (sd + 1e-9), 0.0)
+        return std[:, :, None]
+
+    beta1_std = _std_masked(beta)
+    rv_std = _std_masked(rv_arr)
+    return beta1_std, np.concatenate([beta1_std, rv_std], axis=2)
+
+
+def neutralize_xs(
+    scores_2d: np.ndarray,
+    exposures_3d: np.ndarray | None = None,
+    *,
+    basis: str = "lean_k2",
+    ridge_alpha: float = 1e-3,
+    active_mask: np.ndarray | None = None,
+    winsor_k: float = 5.0,
+) -> np.ndarray:
+    """Purify 2D (T, N) factor scores via MAD winsor + XS z-score + per-bar demean + ridge neutralization."""
+    basis_norm = normalize_basis(basis)
+    x = np.asarray(scores_2d, dtype=np.float64)
+    if x.ndim != 2:
+        raise ValueError(f"scores_2d must be 2D (T, N), got shape {x.shape}")
+    mask = np.isfinite(x) if active_mask is None else (np.asarray(active_mask, dtype=bool) & np.isfinite(x))
+    x_masked = np.where(mask, x, np.nan)
+    if basis_norm == "raw":
+        return x_masked
+
+    clean = _mad_winsor_zscore_2d(x_masked, winsor_k=winsor_k)
+    valid = np.isfinite(clean)
+    cnt = np.maximum(valid.sum(axis=1, keepdims=True), 1)
+    y_mean = np.sum(np.where(valid, clean, 0.0), axis=1, keepdims=True) / cnt
+    y0 = np.where(valid, clean - y_mean, 0.0)
+    if basis_norm == "lean_k1":
+        return np.where(valid, y0, np.nan)
+
+    if exposures_3d is None:
+        raise ValueError(f"exposures_3d is required for basis={basis_norm!r}")
+    exp = np.asarray(exposures_3d, dtype=np.float64)
+    if exp.ndim == 2:
+        exp = exp[:, :, None]
+    if exp.ndim != 3 or exp.shape[:2] != x.shape:
+        raise ValueError(f"exposures_3d shape {exp.shape} incompatible with scores_2d shape {x.shape}")
+    if basis_norm == "lean_k2":
+        if exp.shape[2] < 1:
+            raise ValueError("lean_k2 requires at least 1 exposure column")
+        x_use = exp[:, :, :1]
+    elif basis_norm == "lean_k3":
+        if exp.shape[2] < 2:
+            raise ValueError("lean_k3 requires at least 2 exposure columns")
+        x_use = exp[:, :, :2]
+    else:  # "n8"
+        if exp.shape[2] > 8:
+            # Select top-8 exposure columns by global |corr| on finite cells
+            f_vals = clean[valid]
+            if len(f_vals) < 20:
+                cols = list(range(8))
+            else:
+                x_vals = np.nan_to_num(exp[valid], nan=0.0)
+                fc = f_vals - np.mean(f_vals)
+                xc = x_vals - np.mean(x_vals, axis=0, keepdims=True)
+                fn = float(np.sqrt(np.sum(fc * fc)))
+                xn = np.sqrt(np.sum(xc * xc, axis=0))
+                corr = np.nan_to_num(np.abs((fc @ xc) / np.maximum(fn * xn, 1e-12)), nan=0.0)
+                cols = [int(i) for i in np.argsort(-corr, kind="stable")[:8]]
+            x_use = exp[:, :, cols]
+        else:
+            x_use = exp
+
+    k_cols = x_use.shape[2]
+    if k_cols == 0:
+        return np.where(valid, y0, np.nan)
+
+    alpha = max(float(ridge_alpha), 1e-9)
+    eye = alpha * np.eye(k_cols, dtype=np.float64)[None, :, :]
+    cnt_t = np.maximum(valid.sum(axis=1, keepdims=True), 1)[:, :, None]
+    xe_raw = np.where(valid[:, :, None] & np.isfinite(x_use), x_use, 0.0)
+    xe_mean = np.sum(xe_raw, axis=1, keepdims=True) / cnt_t
+    xe = np.where(valid[:, :, None], xe_raw - xe_mean, 0.0)
+    xtx = np.einsum("tnk,tnl->tkl", xe, xe) + eye
+    xty = np.einsum("tn,tnk->tk", y0, xe)
+    try:
+        beta = np.linalg.solve(xtx, xty[..., None])[..., 0]
+    except np.linalg.LinAlgError:
+        beta = np.einsum("tkl,tl->tk", np.linalg.pinv(xtx), xty)
+    out = y0 - np.einsum("tk,tnk->tn", beta, xe)
+    return np.where(valid, out, np.nan)
+
+
 def apply_purification(
     panel: pd.DataFrame,
     raw_factor: pd.Series,
     cfg: PurifyConfig,
 ) -> PurifyResult:
     raw = _safe_series(raw_factor, panel.index)
+    mode = str(cfg.mode or "off").lower()
+    basis_norm = normalize_basis(getattr(cfg, "basis", "lean_k2"))
+    if mode != "off" and basis_norm != "n8":
+        effective_basis = basis_norm
+        fallback_reason = ""
+        if basis_norm == "raw":
+            clean = raw
+            neutralized = raw
+            exposure_frame = pd.DataFrame(index=panel.index)
+            exposure_cols: List[str] = []
+        elif basis_norm == "lean_k1":
+            if {"date", "__pair__"}.issubset(panel.columns) and panel["__pair__"].nunique() >= 3:
+                date_codes, _ = pd.factorize(panel["date"], sort=True)
+                pair_codes, _ = pd.factorize(panel["__pair__"], sort=True)
+                t_count, p_count = int(date_codes.max()) + 1, int(pair_codes.max()) + 1
+                raw_grid = np.full((t_count, p_count), np.nan, dtype=np.float64)
+                exists_grid = np.zeros((t_count, p_count), dtype=bool)
+                raw_grid[date_codes, pair_codes] = raw.to_numpy(dtype=np.float64)
+                exists_grid[date_codes, pair_codes] = True
+                clean_grid = neutralize_xs(raw_grid, basis="lean_k1", active_mask=exists_grid)
+                clean = _safe_series(pd.Series(clean_grid[date_codes, pair_codes], index=panel.index), panel.index)
+            else:
+                reasons: List[str] = []
+                if not {"date", "__pair__"}.issubset(panel.columns):
+                    reasons.append("missing_date_or_pair")
+                elif panel["__pair__"].nunique() < 3:
+                    reasons.append("lt_3_pairs")
+                fallback_reason = ",".join(reasons) or "fallback"
+                effective_basis = f"degraded_cross_section:{fallback_reason}"
+                clean = winsorize_cross_section(panel, raw, cfg.winsor)
+                clean = standardize_cross_section(panel, clean, cfg.standardize)
+            neutralized = clean
+            exposure_frame = pd.DataFrame(index=panel.index)
+            exposure_cols = []
+        elif {"date", "__pair__", "close"}.issubset(panel.columns) and panel["__pair__"].nunique() >= 3:
+            date_codes, _ = pd.factorize(panel["date"], sort=True)
+            pair_codes, pair_uniques = pd.factorize(panel["__pair__"], sort=True)
+            t_count, p_count = int(date_codes.max()) + 1, int(pair_codes.max()) + 1
+            raw_grid = np.full((t_count, p_count), np.nan, dtype=np.float64)
+            close_grid = np.full((t_count, p_count), np.nan, dtype=np.float64)
+            exists_grid = np.zeros((t_count, p_count), dtype=bool)
+            raw_grid[date_codes, pair_codes] = raw.to_numpy(dtype=np.float64)
+            close_grid[date_codes, pair_codes] = pd.to_numeric(panel["close"], errors="coerce").to_numpy(dtype=np.float64)
+            exists_grid[date_codes, pair_codes] = True
+            rv_grid = None
+            if "rv_72" in panel.columns:
+                rv_grid = np.full((t_count, p_count), np.nan, dtype=np.float64)
+                rv_grid[date_codes, pair_codes] = pd.to_numeric(panel["rv_72"], errors="coerce").to_numpy(dtype=np.float64)
+            beta1_std, lean2_std = build_lean_exposures(
+                close_grid, [str(p) for p in pair_uniques], rv_grid, active_mask=exists_grid
+            )
+            clean_grid = neutralize_xs(raw_grid, basis="lean_k1", active_mask=exists_grid)
+            exp_3d = beta1_std if basis_norm == "lean_k2" else lean2_std
+            neut_grid = neutralize_xs(
+                raw_grid, exp_3d, basis=basis_norm, ridge_alpha=cfg.ridge_alpha, active_mask=exists_grid
+            )
+            clean = _safe_series(pd.Series(clean_grid[date_codes, pair_codes], index=panel.index), panel.index)
+            neutralized = _safe_series(pd.Series(neut_grid[date_codes, pair_codes], index=panel.index), panel.index)
+            exposure_cols = ["beta_btc_72"] if basis_norm == "lean_k2" else ["beta_btc_72", "rv_72"]
+            exposure_frame = pd.DataFrame(
+                {c: exp_3d[date_codes, pair_codes, idx] for idx, c in enumerate(exposure_cols)},
+                index=panel.index,
+            )
+        else:
+            reasons = []
+            if "close" not in panel.columns:
+                reasons.append("missing_close")
+            if not {"date", "__pair__"}.issubset(panel.columns):
+                reasons.append("missing_date_or_pair")
+            elif panel["__pair__"].nunique() < 3:
+                reasons.append("lt_3_pairs")
+            fallback_reason = ",".join(reasons) or "fallback"
+            effective_basis = f"degraded_cross_section:{fallback_reason}"
+            clean = winsorize_cross_section(panel, raw, cfg.winsor)
+            clean = standardize_cross_section(panel, clean, cfg.standardize)
+            neutralized = clean
+            exposure_frame = pd.DataFrame(index=panel.index)
+            exposure_cols = []
+
+        selected = clean if mode == "clean" else (neutralized if mode in {"neutralized", "blend"} else raw)
+        target_for_corr = neutralized if mode in {"neutralized", "blend"} else clean
+        diagnostics: Dict[str, float | int | str | List[str]] = {
+            "purify_mode": mode,
+            "purify_basis": effective_basis,
+            "purify_basis_requested": basis_norm,
+            "purify_degraded": bool(fallback_reason),
+            "purify_fallback_reason": fallback_reason,
+            "purify_winsor": cfg.winsor,
+            "purify_standardize": cfg.standardize,
+            "purify_neutralize": cfg.neutralize,
+            "purify_exposures": list(exposure_cols),
+            "exposure_count": int(len(exposure_cols)),
+            "exposure_r2": residual_exposure_r2(panel, clean, neutralized),
+            "max_exposure_corr": max_abs_exposure_corr(panel, target_for_corr, exposure_frame, exposure_cols)
+            if exposure_cols else 0.0,
+        }
+        return PurifyResult(
+            raw=raw,
+            clean=clean,
+            neutralized=neutralized,
+            selected=selected,
+            exposure_frame=exposure_frame,
+            exposure_columns=exposure_cols,
+            diagnostics=diagnostics,
+        )
+
     exposure_frame, exposure_cols = build_exposure_frame(
         panel,
         cfg.exposures,
@@ -698,7 +999,6 @@ def apply_purification(
         ridge_alpha=cfg.ridge_alpha,
     )
 
-    mode = str(cfg.mode or "off").lower()
     if mode == "clean":
         selected = clean
     elif mode in {"neutralized", "blend"}:
@@ -715,8 +1015,9 @@ def apply_purification(
         if exposure_cols else 0,
         max_rows=25_000,
     )
-    diagnostics: Dict[str, float | int | str | List[str]] = {
+    diagnostics = {
         "purify_mode": mode,
+        "purify_basis": basis_norm,
         "purify_winsor": cfg.winsor,
         "purify_standardize": cfg.standardize,
         "purify_neutralize": cfg.neutralize,

@@ -19,12 +19,14 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+import requests
 
 from agent_market import paths as repo_paths
 from agent_market.freqtrade_preflight import assert_raw_ohlcv
 
 from . import consensus_overlay, data as data_mod
 from .coinglass_client import CoinglassClient
+from .coinglass_history import download_coinglass_history, download_coinglass_pro_history
 from .factor_pnl import simulate_dollar_ledger
 from .live_evaluator import (
     evaluate_live_rank_panel,
@@ -33,7 +35,7 @@ from .live_evaluator import (
 from .lsr_collector import collect_lsr_batch_snapshot
 from .paths import FUNDING_DIR
 from .rank_portfolio_models import (
-    RISK_PROFILE_AGGRESSIVE,
+    RISK_PROFILE_UNIFIED,
     RiskConfig,
     _normalize_pair,
     snap_funding_timestamp,
@@ -266,6 +268,91 @@ def _resolve_venue_data_dir(cfg: Mapping[str, Any], venue: str, data_dir_overrid
     return dd
 
 
+def _collect_okx_bbo_telemetry(
+    pairs: Sequence[str],
+    cfg_payload: Mapping[str, Any],
+    *,
+    venue: str,
+    fetch_live: bool = False,
+) -> Dict[str, Any]:
+    """G4 execution pricing / OKX BBO spread & depth telemetry (network-free unless fetch_live=True)."""
+    entry_p = cfg_payload.get("entry_pricing") if isinstance(cfg_payload.get("entry_pricing"), Mapping) else {}
+    exit_p = cfg_payload.get("exit_pricing") if isinstance(cfg_payload.get("exit_pricing"), Mapping) else {}
+    use_ob = bool(entry_p.get("use_order_book", False))
+    entry_side = str(entry_p.get("price_side", "other") or "other")
+    exit_side = str(exit_p.get("price_side", "other") or "other")
+    maker_mode = use_ob and entry_side == "same" and exit_side == "same"
+    pricing_mode = "maker_bbo" if maker_mode else "taker_cross"
+    assumed_cost_bps = 2.5 if maker_mode else 7.0
+
+    by_pair: Dict[str, Dict[str, Any]] = {}
+    source = "offline_fallback"
+    if fetch_live and venue == "okx":
+        try:
+            resp = requests.get(
+                "https://www.okx.com/api/v5/market/tickers",
+                params={"instType": "SWAP"},
+                timeout=5,
+            )
+            if resp.status_code == 200:
+                raw_items = (resp.json() or {}).get("data") or []
+                ticker_map = {str(it.get("instId") or ""): it for it in raw_items if isinstance(it, Mapping)}
+                source = "okx_public_tickers"
+                for p in pairs:
+                    norm = _normalize_pair(p)
+                    inst_id = f"{norm.split('/')[0]}-USDT-SWAP"
+                    it = ticker_map.get(inst_id)
+                    if it:
+                        bid = float(it.get("bidPx") or 0.0)
+                        ask = float(it.get("askPx") or 0.0)
+                        bid_sz = float(it.get("bidSz") or 0.0)
+                        ask_sz = float(it.get("askSz") or 0.0)
+                        mid = 0.5 * (bid + ask) if (bid > 0 and ask > 0) else 0.0
+                        spread_bps = ((ask - bid) / mid * 10000.0) if mid > 0 else None
+                        by_pair[norm] = {
+                            "source": source,
+                            "inst_id": inst_id,
+                            "bid_px": bid,
+                            "ask_px": ask,
+                            "bid_sz": bid_sz,
+                            "ask_sz": ask_sz,
+                            "spread_bps": round(spread_bps, 4) if spread_bps is not None else None,
+                            "bid_depth_usd": round(bid * bid_sz, 2),
+                            "ask_depth_usd": round(ask * ask_sz, 2),
+                            "pricing_mode": pricing_mode,
+                            "assumed_cost_bps": assumed_cost_bps,
+                        }
+        except Exception:
+            source = "offline_fallback"
+
+    for p in pairs:
+        norm = _normalize_pair(p)
+        if norm not in by_pair:
+            by_pair[norm] = {
+                "source": "offline_fallback",
+                "pricing_mode": pricing_mode,
+                "use_order_book": use_ob,
+                "entry_price_side": entry_side,
+                "exit_price_side": exit_side,
+                "spread_bps": None,
+                "bid_depth_usd": None,
+                "ask_depth_usd": None,
+                "assumed_cost_bps": assumed_cost_bps,
+            }
+
+    spreads = [v["spread_bps"] for v in by_pair.values() if v.get("spread_bps") is not None]
+    return {
+        "source": source,
+        "pricing_mode": pricing_mode,
+        "use_order_book": use_ob,
+        "entry_price_side": entry_side,
+        "exit_price_side": exit_side,
+        "assumed_cost_bps": assumed_cost_bps,
+        "median_spread_bps": round(float(np.median(spreads)), 4) if spreads else None,
+        "by_pair": by_pair,
+    }
+
+
 def run_shadow_step(
     *,
     shadow_id: str = "okx_4h_shadow",
@@ -278,6 +365,7 @@ def run_shadow_step(
     pairs: Optional[Sequence[str] | str] = None,
     data_dir: Optional[str | Path] = None,
     cg_dir: Optional[str | Path] = None,
+    cg_pro_dir: Optional[str | Path] = None,
     lsr_dir: Optional[str | Path] = None,
     funding_dir: Optional[str | Path] = None,
     trading_start: Optional[str] = None,
@@ -285,6 +373,9 @@ def run_shadow_step(
     max_new_bars: Optional[int] = None,
     reset: bool = False,
     refresh_ohlcv: bool = False,
+    refresh_funding: bool = False,
+    refresh_cg: bool = False,
+    refresh_cg_pro: bool = False,
     refresh_lsr: bool = False,
     refresh_consensus_brake: bool = False,
     consensus_symbols: Optional[str] = None,
@@ -294,8 +385,9 @@ def run_shadow_step(
     consensus_brake_file: Optional[str | Path] = None,
     capital_usd: Optional[float] = None,
     min_notional_usd: float = 10.0,
-    risk_profile: str = RISK_PROFILE_AGGRESSIVE,
+    risk_profile: str = RISK_PROFILE_UNIFIED,
     rebalance_hours: Optional[int] = None,
+    rebalance_anchor: Optional[str] = None,
     side_mode: Optional[str] = None,
     top_k: Optional[int] = None,
     gross_cap: Optional[float] = None,
@@ -308,6 +400,14 @@ def run_shadow_step(
     stop_mode: Optional[str] = None,
     risk_per_trade: Optional[float] = None,
     leverage_cap: Optional[float] = None,
+    tau_cg_cgpro_hours: Optional[float] = None,
+    tau_funding_hours: Optional[float] = None,
+    failclosed_policy: Optional[str] = None,
+    strict_sidecar_failclosed: Optional[bool] = None,
+    basis: Optional[str] = None,
+    weighting: Optional[str] = None,
+    ewma_lambda: Optional[float] = None,
+    horizon_mode: Optional[str] = None,
     shadow_root: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
     """Advance the zero-key ``dry_run=true`` shadow book causally up to ``as_of`` (or latest bar)."""
@@ -346,28 +446,27 @@ def run_shadow_step(
             "pass --reset (or a new --shadow-id) to start a clean shadow book"
         )
     eff_cg_dir = str(cg_dir) if cg_dir is not None else (prev_state.get("cg_dir") if prev_state else shadow_cfg.get("cg_dir"))
+    eff_cg_pro_dir = (
+        str(cg_pro_dir)
+        if cg_pro_dir is not None
+        else (prev_state.get("cg_pro_dir") if prev_state else shadow_cfg.get("cg_pro_dir"))
+    )
     eff_lsr_dir = str(lsr_dir) if lsr_dir is not None else (prev_state.get("lsr_dir") if prev_state else shadow_cfg.get("lsr_dir"))
     eff_funding_dir = (
         str(funding_dir) if funding_dir is not None else (prev_state.get("funding_dir") if prev_state else shadow_cfg.get("funding_dir"))
     )
-    eff_apply_crowding = (
-        bool(apply_lsr_crowding)
-        if apply_lsr_crowding is not None
-        else (
-            bool(prev_state.get("apply_lsr_crowding", False))
-            if prev_state
-            else bool(shadow_cfg.get("apply_lsr_crowding", False))
-        )
-    )
-    eff_crowding_damp = (
-        float(lsr_crowding_damp)
-        if lsr_crowding_damp is not None
-        else (
-            float(prev_state.get("lsr_crowding_damp", 0.5))
-            if prev_state
-            else float(shadow_cfg.get("lsr_crowding_damp", 0.5))
-        )
-    )
+    if bool(apply_lsr_crowding) or bool(shadow_cfg.get("apply_lsr_crowding", False)):
+        raise ValueError("apply_lsr_crowding is permanently disabled for symmetric long/short neutrality")
+    eff_apply_crowding = False
+    eff_crowding_damp = 0.5
+    raw_anchor = str(
+        rebalance_anchor
+        if rebalance_anchor is not None
+        else (shadow_cfg.get("rebalance_anchor") or "utc_epoch")
+    ).strip().lower()
+    if raw_anchor not in {"utc_epoch", "window_start"}:
+        raise ValueError(f"rebalance_anchor must be 'utc_epoch' or 'window_start', got {raw_anchor!r}")
+    eff_rebalance_anchor = raw_anchor
     cfg_brake_default = shadow_cfg.get("consensus_brake_file")
     eff_brake_file = (
         str(consensus_brake_file)
@@ -379,7 +478,14 @@ def run_shadow_step(
         )
     )
 
-    refresh_report: Dict[str, Any] = {"ohlcv": "skipped", "lsr": "skipped", "consensus_brake": "skipped"}
+    refresh_report: Dict[str, Any] = {
+        "ohlcv": "skipped",
+        "funding": "skipped",
+        "cg": "skipped",
+        "cg_pro": "skipped",
+        "lsr": "skipped",
+        "consensus_brake": "skipped",
+    }
     if refresh_ohlcv:
         now_utc = datetime.now(timezone.utc)
         start_dl = (now_utc - timedelta(days=45)).strftime("%Y-%m-%d")
@@ -396,6 +502,63 @@ def run_shadow_step(
             refresh_report["ohlcv"] = dl_counts
         else:
             refresh_report["ohlcv"] = f"unsupported_live_refresh_venue:{venue}"
+
+    if refresh_funding:
+        now_utc = datetime.now(timezone.utc)
+        start_dl = (now_utc - timedelta(days=45)).strftime("%Y-%m-%d")
+        end_dl = (now_utc + timedelta(days=1)).strftime("%Y-%m-%d")
+        if venue == "okx":
+            with redirect_stdout(sys.stderr):
+                refresh_report["funding"] = data_mod.download_funding(
+                    start=start_dl,
+                    end=end_dl,
+                    pairs=pair_list,
+                    funding_dir=eff_funding_dir,
+                    incremental=True,
+                )
+        else:
+            refresh_report["funding"] = f"unsupported_live_refresh_venue:{venue}"
+
+    if refresh_cg:
+        now_utc = datetime.now(timezone.utc)
+        start_dl = (now_utc - timedelta(days=45)).strftime("%Y-%m-%d")
+        end_dl = (now_utc + timedelta(days=1)).strftime("%Y-%m-%d")
+        try:
+            client = CoinglassClient()
+            refresh_report["cg"] = download_coinglass_history(
+                pair_list,
+                timeframe=tf,
+                exchange="OKX" if venue == "okx" else "Binance",
+                start=start_dl,
+                end=end_dl,
+                cg_dir=eff_cg_dir,
+                client=client,
+            )
+        except (ValueError, RuntimeError) as exc:
+            if "COINGLASS_API_KEY" in str(exc):
+                refresh_report["cg"] = "skipped_missing_api_key"
+            else:
+                raise
+
+    if refresh_cg_pro:
+        now_utc = datetime.now(timezone.utc)
+        start_dl = (now_utc - timedelta(days=45)).strftime("%Y-%m-%d")
+        end_dl = (now_utc + timedelta(days=1)).strftime("%Y-%m-%d")
+        try:
+            client = CoinglassClient()
+            refresh_report["cg_pro"] = download_coinglass_pro_history(
+                pair_list,
+                timeframe=tf,
+                start=start_dl,
+                end=end_dl,
+                out_dir=eff_cg_pro_dir,
+                client=client,
+            )
+        except (ValueError, RuntimeError) as exc:
+            if "COINGLASS_API_KEY" in str(exc):
+                refresh_report["cg_pro"] = "skipped_missing_api_key"
+            else:
+                raise
 
     if refresh_lsr:
         try:
@@ -464,6 +627,7 @@ def run_shadow_step(
     if prev_state is not None:
         risk_dict = dict(prev_state["risk_config"])
         risk_dict["exclude_pairs"] = tuple(risk_dict.get("exclude_pairs") or ())
+        risk_dict["rebalance_anchor"] = eff_rebalance_anchor
         risk_cfg = RiskConfig(**risk_dict)
         cap = float(prev_state["capital_usd"])
         min_notional = float(prev_state["min_notional_usd"])
@@ -494,10 +658,53 @@ def run_shadow_step(
             val = shadow_cfg.get(key)
             return cast(val) if val is not None else None
 
+        env_rebal_bars = os.environ.get("RP_REBALANCE_BARS")
+        env_rebal_mins = os.environ.get("RP_REBALANCE_MINUTES")
+        env_rebal_hrs = os.environ.get("RP_REBALANCE_HOURS")
+        has_rebal_override = (
+            rebalance_hours is not None
+            or env_rebal_hrs not in (None, "")
+            or env_rebal_mins not in (None, "")
+            or env_rebal_bars not in (None, "")
+        )
+        eff_rebal_hours = (
+            int(rebalance_hours)
+            if rebalance_hours is not None
+            else (int(env_rebal_hrs) if env_rebal_hrs not in (None, "") else _cfg_or(None, "rebalance_hours", int))
+        )
+        eff_rebal_minutes = (
+            int(env_rebal_mins)
+            if env_rebal_mins not in (None, "")
+            else (
+                None
+                if (rebalance_hours is not None or env_rebal_hrs not in (None, ""))
+                else _cfg_or(None, "rebalance_minutes", int)
+            )
+        )
+        eff_rebal_bars = (
+            int(env_rebal_bars)
+            if env_rebal_bars not in (None, "")
+            else (None if has_rebal_override else _cfg_or(None, "rebalance_bars", int))
+        )
+
+        env_strict_fc = os.environ.get("RP_STRICT_SIDECAR_FAILCLOSED")
+        eff_strict_fc = (
+            bool(strict_sidecar_failclosed)
+            if strict_sidecar_failclosed is not None
+            else (
+                str(env_strict_fc).strip().lower() not in {"0", "false", "no", "off"}
+                if env_strict_fc not in (None, "")
+                else _cfg_or(None, "strict_sidecar_failclosed", bool)
+            )
+        )
+
         risk_cfg = RiskConfig.from_profile(
             str(shadow_cfg.get("risk_profile") or risk_profile),
             timeframe=tf,
-            rebalance_hours=_cfg_or(rebalance_hours, "rebalance_hours", int),
+            rebalance_hours=eff_rebal_hours,
+            rebalance_minutes=eff_rebal_minutes,
+            rebalance_bars=eff_rebal_bars,
+            rebalance_anchor=eff_rebalance_anchor,
             side_mode=_cfg_or(side_mode, "side_mode", str),
             top_k=_cfg_or(top_k, "top_k", int),
             gross_cap=_cfg_or(gross_cap, "gross_cap", float),
@@ -510,6 +717,14 @@ def run_shadow_step(
             stop_mode=_cfg_or(stop_mode, "stop_mode", str),
             risk_per_trade=_cfg_or(risk_per_trade, "risk_per_trade", float),
             leverage_cap=_cfg_or(leverage_cap, "leverage_cap", float),
+            basis=_cfg_or(basis, "basis", str),
+            weighting=_cfg_or(weighting, "weighting", str),
+            ewma_lambda=_cfg_or(ewma_lambda, "ewma_lambda", float),
+            horizon_mode=_cfg_or(horizon_mode, "horizon_mode", str),
+            failclosed_policy=_cfg_or(failclosed_policy, "failclosed_policy", str),
+            tau_cg_cgpro_hours=_cfg_or(tau_cg_cgpro_hours, "tau_cg_cgpro_hours", float),
+            tau_funding_hours=_cfg_or(tau_funding_hours, "tau_funding_hours", float),
+            strict_sidecar_failclosed=eff_strict_fc,
         )
         cap = float(capital_usd if capital_usd is not None else (cfg_payload.get("dry_run_wallet") or 10000.0))
         min_notional = float(min_notional_usd)
@@ -565,23 +780,46 @@ def run_shadow_step(
         "RP_HOLD_BUFFER_K": str(risk_cfg.hold_buffer_k),
         "RP_STOP_MODE": str(risk_cfg.stop_mode),
         "RP_REBALANCE_MINUTES": str(risk_cfg.rebalance_minutes),
+        "RP_REBALANCE_BARS": str(risk_cfg.rebalance_bars),
+        "RP_REBALANCE_ANCHOR": eff_rebalance_anchor,
         "RP_RISK_PER_TRADE": str(risk_cfg.risk_per_trade),
         "RP_MAX_LEVERAGE": str(risk_cfg.leverage_cap),
         "RP_EDGE_MODE": str(risk_cfg.edge_mode),
         "RP_EDGE_LOOKBACK_HOURS": str(risk_cfg.edge_lookback_hours),
         "RP_EDGE_MIN_PERIODS": str(risk_cfg.edge_min_periods),
         "RP_EDGE_DEADBAND": str(risk_cfg.edge_deadband),
+        "RP_BASIS": str(risk_cfg.basis),
+        "RP_WEIGHTING": str(risk_cfg.weighting),
+        "RP_EWMA_LAMBDA": str(risk_cfg.ewma_lambda),
+        "RP_HORIZON_MODE": str(risk_cfg.horizon_mode),
+        "RP_FAILCLOSED_POLICY": str(risk_cfg.failclosed_policy),
+        "RP_TAU_CG_CGPRO_HOURS": str(risk_cfg.tau_cg_cgpro_hours),
+        "RP_TAU_FUNDING_HOURS": str(risk_cfg.tau_funding_hours),
+        "RP_STRICT_SIDECAR_FAILCLOSED": "1" if risk_cfg.strict_sidecar_failclosed else "0",
         "RP_TRADING_START": eff_start_ts.isoformat(),
         "RP_CG_DIR": eff_cg_dir,
+        "RP_CG_PRO_DIR": eff_cg_pro_dir,
         "RP_LSR_DIR": eff_lsr_dir,
         "RP_FUNDING_DIR": eff_funding_dir,
-        "RP_LSR_CROWDING_FILTER": "1" if eff_apply_crowding else "0",
-        "RP_LSR_CROWDING_DAMP": str(eff_crowding_damp),
+        "RP_LSR_CROWDING_FILTER": "0",
         "RP_CONSENSUS_BRAKE_FILE": eff_brake_file,
+    }
+
+    bbo_telemetry = _collect_okx_bbo_telemetry(
+        pair_list,
+        cfg_payload,
+        venue=venue,
+        fetch_live=bool(refresh_ohlcv or refresh_funding or refresh_cg or refresh_cg_pro),
+    )
+    refresh_report["bbo"] = {
+        "source": bbo_telemetry["source"],
+        "pricing_mode": bbo_telemetry["pricing_mode"],
+        "median_spread_bps": bbo_telemetry["median_spread_bps"],
     }
 
     new_slices: List[pd.DataFrame] = []
     appended_orders: List[Dict[str, Any]] = []
+    last_eval_report: Optional[Dict[str, Any]] = None
 
     with _scoped_env(env_map):
         strategy = StrategyCls(config=dict(cfg_payload))
@@ -650,10 +888,12 @@ def run_shadow_step(
                             "notional_usd": round(stake * lev, 4),
                             "stop_pct": float(row0.get("rp_stop_pct", 0.10)),
                             "enter_tag": str(row0.get("enter_tag") or ""),
+                            "bbo_telemetry": bbo_telemetry["by_pair"].get(norm_pair, {}),
                         }
                     )
             if bar_rows:
                 new_slices.append(pd.concat(bar_rows, ignore_index=True))
+        last_eval_report = getattr(strategy, "_live_last_report", None)
 
     if new_slices:
         new_df = pd.concat(new_slices, ignore_index=True)
@@ -682,6 +922,7 @@ def run_shadow_step(
         capital_usd=cap,
         min_notional_usd=min_notional,
         funding_panel=funding_map,
+        holding_mode="fixed_contracts",
     )
 
     latest_ts = pd.Timestamp(combined["date"].max())
@@ -709,10 +950,12 @@ def run_shadow_step(
         "pairs": list(raw_panel.keys()),
         "data_dir": str(resolved_data_dir) if resolved_data_dir is not None else None,
         "cg_dir": eff_cg_dir,
+        "cg_pro_dir": eff_cg_pro_dir,
         "lsr_dir": eff_lsr_dir,
         "funding_dir": eff_funding_dir,
-        "apply_lsr_crowding": eff_apply_crowding,
+        "apply_lsr_crowding": False,
         "lsr_crowding_damp": eff_crowding_damp,
+        "rebalance_anchor": eff_rebalance_anchor,
         "consensus_brake_file": eff_brake_file,
         "trading_start": eff_start_ts.isoformat(),
         "latest_evaluated_bar": latest_ts.isoformat(),
@@ -725,6 +968,13 @@ def run_shadow_step(
         "factor_meta": factor_meta,
         "risk_config": asdict(risk_cfg),
         "refresh": refresh_report,
+        "bbo_telemetry": bbo_telemetry,
+        "failclosed_status": {
+            "failclosed_halt": bool(last_eval_report.get("failclosed_halt", False)) if isinstance(last_eval_report, Mapping) else False,
+            "latest_bar_failclosed_halt": bool(latest_slice.get("rp_failclosed_halt", pd.Series(dtype=bool)).any()),
+            "failclosed_reasons": list(last_eval_report.get("failclosed_reasons", [])) if isinstance(last_eval_report, Mapping) else [],
+            "live_api_latency_status": "未验证 until G1/G4 telemetry runs",
+        },
         "shadow_ledger": ledger,
         "pending_next_open_orders": pending_orders,
         "artifacts": {
@@ -761,6 +1011,12 @@ def reconcile_shadow_vs_backtest(
 
     risk_dict = dict(state["risk_config"])
     risk_dict["exclude_pairs"] = tuple(risk_dict.get("exclude_pairs") or ())
+    rebalance_anchor = str(
+        state.get("rebalance_anchor") or risk_dict.get("rebalance_anchor") or "utc_epoch"
+    ).strip().lower()
+    if rebalance_anchor not in {"utc_epoch", "window_start"}:
+        raise ValueError(f"rebalance_anchor must be 'utc_epoch' or 'window_start', got {rebalance_anchor!r}")
+    risk_dict["rebalance_anchor"] = rebalance_anchor
     risk_cfg = RiskConfig(**risk_dict)
     cap = float(state["capital_usd"])
     min_notional = float(state["min_notional_usd"])
@@ -789,11 +1045,12 @@ def reconcile_shadow_vs_backtest(
         timeframe=str(state["timeframe"]),
         trading_start=trading_start_ts,
         cg_dir=state.get("cg_dir"),
+        cg_pro_dir=state.get("cg_pro_dir"),
         lsr_dir=state.get("lsr_dir"),
         funding_dir=state.get("funding_dir"),
-        apply_lsr_crowding=bool(state.get("apply_lsr_crowding", False)),
-        lsr_crowding_damp=float(state.get("lsr_crowding_damp", 0.5)),
+        apply_lsr_crowding=False,
         consensus_brake=state.get("consensus_brake_file"),
+        strict_sidecar_failclosed=bool(getattr(risk_cfg, "strict_sidecar_failclosed", True)),
     )
     batch_signals["date"] = pd.to_datetime(batch_signals["date"], utc=True).dt.as_unit("ns")
 
@@ -807,6 +1064,7 @@ def reconcile_shadow_vs_backtest(
         capital_usd=cap,
         min_notional_usd=min_notional,
         funding_panel=funding_map,
+        holding_mode="fixed_contracts",
     )
     expected_ledger = simulate_dollar_ledger(
         batch_signals,
@@ -814,6 +1072,7 @@ def reconcile_shadow_vs_backtest(
         capital_usd=cap,
         min_notional_usd=min_notional,
         funding_panel=funding_map,
+        holding_mode="fixed_contracts",
     )
 
     merged_w = shadow_signals[["date", "pair", "rp_target_weight", "rp_side"]].merge(
@@ -838,6 +1097,7 @@ def reconcile_shadow_vs_backtest(
         "shadow_id": shadow_id,
         "reconciled": reconciled,
         "tolerance_usd": float(tolerance_usd),
+        "rebalance_anchor": rebalance_anchor,
         "window": {
             "trading_start": trading_start_ts.isoformat(),
             "latest_bar": max_shadow_ts.isoformat(),
