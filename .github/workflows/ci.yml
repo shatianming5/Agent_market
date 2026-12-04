@@ -34,7 +34,7 @@ jobs:
 
       - name: Import smoke (core modules loadable)
         run: |
-          python -c "import agent_market.factor_lab.mining, agent_market.factor_lab.strategy_loop, agent_market.factor_lab.rank_portfolio"
+          python -c "import agent_market.factor_lab.mining, agent_market.factor_lab.rank_portfolio"
           python -c "from agent_market.factor_hub import Client, Factor"
 
       - name: Factor Lab CLI help

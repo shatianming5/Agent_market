@@ -77,7 +77,7 @@ def _timeframe_delta(timeframe: str) -> tuple[str, pd.Timedelta]:
 
 
 def _normalize_pair(pair: str) -> tuple[str, str, str]:
-    raw = str(pair or "").strip().upper()
+    raw = str(pair or "").strip().upper().split(":", 1)[0]
     if "/" in raw:
         base, quote = raw.split("/", 1)
     elif "_" in raw:

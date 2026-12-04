@@ -1050,12 +1050,15 @@ def download_funding(
     end: str = "2026-04-18",
     pairs: Sequence[str] = None,
     sleep_s: float = 0.2,
+    funding_dir: Path | str | None = None,
+    incremental: bool = False,
 ) -> Dict[str, int]:
     """Download 8h historical perpetual funding rates (Binance Vision monthly archives + Gate recent + native OKX)."""
     from .rank_portfolio_models import snap_funding_timestamp
 
     pairs = list(pairs or DEFAULT_PAIRS)
-    FUNDING_DIR.mkdir(parents=True, exist_ok=True)
+    target_dir = Path(funding_dir) if funding_dir is not None else FUNDING_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT})
     start_s, end_s = _ts(start), _ts(end)
@@ -1093,11 +1096,12 @@ def download_funding(
             return []
 
     for pair in pairs:
-        sym = pair.split("/")[0]
+        norm_pair = str(pair).split(":", 1)[0].strip()
+        sym = norm_pair.split("/")[0]
         symbol = f"{sym}USDT"
         contract = f"{sym}_USDT"
         inst_id = f"{sym}-USDT-SWAP"
-        out = FUNDING_DIR / f"{sym}_USDT-funding.feather"
+        out = target_dir / f"{sym}_USDT-funding.feather"
         print(f"[{sym}] {inst_id}", flush=True)
         existing_df = None
         if out.exists():
@@ -1110,45 +1114,69 @@ def download_funding(
         def _snap_sec(raw_s: int) -> int:
             return int(snap_funding_timestamp(pd.Timestamp(int(raw_s), unit="s", tz="UTC")).value // 1_000_000_000)
 
-        all_rows: Dict[int, float] = {}
-        # 1. Multi-year monthly archive backfill via Binance Vision CDN (zero API rate limit)
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            for items in pool.map(lambda p: _fetch_vision_month(symbol, str(p)), months):
-                for ts_val, fr_val in items:
-                    all_rows[_snap_sec(ts_val)] = fr_val
+        effective_start_s = start_s
+        if incremental and existing_df is not None and not existing_df.empty:
+            max_existing_s = int(existing_df["date"].max().timestamp())
+            effective_start_s = max(start_s, max_existing_s - 3 * 86400)
 
-        # 2. Recent unarchived tail from Gate.io (last 65 days)
-        cursor = max(start_s, eff_end_s - 65 * 86400)
-        while cursor < eff_end_s:
-            win_to = min(cursor + window_sec, eff_end_s)
-            try:
-                r = session.get(
-                    "https://api.gateio.ws/api/v4/futures/usdt/funding_rate",
-                    params={"contract": contract, "from": cursor, "to": win_to, "limit": 100},
+        all_rows: Dict[int, float] = {}
+        okx_only_window = incremental and (eff_end_s - effective_start_s) <= 85 * 86400
+        if not okx_only_window:
+            # 1. Multi-year monthly archive backfill via Binance Vision CDN (zero API rate limit)
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for items in pool.map(lambda p: _fetch_vision_month(symbol, str(p)), months):
+                    for ts_val, fr_val in items:
+                        if ts_val >= effective_start_s:
+                            all_rows[_snap_sec(ts_val)] = fr_val
+
+            # 2. Recent unarchived tail from Gate.io (last 65 days)
+            cursor = max(effective_start_s, eff_end_s - 65 * 86400)
+            while cursor < eff_end_s:
+                win_to = min(cursor + window_sec, eff_end_s)
+                try:
+                    r = session.get(
+                        "https://api.gateio.ws/api/v4/futures/usdt/funding_rate",
+                        params={"contract": contract, "from": cursor, "to": win_to, "limit": 100},
+                        timeout=15,
+                    )
+                    if r.status_code == 200:
+                        for it in r.json():
+                            ts_val = int(it["t"])
+                            if effective_start_s <= ts_val <= eff_end_s:
+                                all_rows[_snap_sec(ts_val)] = float(it.get("r", 0))
+                    cursor = win_to + 1
+                    time.sleep(sleep_s)
+                except Exception as e:
+                    print(f"    err: {e}"); time.sleep(2); cursor = win_to + 1
+
+        # 3. Paginated native OKX settlements via `after` cursor (exact exchange ground truth)
+        try:
+            after_ms: int | None = eff_end_s * 1000 + 1
+            for _ in range(20):
+                params: Dict[str, object] = {"instId": inst_id, "limit": 100}
+                if after_ms is not None:
+                    params["after"] = str(after_ms)
+                r_okx = session.get(
+                    "https://www.okx.com/api/v5/public/funding-rate-history",
+                    params=params,
                     timeout=15,
                 )
-                if r.status_code == 200:
-                    for it in r.json():
-                        ts_val = int(it["t"])
-                        if start_s <= ts_val <= eff_end_s:
-                            all_rows[_snap_sec(ts_val)] = float(it.get("r", 0))
-                cursor = win_to + 1
-                time.sleep(sleep_s)
-            except Exception as e:
-                print(f"    err: {e}"); time.sleep(2); cursor = win_to + 1
-
-        # 3. Overlay recent native OKX settlements (exact exchange ground truth)
-        try:
-            r_okx = session.get(
-                "https://www.okx.com/api/v5/public/funding-rate-history",
-                params={"instId": inst_id, "limit": 100},
-                timeout=15,
-            )
-            if r_okx.status_code == 200:
-                for it in (r_okx.json().get("data") or []):
-                    settle_s = int(it["fundingTime"]) // 1000
-                    if start_s <= settle_s <= eff_end_s:
+                if r_okx.status_code != 200:
+                    break
+                items = (r_okx.json().get("data") or [])
+                if not items:
+                    break
+                oldest_ms: int | None = None
+                for it in items:
+                    f_ms = int(it["fundingTime"])
+                    oldest_ms = f_ms if oldest_ms is None else min(oldest_ms, f_ms)
+                    settle_s = f_ms // 1000
+                    if effective_start_s <= settle_s <= eff_end_s:
                         all_rows[_snap_sec(settle_s)] = float(it["fundingRate"])
+                if oldest_ms is None or oldest_ms <= effective_start_s * 1000 or (after_ms is not None and oldest_ms >= after_ms):
+                    break
+                after_ms = oldest_ms
+                time.sleep(min(sleep_s, 0.15))
         except Exception:
             pass
 

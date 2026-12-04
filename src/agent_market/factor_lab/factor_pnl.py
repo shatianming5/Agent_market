@@ -1,10 +1,11 @@
 """Dollar P&L ledger and per-factor dollar contribution for the rank factor portfolio.
 
-``simulate_dollar_ledger`` replays ``run_research_backtest`` physics (fill at next open, exit at the
-next-next open, ``rp_stop_pct`` stop, ``rp_liq_distance`` liquidation, ``AccountRiskController``) on a
-dollar account and splits every bar into gross P&L, fee, slippage and funding. Positions follow the
-research engine's constant-equity-fraction convention, so with ``min_notional_usd=0`` the end equity is
-exactly ``capital_usd * run_research_backtest(...)["end_equity"]``.
+``simulate_dollar_ledger`` defaults to ``holding_mode="fixed_contracts"`` (holding fixed contract counts between
+weight changes, sizing at ``Close[t]`` and filling at ``Open[t+1]`` to match FMZ / live execution; ``None``
+resolves to ``"fixed_contracts"`` without reading environment variables). Passing ``holding_mode="constant_weight"``
+replays ``run_research_backtest``'s per-bar constant-equity-fraction compounding (with ``min_notional_usd=0``,
+end equity equals ``capital_usd * run_research_backtest(...)["end_equity"]``). Historical Phase 2 scripts live on
+local tag ``archive/gate3-phase3-baseline``.
 
 ``evaluate_factor_dollars`` runs the portfolio once, every factor standalone and every leave-one-out
 portfolio (2M+1 ledgers; M=1 needs one) and labels each factor with a ``pnl_verdict``.
@@ -21,21 +22,24 @@ import pandas as pd
 
 from agent_market import paths as repo_paths
 
+from . import purification
 from .rank_portfolio import (
-    DEFAULT_FUNDING_8H, DEFAULT_TAG, RISK_PROFILE_AGGRESSIVE, AccountRiskController, RiskConfig, SelectedFactor,
+    DEFAULT_FUNDING_8H, DEFAULT_TAG, RISK_PROFILE_UNIFIED, RiskConfig, SelectedFactor,
     _candidate_state_manifest, _coerce_utc_timestamp, _eval_expression_by_pair, _factor_score, factor_direction,
-    _hold_spans, _load_funding_panel, _resolve_rank_pair_universe, _settlements, _warmup_start_for_rank_signals, _xs_z,
-    add_risk_columns, panel_warmup_report,
+    _funding_times_by_pair, _hold_spans, _load_funding_panel, _resolve_rank_pair_universe, _settlements,
+    _warmup_start_for_rank_signals, _xs_z,
+    add_risk_columns, build_horizon_signal, panel_warmup_report,
     build_rank_signals, load_candidates, load_feature_panel, load_venue_ohlcv,
 )
+from .rank_portfolio_signals import _mad_zscore_xs_2d
 from .mining_state import _portfolio_gate_rank_kwargs
 from .timeframes import manifest_matches_profile, normalize_timeframe
 
 VAMPIRE_VERDICTS = frozenset({"fee_vampire", "loser"})  # pruned by `mine` on VAL3
 
 
-def _side_returns(df: pd.DataFrame, *, use_stop: bool = True) -> pd.DataFrame:
-    """Per-row long/short bar return with liquidation and optional stop rules."""
+def _side_returns(df: pd.DataFrame) -> pd.DataFrame:
+    """Per-row long/short bar return with liquidation check."""
     by_pair = df.groupby("pair", sort=False)
     next_open, nn_open = by_pair["open"].shift(-1), by_pair["open"].shift(-2)
     next_high, next_low = by_pair["high"].shift(-1), by_pair["low"].shift(-1)
@@ -43,17 +47,14 @@ def _side_returns(df: pd.DataFrame, *, use_stop: bool = True) -> pd.DataFrame:
     entry = next_open.where(next_open > 0, df["close"])  # research: `next_open or close`, then close if <= 0
     entry = entry.where(entry > 0, df["close"])
     denom = np.maximum(entry, 1e-12)
-    stop = df["rp_stop_pct"].astype(float).replace(0.0, 0.02)
     liq = df["rp_liq_distance"].astype(float).replace(0.0, 999.0)
     finite = np.isfinite(ret.to_numpy())
     out = pd.DataFrame(index=df.index)
     for side, adverse, raw in (("long", (entry - next_low) / denom, ret), ("short", (next_high - entry) / denom, -ret)):
         hit_liq = (adverse >= liq).to_numpy()
-        hit_stop = (~hit_liq) & (adverse >= stop).to_numpy() if use_stop else np.zeros(len(df), dtype=bool)
-        value = np.where(hit_liq, -liq, np.where(hit_stop, -stop, raw))
+        value = np.where(hit_liq, -liq, raw)
         out[f"{side}_ret"] = np.where(finite, value, np.nan)
         out[f"{side}_liq"] = hit_liq & finite
-        out[f"{side}_stop"] = hit_stop & finite
     return out
 
 
@@ -72,21 +73,24 @@ def simulate_dollar_ledger(
     capital_usd: float = 10000.0,
     min_notional_usd: float = 10.0,
     funding_panel: Optional[Mapping[Tuple[str, pd.Timestamp], float]] = None,
+    close_terminal_bar: bool = False,
+    holding_mode: str | None = "fixed_contracts",
 ) -> Dict[str, Any]:
     capital, min_notional = float(capital_usd), float(min_notional_usd)
     if not capital > 0:
         raise ValueError(f"capital_usd must be > 0, got {capital_usd}")
     if not min_notional >= 0:
         raise ValueError(f"min_notional_usd must be >= 0, got {min_notional_usd}")
-    has_rebalance = "rp_rebalance" in signals.columns
-    cols = ["date", "pair", "open", "high", "low", "close", "rp_target_weight", "rp_stop_pct", "rp_liq_distance"]
-    if has_rebalance:
-        cols.append("rp_rebalance")
+    raw_mode = "fixed_contracts" if holding_mode is None else holding_mode
+    mode = str(raw_mode).strip().lower()
+    if mode not in {"fixed_contracts", "constant_weight"}:
+        raise ValueError(f"holding_mode must be 'fixed_contracts' or 'constant_weight', got {raw_mode!r}")
+    cols = ["date", "pair", "open", "high", "low", "close", "rp_target_weight", "rp_liq_distance"]
     df = signals[cols].copy()
     df["date"] = pd.to_datetime(df["date"], utc=True)
     df = df.sort_values(["pair", "date"]).reset_index(drop=True)
-    use_stop = str(getattr(cfg, "stop_mode", "stateful") or "stateful").strip().lower() != "none"
-    side = _side_returns(df, use_stop=use_stop)
+    side = _side_returns(df)
+    next_open_s = df.groupby("pair", sort=False)["open"].shift(-1)
     dates = np.sort(df["date"].unique())
     pairs = sorted(df["pair"].astype(str).unique())
     di = np.searchsorted(dates, df["date"].to_numpy())
@@ -99,80 +103,167 @@ def simulate_dollar_ledger(
         return out
 
     target = grid(df["rp_target_weight"].fillna(0.0).astype(float).to_numpy(), 0.0)
-    rebal_grid = grid(df["rp_rebalance"].fillna(False).astype(bool).to_numpy(), False) if has_rebalance else None
+    if mode == "constant_weight" and close_terminal_bar and target.shape[0] > 0:
+        target[-1, :] = 0.0
     long_ret, short_ret = grid(side["long_ret"].to_numpy(), np.nan), grid(side["short_ret"].to_numpy(), np.nan)
     long_liq, short_liq = grid(side["long_liq"].to_numpy(), False), grid(side["short_liq"].to_numpy(), False)
-    long_stop, short_stop = grid(side["long_stop"].to_numpy(), False), grid(side["short_stop"].to_numpy(), False)
+    open_grid = grid(df["open"].astype(float).to_numpy(), np.nan)
+    close_grid = grid(df["close"].astype(float).to_numpy(), np.nan)
+    next_open_grid = grid(next_open_s.astype(float).to_numpy(), np.nan)
+    horizon_live = np.isfinite(long_ret) | np.isfinite(short_ret)
     span_start, span_end = (grid(s.to_numpy(), pd.NaT) for s in _hold_spans(df))
     funding = funding_panel if funding_panel is not None else _load_funding_panel(pairs)
+    pair_funding_times = _funding_times_by_pair(funding)
     norm_pairs = [p.upper().replace(" ", "") for p in pairs]
     fee_rate, slip_rate = float(cfg.fee_rate), float(cfg.slippage)
 
-    controller = AccountRiskController(cfg)
     equity = capital
     prev = np.zeros(len(pairs))
-    stopped_side = np.zeros(len(pairs), dtype=np.int8)
     totals = dict(gross=0.0, fee=0.0, slip=0.0, funding=0.0)
     pair_net = np.zeros(len(pairs))
     curve: List[float] = []
     bar_pnl: List[float] = []
     bar_dates: List[float | pd.Timestamp] = []
-    trades = skips = liquidations = stop_exits = active_bars = wins = 0
+    trades = skips = liquidations = active_bars = wins = 0
     terminated_at: Any = None
-    for t, raw_date in enumerate(dates):
-        date = pd.Timestamp(raw_date)
-        status = controller.update(date, equity / capital)
-        w = target[t].copy()
-        if rebal_grid is not None:
-            stopped_side = np.where(rebal_grid[t], 0, stopped_side)
-            latched = (~rebal_grid[t]) & (stopped_side != 0) & (np.sign(w) == stopped_side)
-            w = np.where(latched, 0.0, w)
-        if not status.allow_new_entries:
-            w[:] = 0.0
-        elif status.gross_cap is not None:
-            gross_w = float(np.abs(w).sum())
-            if gross_w > float(status.gross_cap) and gross_w > 0:
-                w *= float(status.gross_cap) / gross_w
-        if min_notional > 0:
-            opening = (np.abs(prev) <= 1e-12) & (np.abs(w) > 1e-12) & (np.abs(w) * equity < min_notional)
-            delta = np.abs(w - prev) * equity
-            adjust = (np.abs(prev) > 1e-12) & (np.abs(w) > 1e-12) & (delta > 0) & (delta < min_notional)
-            skips += int(opening.sum() + adjust.sum())
-            w = np.where(opening, 0.0, np.where(adjust, prev, w))
-        ret = np.where(w > 0, long_ret[t], short_ret[t])
-        live = (np.abs(w) > 0) & np.isfinite(ret)
-        gross = np.where(live, np.abs(w) * np.nan_to_num(ret) * equity, 0.0)
-        liq = live & np.where(w > 0, long_liq[t], short_liq[t])
-        hit_stop = live & np.where(w > 0, long_stop[t], short_stop[t])
-        if liq.any():
-            liquidations += int(liq.sum())
-            terminated_at = date
-        stop_exits += int(hit_stop.sum())
-        fund = np.zeros(len(pairs))
-        held = np.flatnonzero(np.abs(prev) >= 1e-9)
-        for j in held:  # positive rate: longs pay, shorts receive
-            for instant in _settlements(span_start[t - 1, j], span_end[t - 1, j]):
-                fund[j] += prev[j] * equity * funding.get((norm_pairs[j], instant), DEFAULT_FUNDING_8H)
-        turnover = (np.abs(w - prev) + np.where(hit_stop, np.abs(w), 0.0)) * equity
-        fee, slip = turnover * fee_rate, turnover * slip_rate
-        trades += int(((np.abs(prev) <= 1e-12) & (np.abs(w) > 1e-12)).sum())
-        for key, vec in (("gross", gross), ("fee", fee), ("slip", slip), ("funding", fund)):
-            totals[key] += float(vec.sum())
-        pair_net += gross - fee - slip - fund
-        new_equity = max(0.0, equity + float((gross - fee - slip - fund).sum()))
-        if np.abs(w).sum() > 0 or held.size:
-            active_bars += 1
-            wins += int(new_equity > equity)
-        bar_pnl.append(new_equity - equity)
-        bar_dates.append(date)
-        equity = new_equity
-        curve.append(equity)
-        controller.update(date, equity / capital)
-        if rebal_grid is not None:
-            stopped_side = np.where(hit_stop, np.sign(w).astype(np.int8), stopped_side)
-        prev = np.where(hit_stop, 0.0, w)
-        if terminated_at is not None:
-            break
+    if mode == "constant_weight":
+        for t, raw_date in enumerate(dates):
+            date = pd.Timestamp(raw_date)
+            w = target[t].copy()
+            if min_notional > 0:
+                opening = (np.abs(prev) <= 1e-12) & (np.abs(w) > 1e-12) & (np.abs(w) * equity < min_notional)
+                delta = np.abs(w - prev) * equity
+                adjust = (np.abs(prev) > 1e-12) & (np.abs(w) > 1e-12) & (delta > 0) & (delta < min_notional)
+                skips += int(opening.sum() + adjust.sum())
+                w = np.where(opening, 0.0, np.where(adjust, prev, w))
+            ret = np.where(w > 0, long_ret[t], short_ret[t])
+            live = (np.abs(w) > 0) & np.isfinite(ret)
+            gross = np.where(live, np.abs(w) * np.nan_to_num(ret) * equity, 0.0)
+            liq = live & np.where(w > 0, long_liq[t], short_liq[t])
+            if liq.any():
+                liquidations += int(liq.sum())
+                terminated_at = date
+            fund = np.zeros(len(pairs))
+            held = np.flatnonzero(np.abs(prev) >= 1e-9)
+            for j in held:  # positive rate: longs pay, shorts receive
+                for instant in _settlements(span_start[t - 1, j], span_end[t - 1, j], pair_funding_times.get(norm_pairs[j])):
+                    fund[j] += prev[j] * equity * funding.get((norm_pairs[j], instant), DEFAULT_FUNDING_8H)
+            turnover = np.abs(w - prev) * equity
+            fee, slip = turnover * fee_rate, turnover * slip_rate
+            trades += int(((np.abs(prev) <= 1e-12) & (np.abs(w) > 1e-12)).sum())
+            for key, vec in (("gross", gross), ("fee", fee), ("slip", slip), ("funding", fund)):
+                totals[key] += float(vec.sum())
+            pair_net += gross - fee - slip - fund
+            new_equity = max(0.0, equity + float((gross - fee - slip - fund).sum()))
+            if np.abs(w).sum() > 0 or held.size:
+                active_bars += 1
+                wins += int(new_equity > equity)
+            bar_pnl.append(new_equity - equity)
+            bar_dates.append(date)
+            equity = new_equity
+            curve.append(equity)
+            prev = w
+            if terminated_at is not None:
+                break
+    else:
+        pos_qty = np.zeros(len(pairs), dtype=np.float64)
+        applied_w = np.zeros(len(pairs), dtype=np.float64)
+        for t, raw_date in enumerate(dates):
+            if not horizon_live[t].any():
+                if close_terminal_bar and np.any(np.abs(pos_qty) > 1e-12):
+                    date = pd.Timestamp(raw_date)
+                    fill_px = np.where(
+                        np.isfinite(next_open_grid[t]) & (next_open_grid[t] > 0),
+                        next_open_grid[t],
+                        np.where(np.isfinite(open_grid[t]) & (open_grid[t] > 0), open_grid[t], 0.0),
+                    )
+                    close_turn = np.where(np.abs(pos_qty) > 1e-12, np.abs(pos_qty) * fill_px, 0.0)
+                    c_fee, c_slip = close_turn * fee_rate, close_turn * slip_rate
+                    c_fund = np.zeros(len(pairs), dtype=np.float64)
+                    if t > 0:
+                        held_c = np.flatnonzero(np.abs(pos_qty) >= 1e-12)
+                        for j in held_c:
+                            px_f = float(open_grid[t, j]) if np.isfinite(open_grid[t, j]) else 0.0
+                            if px_f > 0.0:
+                                for instant in _settlements(
+                                    span_start[t - 1, j], span_end[t - 1, j], pair_funding_times.get(norm_pairs[j])
+                                ):
+                                    c_fund[j] += pos_qty[j] * px_f * funding.get(
+                                        (norm_pairs[j], instant), DEFAULT_FUNDING_8H
+                                    )
+                    totals["fee"] += float(c_fee.sum())
+                    totals["slip"] += float(c_slip.sum())
+                    totals["funding"] += float(c_fund.sum())
+                    pair_net += -c_fee - c_slip - c_fund
+                    new_equity = max(0.0, equity - float((c_fee + c_slip + c_fund).sum()))
+                    active_bars += 1
+                    wins += int(new_equity > equity)
+                    bar_pnl.append(new_equity - equity)
+                    bar_dates.append(date)
+                    equity = new_equity
+                    curve.append(equity)
+                break
+            date = pd.Timestamp(raw_date)
+            w = target[t].copy()
+
+            prev_pos_qty = pos_qty.copy()
+            turnover = np.zeros(len(pairs), dtype=np.float64)
+            changed = np.flatnonzero(np.abs(w - applied_w) > 1e-12)
+            for j in sorted(changed.tolist(), key=lambda idx_j: abs(float(w[idx_j]))):
+                wj = float(w[j])
+                cur_q = float(pos_qty[j])
+                next_px = float(next_open_grid[t, j]) if np.isfinite(next_open_grid[t, j]) else 0.0
+                close_px = float(close_grid[t, j]) if np.isfinite(close_grid[t, j]) else 0.0
+                if abs(wj) <= 1e-12:
+                    if next_px <= 0.0:
+                        continue
+                    target_q = 0.0
+                else:
+                    if close_px <= 0.0 or next_px <= 0.0:
+                        continue
+                    target_q = (wj * equity) / close_px
+                    if min_notional > 0 and abs(target_q - cur_q) * close_px < min_notional:
+                        skips += 1
+                        continue
+                if abs(cur_q) <= 1e-12 and abs(target_q) > 1e-12:
+                    trades += 1
+                turnover[j] += abs(target_q - cur_q) * next_px
+                pos_qty[j] = 0.0 if abs(wj) <= 1e-12 else target_q
+                applied_w[j] = 0.0 if abs(wj) <= 1e-12 else wj
+
+            notional_open = np.abs(pos_qty) * np.where(np.isfinite(next_open_grid[t]), next_open_grid[t], 0.0)
+            ret = np.where(pos_qty > 0, long_ret[t], np.where(pos_qty < 0, short_ret[t], np.nan))
+            live = (np.abs(pos_qty) > 1e-12) & np.isfinite(ret)
+            gross = np.where(live, notional_open * np.nan_to_num(ret), 0.0)
+            liq = live & np.where(pos_qty > 0, long_liq[t], short_liq[t])
+            if liq.any():
+                liquidations += int(liq.sum())
+                terminated_at = date
+            fund = np.zeros(len(pairs), dtype=np.float64)
+            held = np.flatnonzero(np.abs(prev_pos_qty) >= 1e-12)
+            if t > 0 and held.size:
+                for j in held:  # positive rate: longs pay, shorts receive
+                    px_f = float(open_grid[t, j]) if np.isfinite(open_grid[t, j]) else 0.0
+                    if px_f <= 0.0:
+                        continue
+                    for instant in _settlements(
+                        span_start[t - 1, j], span_end[t - 1, j], pair_funding_times.get(norm_pairs[j])
+                    ):
+                        fund[j] += prev_pos_qty[j] * px_f * funding.get((norm_pairs[j], instant), DEFAULT_FUNDING_8H)
+            fee, slip = turnover * fee_rate, turnover * slip_rate
+            for key, vec in (("gross", gross), ("fee", fee), ("slip", slip), ("funding", fund)):
+                totals[key] += float(vec.sum())
+            pair_net += gross - fee - slip - fund
+            new_equity = max(0.0, equity + float((gross - fee - slip - fund).sum()))
+            if np.abs(pos_qty).sum() > 1e-12 or held.size:
+                active_bars += 1
+                wins += int(new_equity > equity)
+            bar_pnl.append(new_equity - equity)
+            bar_dates.append(date)
+            equity = new_equity
+            curve.append(equity)
+            if terminated_at is not None:
+                break
 
     eq = np.asarray([capital] + curve)
     high = np.maximum.accumulate(eq)
@@ -187,6 +278,7 @@ def simulate_dollar_ledger(
     by_pair = sorted(zip(pairs, pair_net.tolist()), key=lambda kv: kv[1], reverse=True)
     positive = [v for _, v in by_pair if v > 0]
     return {
+        "holding_mode": mode,
         "start_capital_usd": capital,
         "end_equity_usd": float(equity),
         "net_pnl_usd": float(net),
@@ -210,7 +302,6 @@ def simulate_dollar_ledger(
         "active_bars": int(active_bars),
         "win_bar_rate": float(wins / active_bars) if active_bars else 0.0,
         "min_notional_skips": int(skips),
-        "stop_exits": int(stop_exits),
         "simulated_liquidations": int(liquidations),
         "liquidation_terminated_at": str(terminated_at) if terminated_at is not None else None,
         "periods": len(curve),
@@ -259,17 +350,88 @@ STANDALONE_KEYS = ("gross_pnl_usd", "net_pnl_usd", "fee_usd", "slippage_usd", "f
                    "total_friction_usd", "max_drawdown_usd", "trades", "min_notional_skips")
 
 
-def _weighted_scores(panel: pd.DataFrame, factors: Sequence[SelectedFactor]
-                     ) -> Tuple[List[pd.Series], List[Dict[str, str]]]:
+def _require_explicit_window(start: Any, end: Any, caller: str) -> Tuple[pd.Timestamp, pd.Timestamp]:
+    if start in (None, "") or end in (None, ""):
+        raise ValueError(f"{caller} requires explicit start and end timestamps (silent defaults are disabled)")
+    s_ts = _coerce_utc_timestamp(start)
+    e_ts = _coerce_utc_timestamp(end)
+    if s_ts is None or e_ts is None or e_ts <= s_ts:
+        raise ValueError(f"{caller} requires valid window start < end, got start={start!r}, end={end!r}")
+    return s_ts, e_ts
+
+
+def _weighted_scores(
+    panel: pd.DataFrame,
+    factors: Sequence[SelectedFactor],
+    cfg: Optional[RiskConfig] = None,
+) -> Tuple[List[pd.Series], List[Dict[str, str]]]:
+    basis = str(getattr(cfg, "basis", "lean_k2") or "lean_k2").strip().lower() if cfg is not None else "raw"
+    horizon_mode = (
+        str(getattr(cfg, "horizon_mode", "mh_decay_roll_4h_12h_24h") or "mh_decay_roll_4h_12h_24h").strip().lower()
+        if cfg is not None
+        else "single_4h"
+    )
     zs: List[pd.Series] = []
     errors: List[Dict[str, str]] = []
-    for f in factors:  # an unevaluable factor contributes zero, as in compute_ensemble_scores
+
+    dates = np.sort(pd.to_datetime(panel["date"], utc=True).unique())
+    pairs = sorted(panel["__pair__"].astype(str).unique())
+    t_cnt, n_cnt = len(dates), len(pairs)
+    t_codes = np.searchsorted(dates, pd.to_datetime(panel["date"], utc=True).to_numpy())
+    p_codes = np.searchsorted(np.asarray(pairs, dtype=object), panel["__pair__"].astype(str).to_numpy())
+
+    if {"close", "volume"}.issubset(panel.columns):
+        close_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+        vol_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+        close_2d[t_codes, p_codes] = pd.to_numeric(panel["close"], errors="coerce").to_numpy(dtype=np.float64)
+        vol_2d[t_codes, p_codes] = pd.to_numeric(panel["volume"], errors="coerce").to_numpy(dtype=np.float64)
+        active_2d = np.isfinite(close_2d) & (close_2d > 0.0) & np.isfinite(vol_2d) & (vol_2d > 0.0)
+    elif "close" in panel.columns:
+        close_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+        close_2d[t_codes, p_codes] = pd.to_numeric(panel["close"], errors="coerce").to_numpy(dtype=np.float64)
+        active_2d = np.isfinite(close_2d) & (close_2d > 0.0)
+    else:
+        active_2d = np.ones((t_cnt, n_cnt), dtype=bool)
+
+    exposures_3d: Optional[np.ndarray] = None
+    if basis in {"lean_k2", "lean_k3"} and "close" in panel.columns:
+        close_exp = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+        close_exp[t_codes, p_codes] = pd.to_numeric(panel["close"], errors="coerce").to_numpy(dtype=np.float64)
+        rv_72_2d: Optional[np.ndarray] = None
+        if "rv_72" in panel.columns:
+            rv_72_2d = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+            rv_72_2d[t_codes, p_codes] = pd.to_numeric(panel["rv_72"], errors="coerce").to_numpy(dtype=np.float64)
         try:
-            raw = _eval_expression_by_pair(panel, f.expression) * float(f.direction)
-            zs.append(_xs_z(raw, panel["date"]) * float(f.weight))
+            exposures_3d, _ = purification.build_lean_exposures(
+                close_exp,
+                pairs,
+                rv_72=rv_72_2d,
+                active_mask=active_2d,
+            )
+        except Exception:
+            exposures_3d = None
+
+    for f in factors:
+        try:
+            raw = _eval_expression_by_pair(panel, f.expression)
+            directed = pd.to_numeric(raw, errors="coerce").to_numpy(dtype=np.float64) * float(f.direction)
+            mat = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
+            mat[t_codes, p_codes] = directed
+            mat = np.where(active_2d & np.isfinite(mat), mat, np.nan)
+            if basis not in {"raw", "off", "none"}:
+                mat = purification.neutralize_xs(
+                    mat,
+                    exposures_3d=exposures_3d,
+                    basis=basis,
+                    active_mask=active_2d,
+                )
+            if horizon_mode not in {"single_4h", "single"}:
+                mat = build_horizon_signal(mat, horizon_mode)
+            z_mat = _mad_zscore_xs_2d(mat)
+            zs.append(pd.Series(z_mat[t_codes, p_codes] * float(f.weight), index=panel.index, dtype="float64"))
         except Exception as exc:  # noqa: BLE001
             errors.append({"name": f.name, "expression": f.expression, "error": str(exc)[:240]})
-            zs.append(pd.Series(0.0, index=panel.index))
+            zs.append(pd.Series(np.nan, index=panel.index, dtype="float64"))
     return zs, errors
 
 
@@ -278,6 +440,8 @@ def _score_signals(panel: pd.DataFrame, venue: pd.DataFrame, score: pd.Series, c
     frame = panel[["date", "__pair__"]].copy()
     frame["rp_score"] = score.replace([np.inf, -np.inf], np.nan)
     frame["rp_score_z"] = _xs_z(frame["rp_score"], frame["date"])
+    frame.attrs["rp_purified"] = str(getattr(cfg, "basis", "lean_k2")).lower() not in {"raw", "off", "none"}
+    frame.attrs["rp_horizon_applied"] = str(getattr(cfg, "horizon_mode", "mh_decay_roll_4h_12h_24h")).lower() not in {"single_4h", "single"}
     return build_rank_signals(frame, venue, cfg, trading_start=trading_start)[0]
 
 
@@ -296,7 +460,7 @@ def portfolio_signals(
     panel = feature_panel.copy()
     panel["date"] = pd.to_datetime(panel["date"], utc=True)
     venue = add_risk_columns(venue_panel, timeframe=cfg.timeframe)
-    zs, errors = _weighted_scores(panel, factors)
+    zs, errors = _weighted_scores(panel, factors, cfg)
     return _score_signals(panel, venue, sum(zs[1:], zs[0]), cfg, trading_start), errors
 
 
@@ -310,6 +474,7 @@ def evaluate_factor_dollars(
     min_notional_usd: float = 10.0,
     funding_panel: Optional[Mapping[Tuple[str, pd.Timestamp], float]] = None,
     trading_start: Optional[Any] = None,
+    holding_mode: str | None = None,
 ) -> Dict[str, Any]:
     if not factors:
         raise ValueError("evaluate_factor_dollars needs at least one factor")
@@ -317,19 +482,23 @@ def evaluate_factor_dollars(
     panel["date"] = pd.to_datetime(panel["date"], utc=True)
     venue = add_risk_columns(venue_panel, timeframe=cfg.timeframe)  # once; build_rank_signals then reuses it
     funding = funding_panel if funding_panel is not None else _load_funding_panel(venue["__pair__"].unique())
-    zs, errors = _weighted_scores(panel, factors)
+    zs, errors = _weighted_scores(panel, factors, cfg)
 
     def run(score: pd.Series) -> Dict[str, Any]:
         signals = _score_signals(panel, venue, score, cfg, trading_start)
         return simulate_dollar_ledger(signals, cfg, capital_usd=capital_usd, min_notional_usd=min_notional_usd,
-                                      funding_panel=funding)
+                                      funding_panel=funding, holding_mode=holding_mode)
 
     total = sum(zs[1:], zs[0])
     portfolio = run(total)
     rows = []
-    for f, z in zip(factors, zs):
+    for idx_f, (f, z) in enumerate(zip(factors, zs)):
         alone = portfolio if len(factors) == 1 else run(z)
-        without = None if len(factors) == 1 else run(total - z)
+        if len(factors) == 1:
+            without = None
+        else:
+            others = [z_j for j, z_j in enumerate(zs) if j != idx_f]
+            without = run(sum(others[1:], others[0]))
         marginal = portfolio["net_pnl_usd"] - (without["net_pnl_usd"] if without else 0.0)
         row = {"name": f.name, "expression": f.expression, "direction": f.direction, "weight": f.weight,
                **{f"standalone_{k}": alone[k] for k in STANDALONE_KEYS},
@@ -402,9 +571,8 @@ def write_factor_pnl(report: Mapping[str, Any], out_dir: Path, *, stem: str = "f
 
 
 def mining_risk_config(cfg: Any) -> RiskConfig:
-    """mine's portfolio risk settings: ``_portfolio_gate_rank_kwargs`` on the aggressive profile, whose ``RP_*``
-    environment overrides apply too."""
-    return RiskConfig.from_profile(RISK_PROFILE_AGGRESSIVE, timeframe=cfg.timeframe, **_portfolio_gate_rank_kwargs(cfg))
+    """mine's portfolio risk settings: ``_portfolio_gate_rank_kwargs`` on the unified profile."""
+    return RiskConfig.from_profile(RISK_PROFILE_UNIFIED, timeframe=cfg.timeframe, **_portfolio_gate_rank_kwargs(cfg))
 
 
 def _mining_window_inputs(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
@@ -412,6 +580,7 @@ def _mining_window_inputs(panel: pd.DataFrame, candidates: Sequence[Any], cfg: A
     """Rows of ``panel`` strictly before ``end`` with the rank-export warm-up before ``start``, mine's
     portfolio risk settings (``_portfolio_gate_rank_kwargs``) and the warm-up report, which says whether the
     panel reaches back that far."""
+    _require_explicit_window(start, end, "_mining_window_inputs")
     risk_cfg = mining_risk_config(cfg)
     factors = factors_from_candidates(candidates)
     load_start, warmup = _warmup_start_for_rank_signals(str(start), risk_cfg, [f.expression for f in factors])
@@ -422,19 +591,65 @@ def _mining_window_inputs(panel: pd.DataFrame, candidates: Sequence[Any], cfg: A
     return sub, venue, factors, risk_cfg, warmup
 
 
-def mining_window_dollars(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
-                          ) -> Dict[str, Any]:
+def _candidate_expressions(candidates: Sequence[Any]) -> List[str]:
+    return [str(c["expression"] if isinstance(c, Mapping) else getattr(c, "expression", c)) for c in candidates]
+
+
+def mining_window_dollars(
+    panel: pd.DataFrame,
+    candidates: Sequence[Any],
+    cfg: Any,
+    *,
+    start: Any,
+    end: Any,
+    window_role: str = "window",
+    holding_mode: str | None = None,
+) -> Dict[str, Any]:
     """Ledger for mine's frozen selection on rows of ``panel`` strictly before ``end``, trading from ``start``."""
+    _require_explicit_window(start, end, "mining_window_dollars")
+    from . import holdout_audit
+
+    if holdout_audit._should_record_look():  # noqa: SLF001
+        holdout_audit.record_window_look(
+            getattr(cfg, "tag", "mining_window_dollars"),
+            start,
+            end,
+            source="factor_pnl.mining_window_dollars",
+            fingerprint_payload={"n_candidates": len(candidates), "expressions": _candidate_expressions(candidates)},
+            window_role=window_role,
+            top_level=True,
+        )
     sub, venue, factors, risk_cfg, warmup = _mining_window_inputs(panel, candidates, cfg, start=start, end=end)
     report = evaluate_factor_dollars(sub, venue, factors, risk_cfg, capital_usd=float(cfg.capital_usd),
-                                     min_notional_usd=float(cfg.min_notional_usd), trading_start=start)
+                                     min_notional_usd=float(cfg.min_notional_usd), trading_start=start,
+                                     holding_mode=holding_mode)
     return {**report, "signal_warmup": warmup}
 
 
-def mining_window_signals(panel: pd.DataFrame, candidates: Sequence[Any], cfg: Any, *, start: Any, end: Any
-                          ) -> Tuple[pd.DataFrame, List[Dict[str, str]], RiskConfig, Dict[str, Any]]:
+def mining_window_signals(
+    panel: pd.DataFrame,
+    candidates: Sequence[Any],
+    cfg: Any,
+    *,
+    start: Any,
+    end: Any,
+    window_role: str = "window",
+) -> Tuple[pd.DataFrame, List[Dict[str, str]], RiskConfig, Dict[str, Any]]:
     """The target weights behind ``mining_window_dollars``' portfolio row (the FMZ gate replays them), the
     factors that failed to evaluate, the risk settings and the warm-up report."""
+    _require_explicit_window(start, end, "mining_window_signals")
+    from . import holdout_audit
+
+    if holdout_audit._should_record_look():  # noqa: SLF001
+        holdout_audit.record_window_look(
+            getattr(cfg, "tag", "mining_window_signals"),
+            start,
+            end,
+            source="factor_pnl.mining_window_signals",
+            fingerprint_payload={"n_candidates": len(candidates), "expressions": _candidate_expressions(candidates)},
+            window_role=window_role,
+            top_level=True,
+        )
     sub, venue, factors, risk_cfg, warmup = _mining_window_inputs(panel, candidates, cfg, start=start, end=end)
     signals, errors = portfolio_signals(sub, venue, factors, risk_cfg, trading_start=start)
     return signals, errors, risk_cfg, warmup
@@ -448,19 +663,25 @@ def run_factor_pnl(
     capital_usd: float = 10000.0,
     min_notional_usd: float = 10.0,
     venue: str = "okx",
-    timeframe: str = "1h",
+    timeframe: str = "4h",
     data_venue: str = "auto",
     pairs: Optional[str] = None,
     n: int = 30,
-    risk_profile: str = RISK_PROFILE_AGGRESSIVE,
+    risk_profile: str = RISK_PROFILE_UNIFIED,
     start: Optional[str] = None,
     end: Optional[str] = None,
     fee_rate: Optional[float] = None,
     slippage: Optional[float] = None,
     out_dir: Optional[str] = None,
+    basis: str = "lean_k2",
+    weighting: str = "top_k_2",
+    ewma_lambda: float = 0.0,
+    horizon_mode: str = "mh_decay_roll_4h_12h_24h",
+    window_role: str = "window",
     **risk_overrides: Any,
 ) -> Dict[str, Any]:
     """CLI entry: the first ``n`` candidates as given (no selection gates), feature/venue resolution as rank-export."""
+    _require_explicit_window(start, end, "run_factor_pnl")
     tf = normalize_timeframe(timeframe)
     source = expressions_file or candidate_state
     feature_venue = str(data_venue or "auto").strip().lower()
@@ -477,11 +698,36 @@ def run_factor_pnl(
     factors = factors_from_candidates(candidates[: int(n)])
     pair_list, pair_report = _resolve_rank_pair_universe(tag=tag, candidate_state=source, timeframe=tf,
                                                          feature_venue=feature_venue, pairs=pairs)
-    cfg = RiskConfig.from_profile(risk_profile, timeframe=tf, **risk_overrides)
+    cfg = RiskConfig.from_profile(
+        risk_profile,
+        timeframe=tf,
+        basis=basis,
+        weighting=weighting,
+        ewma_lambda=ewma_lambda,
+        horizon_mode=horizon_mode,
+        **risk_overrides,
+    )
     if fee_rate is not None:
         cfg.fee_rate = float(fee_rate)
     if slippage is not None:
         cfg.slippage = float(slippage)
+    from . import holdout_audit
+
+    if holdout_audit._should_record_look():  # noqa: SLF001
+        holdout_audit.record_window_look(
+            tag,
+            start,
+            end,
+            source="factor_pnl.run_factor_pnl",
+            fingerprint_payload={
+                "venue": venue,
+                "timeframe": tf,
+                "n_factors": len(factors),
+                "expressions": [f.expression for f in factors],
+            },
+            window_role=window_role,
+            top_level=True,
+        )
     load_start, warmup = _warmup_start_for_rank_signals(start, cfg, [f.expression for f in factors])
     feature_panel = load_feature_panel(pairs=pair_list, timeframe=tf, data_venue=feature_venue, start=load_start,
                                        end=end)

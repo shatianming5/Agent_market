@@ -40,14 +40,15 @@ DEFAULT_PAIRS = [
     "DOGE/USDT", "ADA/USDT", "AVAX/USDT", "LINK/USDT", "DOT/USDT",
 ]
 
-# Default training/OOS split (label_period=12h, strict temporal separation)
-DEFAULT_TRAIN = ("2023-05-15", "2025-11-01")  # 2.5 years
-DEFAULT_OOS = ("2025-11-01", "2026-04-12")     # 5.5 months — legacy two-section
-# Three-section split: miners/GA select on VAL only; REAL_TEST is held for a
-# single final check and must not be peeked at during parameter tuning.
-DEFAULT_TRAIN3 = ("2023-05-15", "2025-07-01")    # fit region (~2.1 years)
-DEFAULT_VAL3   = ("2025-07-01", "2025-12-01")    # miner's holdout (~5 months)
-DEFAULT_REAL_TEST3 = ("2025-12-01", "2026-04-12")# final hold-out (~4.4 months)
+# Legacy default three-section window constants (label_period=12h).
+# NOTE: These historical constants are NOT the sealed Phase-2/Phase-3 REAL_TEST3
+# holdout window (`2026-06-15..2026-10-23`, pre-holdout cut `2026-06-12 20:00 UTC`).
+# Evaluation/audit entrypoints require explicit (start, end) parameters and must
+# never silently fall back to these legacy constants.
+DEFAULT_TRAIN3 = ("2023-05-15", "2025-07-01")    # legacy fit region (~2.1 years)
+DEFAULT_VAL3   = ("2025-07-01", "2025-12-01")    # legacy miner's holdout (~5 months)
+DEFAULT_REAL_TEST3 = ("2025-12-01", "2026-04-12")# legacy hold-out (~4.4 months)
+SEALED_REAL_TEST3 = ("2026-06-15", "2026-10-23") # sealed Phase-2/Phase-3 REAL_TEST3 holdout window
 # Rolling sub-windows inside VAL3 for multi-period fitness (start → end pairs)
 DEFAULT_VAL_WINDOWS = (
     ("2025-07-01", "2025-08-15"),

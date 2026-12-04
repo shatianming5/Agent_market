@@ -56,16 +56,6 @@ def global_factor_memory_path() -> Path:
     return _resolve_env_path("AGENT_MARKET_GLOBAL_FACTOR_MEMORY_PATH", default=default)
 
 
-def global_strategy_memory_dir() -> Path:
-    default = control_plane_root() / "strategy_memory"
-    return _resolve_env_path("AGENT_MARKET_GLOBAL_STRATEGY_MEMORY_DIR", default=default)
-
-
-def global_strategy_knowledge_base_path() -> Path:
-    default = global_strategy_memory_dir() / "knowledge_base.json"
-    return _resolve_env_path("AGENT_MARKET_GLOBAL_STRATEGY_KNOWLEDGE_BASE_PATH", default=default)
-
-
 def run_meta_latest_path() -> Path:
     default = artifacts_root() / "run_meta.json"
     return _resolve_env_path("AGENT_MARKET_RUN_META_LATEST_PATH", default=default)
@@ -215,8 +205,6 @@ __all__ = [
     "control_plane_root",
     "global_factor_memory_dir",
     "global_factor_memory_path",
-    "global_strategy_memory_dir",
-    "global_strategy_knowledge_base_path",
     "run_meta_latest_path",
     "experiment_registry_path",
     "run_dir",

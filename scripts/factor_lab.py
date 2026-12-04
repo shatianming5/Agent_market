@@ -26,10 +26,6 @@ if env_file.exists():
 
 from agent_market.factor_lab import mining  # noqa: F401  (tests patch factor_lab.mining.mine)
 from agent_market.factor_lab.cli import build_parser, main  # noqa: F401
-from agent_market.factor_lab.cli.commands_strategy import (  # noqa: F401  (imported by tests)
-    _apply_strategy_loop_formal_preset,
-    cmd_strategy_loop_doctor,
-)
 
 
 if __name__ == "__main__":

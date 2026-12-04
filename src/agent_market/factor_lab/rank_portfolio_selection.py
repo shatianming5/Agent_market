@@ -272,7 +272,7 @@ def _mining_config_from_candidate_state(candidate_state: Optional[str | Path], *
     except Exception:
         return _mining_config_from_tag(tag)
     run_cfg = payload.get("config") if isinstance(payload, Mapping) else {}
-    run_cfg = mining.current_config_keys(run_cfg) if isinstance(run_cfg, Mapping) else {}
+    run_cfg = dict(run_cfg) if isinstance(run_cfg, Mapping) else {}
     cfg_kwargs = {f.name: run_cfg[f.name] for f in fields(mining.MiningConfig) if isinstance(run_cfg, Mapping) and f.name in run_cfg}
     cfg = mining.MiningConfig(**cfg_kwargs) if cfg_kwargs else _mining_config_from_tag(tag)
     if not getattr(cfg, "cache_dir", None):

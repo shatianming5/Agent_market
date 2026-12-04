@@ -35,7 +35,7 @@ from .consensus_overlay import (
 )
 from . import mining, tensor_factor
 from .features import FUND_COLS
-from .lsr_collector import LSR_COLS, _LSR_SOURCE_MAP, apply_lsr_crowding_filter
+from .lsr_collector import LSR_COLS, _LSR_SOURCE_MAP
 from .paths import EXPRESSIONS_FILE, FEATURE_FILE, FUNDING_DIR, USER_DATA, resolve_feature_file
 from .rank_portfolio_models import (
     DEFAULT_TAG,
@@ -319,6 +319,8 @@ def enrich_pair_ohlcv_in_memory(
     include_mtf4h: bool = True,
     max_lsr_staleness_hours: float = 12.0,
     cg_pro_dir: Optional[str | Path] = None,
+    tau_funding_hours: float = 12.0,
+    tau_cg_cgpro_hours: float = 8.0,
 ) -> pd.DataFrame:
     """Causally enrich a single pair's OHLCV DataFrame in memory without touching disk."""
     tf = normalize_timeframe(timeframe)
@@ -348,7 +350,8 @@ def enrich_pair_ohlcv_in_memory(
 
     max_date = work["date"].max()
 
-    # 1. Causal funding history sidecar (if available)
+    # 1. Causal funding history sidecar (U3=(B) strict tolerance, zero .fillna(0.0) masking)
+    # Note: Live OKX/Coinglass API publication latency vs offline 4h bar alignment is 未验证 until G1/G4 dry-run telemetry runs.
     f_root = Path(funding_dir) if funding_dir is not None else (repo_paths.user_data_root() / "data" / "funding")
     if not f_root.exists() and funding_dir is None:
         f_root = FUNDING_DIR
@@ -371,11 +374,13 @@ def enrich_pair_ohlcv_in_memory(
                 fund[["date", *FUND_COLS]],
                 on="date",
                 direction="backward",
+                tolerance=pd.Timedelta(hours=float(tau_funding_hours)),
             )
-            for col in FUND_COLS:
-                work[col] = work[col].fillna(0.0)
+            if "funding_rate_8h_equiv" not in work.columns and "funding_rate" in work.columns:
+                work["funding_rate_8h_equiv"] = work["funding_rate"]
 
-    # 2. Causal Coinglass sidecar (same-tf + 4h MTF on 1h, trimmed strictly <= max_date)
+    # 2. Causal Coinglass sidecar (configurable tau_cg_cgpro_hours tolerance, trimmed strictly <= max_date)
+    cg_tol = pd.Timedelta(hours=float(tau_cg_cgpro_hours))
     cg_root = Path(cg_dir) if cg_dir is not None else default_coinglass_dir()
     p_cg = cg_root / f"{sanitized}-{tf}-cg.feather"
     if p_cg.exists():
@@ -386,11 +391,11 @@ def enrich_pair_ohlcv_in_memory(
             same_tf,
             on="date",
             direction="backward",
-            tolerance=tf_delta,
+            tolerance=cg_tol,
         )
         work["cg_price_oi_div_4"] = pd.to_numeric(work["close"], errors="coerce").pct_change(4, fill_method=None) - work["cg_oi_chg_4"]
     # Raw same-tf columns (intrabar OI/funding extremes, Pro history and market-wide Coinbase premium; Pro dir
-    # defaults to coinglass_pro/ next to cg_root) use the same-tf cg_* alignment: bar `date` gets the bar opened at `date`.
+    # defaults to coinglass_pro/ next to cg_root) use configurable tau_cg_cgpro_hours alignment.
     pro_root = Path(cg_pro_dir) if cg_pro_dir is not None else cg_root.parent / "coinglass_pro"
     for p_raw, raw_cols in (
         (p_cg, ["cg_oi_open", "cg_oi_high", "cg_oi_low", "cg_funding_open", "cg_funding_high", "cg_funding_low"]),
@@ -405,7 +410,7 @@ def enrich_pair_ohlcv_in_memory(
                 raw.loc[raw["date"] <= max_date, ["date", *raw_cols]],
                 on="date",
                 direction="backward",
-                tolerance=tf_delta,
+                tolerance=cg_tol,
             )
     # Coinglass' Binance taker endpoint fills taker_*_volume_usd in base coin (BTC median ~1e4 per 4h bar, no
     # price elasticity), so price it at the same bar's close to make the column what its name says.
@@ -421,7 +426,7 @@ def enrich_pair_ohlcv_in_memory(
             mtf4,
             on="date",
             direction="backward",
-            tolerance=pd.Timedelta(hours=4),
+            tolerance=cg_tol,
         )
 
     # 3. Causal LSR sidecar (snapshot_date <= bar_close = date + tf_delta)
@@ -576,49 +581,6 @@ def _apply_panel_consensus_brake(
     return clamped_df, brake_summary
 
 
-def _apply_panel_lsr_crowding(
-    signals: pd.DataFrame,
-    feature_panel: pd.DataFrame,
-    *,
-    damp_factor: float = 0.5,
-) -> Tuple[pd.DataFrame, int]:
-    lsr_needed = {"lsr_whale_ratio", "lsr_ratio_30m", "lsr_whale_long_profit_share", "lsr_whale_short_profit_share"}
-    if not lsr_needed.issubset(feature_panel.columns):
-        return signals, 0
-    out = signals.copy()
-    feat = feature_panel[["date", "__pair__", *sorted(lsr_needed)]].copy()
-    feat["date"] = pd.to_datetime(feat["date"], utc=True).dt.as_unit("ns")
-    out["date"] = pd.to_datetime(out["date"], utc=True).dt.as_unit("ns")
-    merged = out[["date", "pair", "rp_target_weight"]].merge(
-        feat.rename(columns={"__pair__": "pair"}),
-        on=["date", "pair"],
-        how="left",
-    )
-    damped_rows = 0
-    for _, idx in merged.groupby("date", sort=False).groups.items():
-        sub = merged.loc[idx]
-        active = sub.loc[sub["rp_target_weight"].abs() > 1e-12]
-        if active.empty:
-            continue
-        weights = {str(r["pair"]): float(r["rp_target_weight"]) for _, r in sub.iterrows()}
-        snaps = {
-            str(r["pair"]): {
-                "whale_ratio": r["lsr_whale_ratio"],
-                "ratio_30m": r["lsr_ratio_30m"],
-                "whale_long_profit_share": r["lsr_whale_long_profit_share"],
-                "whale_short_profit_share": r["lsr_whale_short_profit_share"],
-            }
-            for _, r in active.iterrows()
-        }
-        adj = apply_lsr_crowding_filter(weights, snaps, damp_factor=damp_factor)
-        new_vals = [float(adj[str(p)]) for p in sub["pair"]]
-        old_vals = sub["rp_target_weight"].astype(float).tolist()
-        damped_rows += sum(1 for o, n in zip(old_vals, new_vals) if abs(o - n) > 1e-12)
-        out.loc[idx, "rp_target_weight"] = new_vals
-    out.loc[out["rp_target_weight"].abs() <= 1e-12, "rp_side"] = 0
-    return out, damped_rows
-
-
 def evaluate_live_rank_panel(
     ohlcv_by_pair: Mapping[str, pd.DataFrame],
     *,
@@ -628,15 +590,32 @@ def evaluate_live_rank_panel(
     trading_start: Optional[Any] = None,
     feature_cfg: Optional[Dict[str, Any]] = None,
     cg_dir: Optional[str | Path] = None,
+    cg_pro_dir: Optional[str | Path] = None,
     lsr_dir: Optional[str | Path] = None,
     funding_dir: Optional[str | Path] = None,
     apply_lsr_crowding: bool = False,
     lsr_crowding_damp: float = 0.5,
     consensus_brake: RiskBrakeDecision | Mapping[str, Any] | str | Path | None = None,
+    tau_funding_hours: Optional[float] = None,
+    tau_cg_cgpro_hours: Optional[float] = None,
+    strict_sidecar_failclosed: Optional[bool] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """Evaluate factor expressions, cross-sectional ranks, and overlays across a live pair panel."""
+    if bool(apply_lsr_crowding):
+        raise ValueError("apply_lsr_crowding is permanently disabled for symmetric long/short neutrality")
     tf = normalize_timeframe(timeframe)
     excluded = set(_parse_pair_list(getattr(risk_cfg, "exclude_pairs", ())))
+    eff_tau_funding = float(
+        tau_funding_hours if tau_funding_hours is not None else getattr(risk_cfg, "tau_funding_hours", 12.0)
+    )
+    eff_tau_cg = float(
+        tau_cg_cgpro_hours if tau_cg_cgpro_hours is not None else getattr(risk_cfg, "tau_cg_cgpro_hours", 8.0)
+    )
+    eff_strict_fc = bool(
+        strict_sidecar_failclosed
+        if strict_sidecar_failclosed is not None
+        else getattr(risk_cfg, "strict_sidecar_failclosed", True)
+    )
 
     enriched_frames: List[pd.DataFrame] = []
     venue_frames: List[pd.DataFrame] = []
@@ -652,8 +631,11 @@ def evaluate_live_rank_panel(
             timeframe=tf,
             feature_cfg=feature_cfg,
             cg_dir=cg_dir,
+            cg_pro_dir=cg_pro_dir,
             lsr_dir=lsr_dir,
             funding_dir=funding_dir,
+            tau_funding_hours=eff_tau_funding,
+            tau_cg_cgpro_hours=eff_tau_cg,
         )
         if enriched.empty:
             continue
@@ -666,19 +648,18 @@ def evaluate_live_rank_panel(
     feature_panel = pd.concat(enriched_frames, ignore_index=True).sort_values(["__pair__", "date"]).reset_index(drop=True)
     venue_panel = pd.concat(venue_frames, ignore_index=True).sort_values(["__pair__", "date"]).reset_index(drop=True)
 
-    scores, score_report = compute_ensemble_scores(feature_panel, selected_factors)
-    if int(score_report.get("used_factor_count", 0) or 0) <= 0:
+    scores, score_report = compute_ensemble_scores(
+        feature_panel,
+        selected_factors,
+        basis=str(getattr(risk_cfg, "basis", "lean_k2") or "lean_k2"),
+        horizon_mode=str(getattr(risk_cfg, "horizon_mode", "mh_decay_roll_4h_12h_24h") or "mh_decay_roll_4h_12h_24h"),
+        strict_failclosed=eff_strict_fc,
+        trading_start=trading_start,
+    )
+    if int(score_report.get("used_factor_count", 0) or 0) <= 0 and not score_report.get("failclosed_halt"):
         raise ValueError(f"live rank evaluator could not evaluate any selected factors: {score_report.get('errors', [])[:5]}")
 
     signals, signal_report = build_rank_signals(scores, venue_panel, risk_cfg, trading_start=trading_start)
-
-    crowding_damped_rows = 0
-    if apply_lsr_crowding:
-        signals, crowding_damped_rows = _apply_panel_lsr_crowding(
-            signals,
-            feature_panel,
-            damp_factor=float(lsr_crowding_damp),
-        )
 
     signals, brake_summary = _apply_panel_consensus_brake(
         signals,
@@ -687,12 +668,25 @@ def evaluate_live_rank_panel(
         base_net_cap=float(risk_cfg.net_cap),
     )
 
+    latest_halted = False
+    if not signals.empty and "rp_failclosed_halt" in signals.columns:
+        latest_dt = signals["date"].max()
+        latest_halted = bool(signals.loc[signals["date"] == latest_dt, "rp_failclosed_halt"].any())
+
     report = {
         "timeframe": tf,
         "pair_count": int(signals["pair"].nunique()) if not signals.empty else 0,
+        "tau_funding_hours": eff_tau_funding,
+        "tau_cg_cgpro_hours": eff_tau_cg,
+        "strict_sidecar_failclosed": eff_strict_fc,
+        "failclosed_halt": bool(score_report.get("failclosed_halt", False)),
+        "latest_bar_failclosed_halt": latest_halted,
+        "failclosed_halted_bars": int(signal_report.get("failclosed_halted_bars", score_report.get("failclosed_halted_bars", 0))),
+        "failclosed_reasons": list(score_report.get("failclosed_reasons", [])),
+        "live_api_latency_status": "未验证 until G1/G4 telemetry runs",
         "scores": score_report,
         "signal_report": signal_report,
-        "lsr_crowding_damped_rows": int(crowding_damped_rows),
+        "lsr_crowding_damped_rows": 0,
         "consensus_brake": brake_summary,
     }
     return signals, report

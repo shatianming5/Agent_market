@@ -3,11 +3,10 @@
 The reference (``mining.eval_ic`` -> ``factor_versions`` -> ``purification.apply_purification`` ->
 ``mining_eval._eval_composite_series`` for raw/clean/neutralized) is replayed in vectorised form:
 
-* factor-independent parts are built once and cached to disk: the exposure matrix in panel row order,
-  its per-date standardised ``(T, N, K)`` form used by the balanced ridge, and the 128 sampled dates of
-  the exposure-correlation diagnostic;
-* the factor-dependent exposure subset (``_global_exposure_subset``: top-|corr| columns on the factor's
-  own valid rows) is computed exactly per candidate, with one batched GEMM over all candidates.
+* factor-independent parts are built once and cached to disk: the per-date standardised ``(T, N, K)``
+  lean exposure basis (``lean_k2`` / ``lean_k3``) and the 128 sampled dates of the exposure-correlation
+  diagnostic;
+* each candidate matrix is winsorised, z-scored, demeaned, and ridge-neutralised on the ``(T, N)`` grid.
 
 Panels or configs the kernel does not replay (unbalanced panels, clean/off purification, non-default
 winsorise/standardise) go through ``mining.eval_ic`` itself; :attr:`TensorKernel.reason` says why.
@@ -31,9 +30,9 @@ from . import tensor_factor
 from .agent_probe import pool_collision
 from .cache import panel_fingerprint
 from .mining_state import MiningConfig
-from .purification import _sample_group_items, build_exposure_frame
+from .purification import _sample_group_items, build_lean_exposures, neutralize_xs, normalize_basis
 
-KERNEL_VERSION = "tensor-kernel-v1"
+KERNEL_VERSION = "tensor-kernel-v2"
 
 
 def unsupported_reason(panel: pd.DataFrame, cfg: MiningConfig) -> str:
@@ -45,6 +44,12 @@ def unsupported_reason(panel: pd.DataFrame, cfg: MiningConfig) -> str:
         return f"purify mode {pcfg.mode!r}"
     if (pcfg.winsor, pcfg.standardize, pcfg.neutralize) not in {("mad", "zscore", "ridge"), ("mad", "zscore", "ols")}:
         return "non-default winsorise/standardise/neutralise"
+    try:
+        basis_norm = normalize_basis(getattr(pcfg, "basis", "lean_k2"))
+    except ValueError as exc:
+        return str(exc)
+    if basis_norm in {"lean_k2", "lean_k3"} and "close" not in panel.columns:
+        return "missing close column"
     n_rows = len(panel)
     t_count, p_count = panel["date"].nunique(), panel["__pair__"].nunique()
     if p_count < 3 or t_count * p_count > max(n_rows * 2, n_rows + p_count):
@@ -72,28 +77,6 @@ def _row_median(x: np.ndarray) -> np.ndarray:
     lo = np.take_along_axis(srt, np.maximum((cnt - 1) // 2, 0), axis=-1)
     hi = np.take_along_axis(srt, np.maximum(cnt // 2, 0), axis=-1)
     return np.where(cnt > 0, (lo + hi) / 2.0, np.nan)
-
-
-def _group_mean(x: np.ndarray, order: np.ndarray) -> np.ndarray:
-    """pandas ``groupby(date).transform("mean")`` bit for bit: Kahan sum over each date's rows in panel order.
-
-    ``order`` (T, N) lists each date's grid columns by panel row position; keepdims result.
-    """
-    xo = np.take_along_axis(x, np.broadcast_to(order, x.shape), axis=-1)
-    total = np.zeros(x.shape[:-1])
-    comp = np.zeros(x.shape[:-1])
-    count = np.zeros(x.shape[:-1])
-    for j in range(xo.shape[-1]):
-        v = xo[..., j]
-        ok = ~np.isnan(v)
-        y = v - comp
-        t = total + y
-        c = t - total - y
-        comp = np.where(ok, np.where(np.isnan(c), 0.0, c), comp)
-        total = np.where(ok, t, total)
-        count += ok
-    with np.errstate(invalid="ignore", divide="ignore"):
-        return np.where(count > 0, total / count, np.nan)[..., None]
 
 
 def _avg_ranks(x: np.ndarray, valid: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -216,9 +199,6 @@ class TensorKernel:
         self.shape = (len(dates), len(pairs))
         self.exists = np.zeros(self.shape, dtype=bool)
         self.exists[t_codes, p_codes] = True
-        row_pos = np.full(self.shape, len(panel))
-        row_pos[t_codes, p_codes] = np.arange(len(panel))
-        self.date_order = np.argsort(row_pos, axis=1, kind="stable")
         if self.reason:
             return
         self.max_group = int(self.exists.sum(axis=1).max())
@@ -233,19 +213,31 @@ class TensorKernel:
     @staticmethod
     def build_arrays(panel: pd.DataFrame, cfg: MiningConfig) -> Dict[str, Any]:
         pcfg = mining._purify_config_for_panel(panel, cfg)  # noqa: SLF001
-        frame, cols = build_exposure_frame(panel, pcfg.exposures, cache_dir=pcfg.cache_dir, no_cache=pcfg.no_cache,
-                                           panel_fingerprint_hint=pcfg.panel_fingerprint or None)
-        x_long = frame[list(cols)].replace([np.inf, -np.inf], np.nan).to_numpy(dtype=np.float64) if cols else \
-            np.zeros((len(panel), 0))
+        basis_norm = normalize_basis(getattr(pcfg, "basis", "lean_k2"))
         dates, pairs, t_codes, p_codes = tensor_factor.grid_codes(panel)
-        x_mat = np.full((len(dates), len(pairs), x_long.shape[1]), np.nan)
-        x_mat[t_codes, p_codes] = x_long
-        with _quiet():  # same arithmetic as purification._neutralize_balanced_panel, per column
-            x_mean = np.nanmean(x_mat, axis=1, keepdims=True)
-            x_std = np.nanstd(x_mat, axis=1, keepdims=True)
-        x_mean = np.where(np.isfinite(x_mean), x_mean, 0.0)
-        x_std = np.where(np.isfinite(x_std) & (x_std > 1e-12), x_std, 1.0)
-        x_std_mat = np.where(np.isfinite(x_mat), (x_mat - x_mean) / (x_std + 1e-9), 0.0)
+        if basis_norm in {"raw", "lean_k1"}:
+            x_long = np.zeros((len(panel), 0), dtype=np.float64)
+            x_std_mat = np.zeros((len(dates), len(pairs), 0), dtype=np.float64)
+            cols: List[str] = []
+        else:  # lean_k2 | lean_k3
+            exists = np.zeros((len(dates), len(pairs)), dtype=bool)
+            exists[t_codes, p_codes] = True
+            close_grid = np.full((len(dates), len(pairs)), np.nan, dtype=np.float64)
+            close_grid[t_codes, p_codes] = pd.to_numeric(panel["close"], errors="coerce").to_numpy(dtype=np.float64)
+            rv_grid = None
+            if "rv_72" in panel.columns:
+                rv_grid = np.full((len(dates), len(pairs)), np.nan, dtype=np.float64)
+                rv_grid[t_codes, p_codes] = pd.to_numeric(panel["rv_72"], errors="coerce").to_numpy(dtype=np.float64)
+            beta1_std, lean2_std = build_lean_exposures(
+                close_grid, [str(p) for p in pairs], rv_grid, active_mask=exists
+            )
+            if basis_norm == "lean_k2":
+                x_std_mat = beta1_std
+                cols = ["beta_btc_72"]
+            else:
+                x_std_mat = lean2_std
+                cols = ["beta_btc_72", "rv_72"]
+            x_long = x_std_mat[t_codes, p_codes]
         sample = [v for _, v in _sample_group_items(panel, max_groups=128)]
         pos = panel.index.get_indexer(pd.Index(np.concatenate(sample)))
         sizes = [len(v) for v in sample]
@@ -255,7 +247,12 @@ class TensorKernel:
     @classmethod
     def cache_key(cls, panel: pd.DataFrame, cfg: MiningConfig) -> str:
         pcfg = mining._purify_config(cfg)  # noqa: SLF001
-        payload = {"v": KERNEL_VERSION, "panel": panel_fingerprint(panel), "exposures": list(pcfg.exposures)}
+        payload = {
+            "v": KERNEL_VERSION,
+            "panel": panel_fingerprint(panel),
+            "basis": normalize_basis(getattr(pcfg, "basis", "lean_k2")),
+            "nw_maxlags": int(getattr(cfg, "nw_maxlags", 12) or 12),
+        }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:24]
 
     @classmethod
@@ -286,15 +283,6 @@ class TensorKernel:
         x_long = np.asarray(arrays["x_long"], dtype=np.float64)
         self.x_long = x_long
         self.x_std_mat = np.asarray(arrays["x_std_mat"], dtype=np.float64)
-        # Moments for |corr| scoring: globally centred columns keep the one-pass sums well conditioned.
-        finite = np.isfinite(x_long)
-        with _quiet():
-            centre = np.nanmean(x_long, axis=0)
-        centre = np.where(np.isfinite(centre), centre, 0.0)
-        xz = np.where(finite, x_long - centre, 0.0)
-        self._mf = finite.astype(np.float64)
-        self._b1 = np.concatenate([self._mf, xz, xz * xz], axis=1)
-        self._b2 = np.concatenate([self._mf, xz], axis=1)
         pos = np.asarray(arrays["sample_pos"], dtype=np.int64)
         sizes = np.asarray(arrays["sample_sizes"], dtype=np.int64)
         groups = np.split(pos, np.cumsum(sizes)[:-1])
@@ -340,91 +328,19 @@ class TensorKernel:
             member[t_codes[rows], k] = True
         self.xs_member = member[np.ix_(val_t, self.xs_cols)]
         self.xs_y = np.where(self.xs_member, self.fwd[np.ix_(val_t, self.xs_cols)], np.nan)
+        # Also record TRAIN3 XS IC slice for XS NW HAC & sign-consistency checks
+        tr_pos = [rows[in_train[rows]] for _, indexer in mining._pair_indexers_in_big(panel)
+                  if len(rows := np.arange(len(panel))[indexer]) >= 500]
+        tr_cols = [k for k, rows in zip(kept, tr_pos) if len(rows)]
+        tr_t = np.unique(t_codes[np.concatenate(tr_pos)]) if tr_cols else np.zeros(0, dtype=np.int64)
+        self.tr_xs_t, self.tr_xs_cols = tr_t, np.asarray(tr_cols, dtype=np.int64)
+        tr_member = np.zeros(self.shape, dtype=bool)
+        for k, rows in zip(kept, tr_pos):
+            tr_member[t_codes[rows], k] = True
+        self.tr_xs_member = tr_member[np.ix_(tr_t, self.tr_xs_cols)]
+        self.tr_xs_y = np.where(self.tr_xs_member, self.fwd[np.ix_(tr_t, self.tr_xs_cols)], np.nan)
 
     # ---------- per-candidate pipeline ----------
-    def _clean(self, raw: np.ndarray) -> np.ndarray:
-        """winsorize_cross_section('mad') then standardize_cross_section('zscore') on the (T, N) grid."""
-        x = raw
-        with _quiet():
-            if self.max_group >= 3:
-                med = _row_median(x)
-                mad = _row_median(np.abs(x - med))
-                width = 5.0 * 1.4826 * mad
-                x = np.where(mad > 1e-12, np.clip(x, med - width, med + width), x)
-            mean = _group_mean(x, self.date_order)
-            centered = x - mean
-            std = np.sqrt(_group_mean(centered ** 2, self.date_order))
-            out = np.where(std > 1e-12, (x - mean) / (std + 1e-9), 0.0)
-        out = np.where(self.exists, out, np.nan)
-        return np.where(np.isfinite(out), out, np.nan)
-
-    def _subsets(self, ys: Sequence[np.ndarray], max_cols: int, max_rows: int) -> List[List[int]]:
-        """``purification._global_exposure_subset`` for many factors at once (column indices)."""
-        n_k = len(self.cols)
-        if not n_k or max_cols <= 0:
-            return [[] for _ in ys]
-        if n_k <= max_cols:
-            return [list(range(n_k)) for _ in ys]
-        out: List[Optional[List[int]]] = [None] * len(ys)
-        weights, wy, wy2, todo = [], [], [], []
-        for i, y in enumerate(ys):
-            y_long = y[self.t_codes, self.p_codes]
-            idx = np.flatnonzero(np.isfinite(y_long))
-            if len(idx) < 100:
-                out[i] = []
-                continue
-            if len(idx) > max_rows:
-                idx = idx[np.linspace(0, len(idx) - 1, int(max_rows), dtype=int)]
-            yv = y_long[idx]
-            if float(np.nanstd(yv)) <= 1e-12:
-                out[i] = []
-                continue
-            w = np.zeros(len(y_long))
-            w[idx] = 1.0
-            yc = np.zeros(len(y_long))
-            yc[idx] = yv - yv.mean()
-            weights.append(w), wy.append(yc), wy2.append(yc * yc), todo.append(i)
-        if todo:
-            m1 = np.asarray(weights) @ self._b1
-            m2 = np.asarray(wy) @ self._b2
-            syy = np.asarray(wy2) @ self._mf
-            n, sx, sxx = m1[:, :n_k], m1[:, n_k:2 * n_k], m1[:, 2 * n_k:]
-            sy, sxy = m2[:, :n_k], m2[:, n_k:]
-            with _quiet():
-                cx = sxx - sx * sx / n
-                cy = syy - sy * sy / n
-                corr = np.abs((sxy - sx * sy / n) / np.sqrt(cx * cy))
-                x_sd = np.sqrt(np.maximum(cx, 0.0) / n)
-            score = np.where((n < 100) | ~(x_sd > 1e-12) | ~np.isfinite(corr), 0.0, corr)
-            for row, i in enumerate(todo):
-                out[i] = [int(c) for c in np.argsort(-score[row], kind="stable")[:max_cols]]
-        return out  # type: ignore[return-value]
-
-    def _neutralize(self, y_mat: np.ndarray, cols: List[int]) -> np.ndarray:
-        """``purification._neutralize_balanced_panel`` on the grid."""
-        if not cols:
-            return y_mat
-        x_std_mat = self.x_std_mat[:, :, cols]
-        y_valid = np.isfinite(y_mat)
-        valid_counts = y_valid.sum(axis=1)
-        with _quiet():
-            y_mean = np.nanmean(y_mat, axis=1, keepdims=True)
-        y_mean = np.where(np.isfinite(y_mean), y_mean, 0.0)
-        y0 = np.where(y_valid, y_mat - y_mean, 0.0)
-        x_eff = np.where(y_valid[:, :, None], x_std_mat, 0.0)
-        x_eff_t = x_eff.transpose(0, 2, 1)
-        xtx = x_eff_t @ x_eff
-        xty = (x_eff_t @ y0[:, :, None])[..., 0]
-        eye = np.eye(len(cols), dtype=float)[None, :, :]
-        alpha = max(float(self.cfg.purify_ridge_alpha), 1e-9)
-        try:
-            beta = np.linalg.solve(xtx + alpha * eye, xty[..., None])[..., 0]
-        except np.linalg.LinAlgError:
-            beta = np.einsum("tkl,tl->tk", np.linalg.pinv(xtx + alpha * eye), xty)
-        resid = y0 - (x_eff @ beta[:, :, None])[..., 0]
-        resid = np.where((valid_counts[:, None] >= 3) & y_valid, resid, y_mat)
-        return np.where(np.isfinite(resid), resid, np.nan)
-
     def _exposure_r2(self, clean: np.ndarray, resid: np.ndarray) -> float:
         """``purification.residual_exposure_r2``."""
         with _quiet():
@@ -461,21 +377,26 @@ class TensorKernel:
         means = [float(np.mean(np.abs(corr[use[:, j], j]))) for j in range(len(cols)) if use[:, j].any()]
         return float(max(means)) if means else 0.0
 
-    def _xs_ic(self, stack: np.ndarray) -> List[float]:
-        """``fitness.cross_sectional_ic`` on VAL3 (rank across kept pairs per date) for stacked versions."""
-        if not len(self.xs_cols):
-            return [0.0] * len(stack)
-        n_dates = len(self.xs_t)
-        f = np.where(self.xs_member, stack[:, self.xs_t[:, None], self.xs_cols[None, :]], np.nan)
+    def _xs_ic_series(self, stack: np.ndarray, t_idx: np.ndarray, cols: np.ndarray,
+                      member: np.ndarray, y_mat: np.ndarray) -> List[np.ndarray]:
+        if not len(cols) or not len(t_idx):
+            return [np.zeros(0, dtype=np.float64) for _ in range(len(stack))]
+        n_dates = len(t_idx)
+        f = np.where(member, stack[:, t_idx[:, None], cols[None, :]], np.nan)
         f = f.reshape(len(stack) * n_dates, -1)
-        y = np.tile(self.xs_y, (len(stack), 1))
+        y = np.tile(y_mat, (len(stack), 1))
         valid = ~np.isnan(f) & ~np.isnan(y)
         n = valid.sum(axis=1)
         (rf, tied_f), (ry, tied_y) = _avg_ranks(f, valid), _avg_ranks(y, valid)
         ic = _pearson_rows(rf, ry, valid, n)
         use = ((n >= 3) & ~tied_f & ~tied_y).reshape(len(stack), n_dates)
-        ic = ic.reshape(len(stack), n_dates)
-        return [float(np.mean(ic[v][use[v]])) if use[v].any() else 0.0 for v in range(len(stack))]
+        ic = np.where(use, ic.reshape(len(stack), n_dates), np.nan)
+        return [ic[v] for v in range(len(stack))]
+
+    def _xs_ic(self, stack: np.ndarray) -> List[float]:
+        """``fitness.cross_sectional_ic`` on VAL3 (rank across kept pairs per date) for stacked versions."""
+        series = self._xs_ic_series(stack, self.xs_t, self.xs_cols, self.xs_member, self.xs_y)
+        return [float(np.nanmean(s)) if np.isfinite(s).any() else 0.0 for s in series]
 
     def _composite(self, versions: Sequence[np.ndarray]) -> List[Dict[str, Any]]:
         """``mining_eval._eval_composite_series`` (without the OOS series) for each version."""
@@ -490,7 +411,11 @@ class TensorKernel:
         train_ics = tr.spearman(x_tr).reshape(n_v, n_p)
         wins = wn.spearman(x_wn).reshape(n_v, n_p, self.n_windows)
         turnovers = tr.turnover(x_tr).reshape(n_v, n_p)
-        xs_ics = self._xs_ic(stack)
+        xs_val_series = self._xs_ic_series(stack, self.xs_t, self.xs_cols, self.xs_member, self.xs_y)
+        xs_tr_series = self._xs_ic_series(stack, self.tr_xs_t, self.tr_xs_cols, self.tr_xs_member, self.tr_xs_y)
+        xs_ics = [float(np.nanmean(s)) if np.isfinite(s).any() else 0.0 for s in xs_val_series]
+        xs_tr_ics = [float(np.nanmean(s)) if np.isfinite(s).any() else 0.0 for s in xs_tr_series]
+        nw_maxlags = int(getattr(cfg, "nw_maxlags", 12) or 12)
         fcfg = F.FitnessConfig(fee=cfg.fee_rate, slippage=cfg.slippage, turnover_weight=cfg.turnover_weight,
                                stability_mode=cfg.stability_mode, xs_weight=cfg.xs_weight)
         out = []
@@ -503,11 +428,14 @@ class TensorKernel:
                 per_window = [float(np.nanmean(win[:, w])) for w in range(self.n_windows)]
             turnover_mean = float(np.mean(turnovers[v]))
             train_ic = float(np.mean(train_ics[v]))
+            nw_stats = F.xs_newey_west_tstat_segmented([xs_tr_series[v], xs_val_series[v]], maxlags=nw_maxlags)
             fit = F.composite_fitness(ts_ics=per_window, xs_ic=xs_ics[v], turnover_val=turnover_mean,
                                       sign_agree=sign_agree, n_pairs=len(per_pair_mean), train_ic=train_ic, cfg=fcfg)
             out.append({
                 "status": "ok", "eval_mode": "composite", "train_ic": train_ic,
                 "oos_ic": float(fit["combined_ic"]), "ts_agg": float(fit["ts_agg"]), "xs_ic": float(xs_ics[v]),
+                "xs_ic_train": float(xs_tr_ics[v]), "xs_ic_val": float(xs_ics[v]),
+                "xs_nw_tstat": float(nw_stats["t_stat"]), "xs_nw_p_value": float(nw_stats["p_value"]),
                 "turnover": turnover_mean, "cost_mult": fit["cost_mult"], "sign_agree": sign_agree,
                 "n_pairs": len(per_pair_mean), "combined": fit["fitness"], "fitness": fit["fitness"],
                 "per_window_ic": per_window,
@@ -531,23 +459,44 @@ class TensorKernel:
                 metrics["active_frac"] = self._active_frac(mat)
                 out.append(self._finish(metrics, expr, pool_ranks, "reference"))
             return out
+        pcfg = mining._purify_config(self.cfg)  # noqa: SLF001
+        basis_norm = normalize_basis(getattr(pcfg, "basis", "lean_k2"))
         raws = []
         for mat in matrices:
             raw = np.asarray(mat, dtype=np.float64)
             raws.append(np.where(self.exists & np.isfinite(raw), raw, np.nan))
-        cleans = [self._clean(r) for r in raws]
-        sub_cols = max(1, min(self.max_group - 2, 8))
-        subsets = self._subsets(cleans, sub_cols, 50_000) if self.max_group >= 3 else [[] for _ in cleans]
-        neutrals = [self._neutralize(c, cols) for c, cols in zip(cleans, subsets)]
-        diag_cols = self._subsets(neutrals, min(8, max(1, self.max_group - 2)) if self.cols else 0, 25_000)
+        if basis_norm == "raw":
+            cleans = raws
+            neutrals = raws
+            diag_cols = [[] for _ in cleans]
+        elif basis_norm == "lean_k1":
+            cleans = [neutralize_xs(r, basis="lean_k1", active_mask=self.exists) for r in raws]
+            neutrals = cleans
+            diag_cols = [[] for _ in cleans]
+        else:  # lean_k2 | lean_k3
+            cleans = [neutralize_xs(r, basis="lean_k1", active_mask=self.exists) for r in raws]
+            cols = list(range(len(self.cols)))
+            neutrals = [
+                neutralize_xs(
+                    r,
+                    self.x_std_mat,
+                    basis=basis_norm,
+                    ridge_alpha=self.cfg.purify_ridge_alpha,
+                    active_mask=self.exists,
+                )
+                for r in raws
+            ]
+            diag_cols = [cols for _ in cleans]
         return [self._score_one(*args, pool_ranks) for args in zip(raws, cleans, neutrals, diag_cols, expressions)]
 
     def _score_one(self, raw: np.ndarray, clean: np.ndarray, neutral: np.ndarray, cols: List[int], expr: str,
                    pool_ranks: Mapping[str, np.ndarray]) -> Dict[str, Any]:
         pcfg = mining._purify_config(self.cfg)  # noqa: SLF001
+        basis_norm = normalize_basis(getattr(pcfg, "basis", "lean_k2"))
         diagnostics = {
-            "purify_mode": pcfg.mode, "purify_winsor": pcfg.winsor, "purify_standardize": pcfg.standardize,
-            "purify_neutralize": pcfg.neutralize, "purify_exposures": list(pcfg.exposures),
+            "purify_mode": pcfg.mode, "purify_basis": basis_norm,
+            "purify_winsor": pcfg.winsor, "purify_standardize": pcfg.standardize,
+            "purify_neutralize": pcfg.neutralize,
             "exposure_count": len(self.cols), "exposure_r2": self._exposure_r2(clean, neutral),
             "max_exposure_corr": self._max_exposure_corr(neutral, cols),
         }

@@ -187,7 +187,7 @@ def _preflight_raw_ohlcv(args: list[str]) -> None:
     """Thin shim: route to ``agent_market.freqtrade_preflight.assert_raw_ohlcv``.
 
     The shared helper is importable from any code path that invokes
-    freqtrade (factor_lab/backtest.py, etc.)
+    freqtrade (e.g. ``scripts/factor_lab.py``)
     so the preflight cannot be bypassed by going around this CLI wrapper.
 
     Codex review R3: also parses ``--datadir`` overrides so ``freqtrade

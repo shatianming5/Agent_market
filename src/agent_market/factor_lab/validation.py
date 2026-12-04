@@ -10,7 +10,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from .paths import KUCOIN_DIR, FEATURE_FILE, DEFAULT_PAIRS, DEFAULT_REAL_TEST3
+from .paths import KUCOIN_DIR, FEATURE_FILE, DEFAULT_PAIRS
 
 _SRC = str(Path(__file__).resolve().parents[2])
 if _SRC not in sys.path: sys.path.insert(0, _SRC)
@@ -67,8 +67,18 @@ def _eval_period(big: pd.DataFrame, expr: str, start: str, end: str, label_col: 
             len(ics))
 
 
-def validate(expressions_file: Path) -> Dict:
-    """Full validation: sub-period stability + random baseline."""
+def validate(
+    expressions_file: Path,
+    *,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+    real_test3: Optional[Tuple[str, str]] = None,
+) -> Dict:
+    """Full validation: sub-period stability + random baseline over an explicit window."""
+    if real_test3 is None:
+        if not start or not end:
+            raise ValueError("validate() requires explicit start and end (or real_test3=(start, end)); no DEFAULT_REAL_TEST3 fallback")
+        real_test3 = (str(start), str(end))
     d = json.loads(Path(expressions_file).read_text(encoding="utf-8-sig"))
     exprs = d.get("expressions", [])
     if not exprs:
@@ -76,7 +86,7 @@ def validate(expressions_file: Path) -> Dict:
 
     print(f"[validate] loading features...")
     big = _load_big()
-    return validate_panel(big, exprs, real_test3=DEFAULT_REAL_TEST3)
+    return validate_panel(big, exprs, real_test3=real_test3)
 
 
 def validate_panel(
@@ -87,14 +97,33 @@ def validate_panel(
     label_col: str = "__lbl__",
     base_feats: Optional[Sequence[str]] = None,
     n_random: Optional[int] = None,
+    window_role: str = "window",
 ) -> Dict:
     """Sub-period stability + random baseline on any panel (any timeframe/venue/pairs)."""
-    # Sub-periods over REAL_TEST3 — the region that no miner (pre-v6) should
-    # have touched during selection. Split into 3 chronological slices to
-    # measure sign-consistency without re-testing on training data.
+    if not isinstance(real_test3, (tuple, list)) or len(real_test3) != 2 or not real_test3[0] or not real_test3[1]:
+        raise ValueError(f"validate_panel requires explicit (start, end) real_test3 window, got {real_test3!r}")
     rt_start, rt_end = real_test3
     s = pd.Timestamp(rt_start)
     e = pd.Timestamp(rt_end)
+    if e <= s:
+        raise ValueError(f"validate_panel requires start < end, got {real_test3!r}")
+    from . import holdout_audit
+
+    if holdout_audit._should_record_look():  # noqa: SLF001
+        holdout_audit.record_window_look(
+            "validate_panel",
+            rt_start,
+            rt_end,
+            source="validation.validate_panel",
+            fingerprint_payload={
+                "n_factors": len(exprs),
+                "expressions": [factor_expression(ex) for ex in exprs],
+                "label_col": label_col,
+                "window": [str(rt_start), str(rt_end)],
+            },
+            window_role=window_role,
+            top_level=True,
+        )
     cut1 = s + (e - s) / 3
     cut2 = s + 2 * (e - s) / 3
     _fmt = lambda d: d.strftime("%Y-%m-%d") if d == d.normalize() else d.isoformat()

@@ -1,12 +1,12 @@
 # AGENTS.md — factor-lab 维护分支
 
-> AI 协作 agent（Claude / Codex / opencode / hermes 等）进入本分支时先读这份文件。
+> AI 协作 agent（Claude / Codex 等）进入本分支时先读这份文件。
 
 ## 1. 这个分支是什么
 
 `factor-lab` 是 `Agent_market` 的瘦身维护分支，只维护 **Factor Lab 研究 CLI**：`scripts/factor_lab.py` + `src/agent_market/factor_lab/`。
 
-完整旧仓库（`wq_brain`、`agent_flow`、`server/`、`web/`、`workspace/`、`ws_production/`、`configs/`、其余 scripts / tests / docs）保存在 `main`（`f2fc12c`）和本地注解 tag `archive/full-repo-f2fc12c`。需要那些功能时切过去，不要在本分支重新引入。
+完整旧仓库（`wq_brain`、`agent_flow`、`server/`、`web/`、`workspace/`、`ws_production/`、`configs/`、其余 scripts / tests / docs）保存在 `main`（`f2fc12c`）和本地注解 tag `archive/full-repo-f2fc12c`；Gate 3 验收纯基线与全部 17 个 Phase 2/pre-holdout 实验脚本保存在本地注解 tag `archive/gate3-phase3-baseline`（`49ff2fc`）。需要那些功能或历史复现时切过去，不要在本分支重新引入。
 
 ## 2. 文件地图
 
@@ -22,15 +22,15 @@
 | 跑 pre-holdout 研究实验 | [`scripts/experiments/`](scripts/experiments/)（`preholdout_panel.py` 先把 opus2yr 数据截断到 2026-06-12 20:00 UTC 再建面板，exp 只读这份面板，产物写 `artifacts/tensor_proto/`，不碰 REAL_TEST3） |
 | 人类入口 | [`README.md`](README.md) |
 
-**仅因运行时依赖保留的子包**（不是维护对象；后续解耦再拆分，改动前先扫 import）：`src/agent_market/freqai/`、`factor_hub/`、`strategy_miner/`（仅 `__init__` / `_benchmark` / `agent_adapter` / `dtypes` / `knowledge_base` / `sandbox`）、`factor_compiler/`（仅 `api_models` + `prompts/`）、`microstructure/`（9 个文件：OHLCV 与 LOB / 成交特征模块，供 `scripts/micro_features.py` 使用）、`agents/`，以及 `src/runner_fsm/`。依赖闭包来自 `factor_lab/strategy_loop/` 在函数内 import `strategy_miner._benchmark` / `strategy_miner.dtypes` / `strategy_miner.agent_adapter`，`freqai/llm.py` → `agents.executor` / `factor_compiler.api_models`，`agents.executor` → `runner_fsm`（`runner_fsm/opencode/client.py` 以子进程启动同目录的 `llm_proxy.py`），`scripts/micro_features.py` → `microstructure` → `config.py`。闭包外的文件已删除，完整版在 `main`。
+**仅因运行时依赖保留的子包**（不是维护对象；后续解耦再拆分，改动前先扫 import）：`src/agent_market/freqai/`、`factor_hub/`、`factor_compiler/`（仅 `api_models` + `prompts/`），以及 `microstructure/`（9 个文件：OHLCV 与 LOB / 成交特征模块，供 `scripts/micro_features.py` 使用）。依赖闭包来自 `freqai/llm.py` → `factor_compiler.api_models`，`scripts/micro_features.py` → `microstructure` → `config.py`。已裁剪的历史探索模块完整归档在 `main` 与 `archive/full-repo-f2fc12c`。
 
-`src/agent_market/` 顶层 flat 模块共 7 个：`__init__`、`backtest_results`、`config`、`factor_memory`、`freqtrade_preflight`、`paths`、`utils`。
+`src/agent_market/` 顶层 flat 模块共 6 个：`__init__`、`config`、`factor_memory`、`freqtrade_preflight`、`paths`、`utils`。
 
 ## 3. 主要命令
 
 ```bash
 pip install -c constraints.txt -r requirements-dev.txt && pip install --no-deps -e .   # 或 make install
-python scripts/factor_lab.py <subcommand>   # data | features | mine | validate | backtest | rank-export | rank-backtest | factor-pnl | shadow-step | shadow-reconcile | lsr-collect | lsr-ranking | consensus-brake | fmz-basket | strategy-loop* | rl | combo | deploy | hub
+python scripts/factor_lab.py <subcommand>   # data | features | mine | validate | rank-export | rank-backtest | factor-pnl | shadow-step | shadow-reconcile | lsr-collect | lsr-ranking | consensus-brake | fmz-basket | deploy | hub
 make test       # 全部测试（factor_lab + factor_hub）
 make compile    # AST 编译检查
 make cli-help   # factor_lab CLI --help

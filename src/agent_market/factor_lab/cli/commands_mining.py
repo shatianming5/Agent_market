@@ -1,4 +1,4 @@
-"""factor_lab CLI handlers: mine, mine-export, rank-export/backtest/sweep, factor-pnl."""
+"""factor_lab CLI handlers: mine, rank-export/backtest/sweep, factor-pnl."""
 from __future__ import annotations
 
 import json
@@ -44,38 +44,34 @@ def _parse_val_windows_arg(raw: str | None) -> tuple[tuple[str, str], ...] | Non
 
 def cmd_mine(args):
     lane_tf = args.timeframe
-    if str(args.lane or "auto") not in {"auto", "1h"} and str(args.timeframe or "1h") == "1h":
+    if str(args.lane or "auto") not in {"auto", "4h"} and str(args.timeframe or "4h") == "4h":
         lane_tf = None
     lane = normalize_lane(args.lane, timeframe=lane_tf)
     label_horizons = parse_label_horizons(args.label_horizons, default=lane.label_horizons)
     fee_rate = bps_to_rate(args.fee_bps) if args.fee_bps is not None else float(args.fee_rate)
     slippage = bps_to_rate(args.slippage_bps) if args.slippage_bps is not None else float(args.slippage)
     label_period = primary_label_horizon(label_horizons, default=lane.label_horizons)
-    train = _parse_date_range_arg(args.train, name="--train")
-    oos = _parse_date_range_arg(args.oos, name="--oos")
     train3 = _parse_date_range_arg(args.train3, name="--train3")
     val3 = _parse_date_range_arg(args.val3, name="--val3")
     real_test3 = _parse_date_range_arg(args.real_test3, name="--real-test3")
+    if not args.stop_before_holdout and real_test3 is None:
+        raise SystemExit("--run-holdout requires explicit --real-test3 START:END")
     val_windows = _parse_val_windows_arg(args.val_windows)
     if val_windows is None and val3 is not None:
         val_windows = (val3,)
     cfg = mining.MiningConfig(
         rounds=args.rounds, top_k=args.top_k,
-        llm_per_loop=args.llm_per_loop, py_per_loop=args.py_per_loop,
+        llm_per_loop=args.llm_per_loop,
         ic_gate=args.ic_gate, sign_gate=args.sign_gate,
         novelty_gate=args.novelty_gate,
         hard_corr_gate=args.hard_corr_gate,
         soft_corr_penalty_start=args.soft_corr_penalty_start,
         max_same_family_in_top40=args.max_same_family_in_top40,
         max_same_signature=args.max_same_signature,
-        checkpoint_every=args.checkpoint_every,
-        **({"train": train} if train is not None else {}),
-        **({"oos": oos} if oos is not None else {}),
         **({"train3": train3} if train3 is not None else {}),
         **({"val3": val3} if val3 is not None else {}),
         **({"real_test3": real_test3} if real_test3 is not None else {}),
         **({"val_windows": val_windows} if val_windows is not None else {}),
-        use_llm=args.llm, llm_required=args.llm_required,
         llm_timeout=args.llm_timeout, llm_retries=args.llm_retries,
         llm_max_tokens=args.llm_max_tokens,
         llm_reasoning_effort=args.llm_reasoning_effort,
@@ -96,14 +92,12 @@ def cmd_mine(args):
         pair_reference=args.pair_reference,
         data_dir=args.data_dir,
         pairs=args.pairs,
-        seed_file=args.seed_file,
         purify_mode=args.purify_mode,
+        purify_basis=args.purify_basis,
         purify_winsor=args.purify_winsor,
         purify_standardize=args.purify_standardize,
         purify_neutralize=args.purify_neutralize,
-        purify_exposures=args.purify_exposures,
         alpha_objective=args.alpha_objective,
-        prompt_profile=args.prompt_profile,
         llm_filter_low_coverage=not args.llm_no_feature_filter,
         llm_min_feature_coverage=args.llm_min_feature_coverage,
         llm_min_feature_rows=args.llm_min_feature_rows,
@@ -113,20 +107,13 @@ def cmd_mine(args):
         portfolio_gate_min_final_equity=args.portfolio_gate_min_final_equity,
         portfolio_gate_max_drawdown_pct=args.portfolio_gate_max_drawdown_pct,
         portfolio_gate_min_trades=args.portfolio_gate_min_trades,
-        portfolio_gate_rank_top_k=args.portfolio_gate_rank_top_k,
         portfolio_gate_gross_cap=args.portfolio_gate_gross_cap,
         portfolio_gate_net_cap=args.portfolio_gate_net_cap,
         portfolio_gate_single_pair_cap=args.portfolio_gate_single_pair_cap,
-        portfolio_gate_side_mode=args.portfolio_gate_side_mode,
-        portfolio_gate_score_threshold=args.portfolio_gate_score_threshold,
-        portfolio_gate_hold_score_threshold=args.portfolio_gate_hold_score_threshold,
-        portfolio_gate_hold_buffer_k=args.portfolio_gate_hold_buffer_k,
-        portfolio_gate_stop_mode=args.portfolio_gate_stop_mode,
         portfolio_gate_rebalance_hours=args.portfolio_gate_rebalance_hours,
         portfolio_gate_rebalance_minutes=args.portfolio_gate_rebalance_minutes,
-        portfolio_gate_risk_per_trade=args.portfolio_gate_risk_per_trade,
         portfolio_gate_leverage_cap=args.portfolio_gate_leverage_cap,
-        workflow_mode=not args.legacy_loop,
+        workflow_mode=True,
         agent=args.agent,
         agent_model=args.model,
         max_turns=args.max_turns,
@@ -152,37 +139,6 @@ def cmd_mine(args):
             print(f"  #{i+1} ic={s.oos_ic:+.3f} sig={s.sign_agree}/10 [{s.origin}]  {s.expression[:80]}")
 
 
-def cmd_mine_export(args):
-    out = mining.export_top(
-        tag=args.tag,
-        n=args.n,
-        diverse=args.diverse,
-        corr_gate=args.corr_gate,
-        score_mode=args.score_mode,
-        family_max=args.family_max,
-        timeframe=args.timeframe,
-        evaluation_lane=args.lane,
-        data_venue=args.data_venue,
-        label_horizons=args.label_horizons,
-        eval_mode=args.eval_mode,
-        label_mode=args.label_mode,
-        pair_reference=args.pair_reference,
-        data_dir=args.data_dir,
-        pairs=args.pairs,
-        purify_mode=args.purify_mode,
-        purify_winsor=args.purify_winsor,
-        purify_standardize=args.purify_standardize,
-        purify_neutralize=args.purify_neutralize,
-        purify_exposures=args.purify_exposures,
-        cache_dir=args.cache_dir,
-        no_cache=args.no_cache,
-    )
-    print(f"Wrote {out}")
-    if args.diverse:
-        from agent_market.factor_lab.paths import USER_DATA
-        print(f"Wrote {USER_DATA / f'factor_diversity_report_{args.tag}.json'}")
-
-
 def cmd_rank_export(args):
     summary = rank_portfolio.rank_export(
         tag=args.tag,
@@ -193,48 +149,12 @@ def cmd_rank_export(args):
         data_venue=args.data_venue,
         start=args.start,
         end=args.end,
-        top_k=args.top_k,
         gross_cap=args.gross_cap,
         net_cap=args.net_cap,
         single_pair_cap=args.single_pair_cap,
-        side_mode=args.side_mode,
-        min_abs_score_z=args.score_threshold,
-        hold_score_threshold=args.hold_score_threshold,
-        hold_buffer_k=args.hold_buffer_k,
-        stop_mode=args.stop_mode,
         rebalance_hours=args.rebalance_hours,
         rebalance_minutes=args.rebalance_minutes,
-        risk_per_trade=args.risk_per_trade,
         leverage_cap=args.leverage_cap,
-        edge_mode=args.edge_mode,
-        edge_lookback_hours=args.edge_lookback_hours,
-        edge_min_periods=args.edge_min_periods,
-        edge_deadband=args.edge_deadband,
-        pair_edge_leverage=args.pair_edge_leverage,
-        pair_edge_deadband=args.pair_edge_deadband,
-        pair_edge_strong_ic=args.pair_edge_strong_ic,
-        pair_edge_very_strong_ic=args.pair_edge_very_strong_ic,
-        pair_edge_weak_cap=args.pair_edge_weak_cap,
-        pair_edge_min_entry_ic=args.pair_edge_min_entry_ic,
-        pair_edge_min_hold_ic=args.pair_edge_min_hold_ic,
-        regime_mode=args.regime_mode,
-        regime_min_edge_ic=args.regime_min_edge_ic,
-        regime_min_pair_edge_ic=args.regime_min_pair_edge_ic,
-        regime_min_pair_count=args.regime_min_pair_count,
-        regime_short_max_market_mom_24h=args.regime_short_max_market_mom_24h,
-        regime_short_max_market_mom_72h=args.regime_short_max_market_mom_72h,
-        regime_max_market_atr_pct=args.regime_max_market_atr_pct,
-        short_max_mom_24h=args.short_max_mom_24h,
-        short_max_mom_72h=args.short_max_mom_72h,
-        long_min_mom_24h=args.long_min_mom_24h,
-        max_entry_atr_pct=args.max_entry_atr_pct,
-        short_max_market_mom_24h=args.short_max_market_mom_24h,
-        short_max_market_mom_72h=args.short_max_market_mom_72h,
-        short_max_market_ma_gap=args.short_max_market_ma_gap,
-        short_exit_mom_24h=args.short_exit_mom_24h,
-        short_exit_mom_72h=args.short_exit_mom_72h,
-        short_exit_market_mom_24h=args.short_exit_market_mom_24h,
-        short_exit_market_ma_gap=args.short_exit_market_ma_gap,
         exclude_pairs=args.exclude_pairs,
         candidate_state=args.candidate_state,
         recompute_corr=not args.no_corr_recompute,
@@ -243,13 +163,14 @@ def cmd_rank_export(args):
 
 
 def cmd_rank_backtest(args):
+    if not getattr(args, "start", None) or not getattr(args, "end", None):
+        raise SystemExit("rank-backtest requires explicit --start and --end")
     result = rank_portfolio.rank_backtest(
         tag=args.tag,
         venue=args.venue,
         timeframe=args.timeframe,
         data_venue=args.data_venue,
         pairs=args.pairs,
-        top_k=args.top_k,
         gross_cap=args.gross_cap,
         net_cap=args.net_cap,
         single_pair_cap=args.single_pair_cap,
@@ -257,44 +178,9 @@ def cmd_rank_backtest(args):
         n=args.n,
         start=args.start,
         end=args.end,
-        side_mode=args.side_mode,
-        min_abs_score_z=args.score_threshold,
-        hold_score_threshold=args.hold_score_threshold,
-        hold_buffer_k=args.hold_buffer_k,
-        stop_mode=args.stop_mode,
         rebalance_hours=args.rebalance_hours,
         rebalance_minutes=args.rebalance_minutes,
-        risk_per_trade=args.risk_per_trade,
         leverage_cap=args.leverage_cap,
-        edge_mode=args.edge_mode,
-        edge_lookback_hours=args.edge_lookback_hours,
-        edge_min_periods=args.edge_min_periods,
-        edge_deadband=args.edge_deadband,
-        pair_edge_leverage=args.pair_edge_leverage,
-        pair_edge_deadband=args.pair_edge_deadband,
-        pair_edge_strong_ic=args.pair_edge_strong_ic,
-        pair_edge_very_strong_ic=args.pair_edge_very_strong_ic,
-        pair_edge_weak_cap=args.pair_edge_weak_cap,
-        pair_edge_min_entry_ic=args.pair_edge_min_entry_ic,
-        pair_edge_min_hold_ic=args.pair_edge_min_hold_ic,
-        regime_mode=args.regime_mode,
-        regime_min_edge_ic=args.regime_min_edge_ic,
-        regime_min_pair_edge_ic=args.regime_min_pair_edge_ic,
-        regime_min_pair_count=args.regime_min_pair_count,
-        regime_short_max_market_mom_24h=args.regime_short_max_market_mom_24h,
-        regime_short_max_market_mom_72h=args.regime_short_max_market_mom_72h,
-        regime_max_market_atr_pct=args.regime_max_market_atr_pct,
-        short_max_mom_24h=args.short_max_mom_24h,
-        short_max_mom_72h=args.short_max_mom_72h,
-        long_min_mom_24h=args.long_min_mom_24h,
-        max_entry_atr_pct=args.max_entry_atr_pct,
-        short_max_market_mom_24h=args.short_max_market_mom_24h,
-        short_max_market_mom_72h=args.short_max_market_mom_72h,
-        short_max_market_ma_gap=args.short_max_market_ma_gap,
-        short_exit_mom_24h=args.short_exit_mom_24h,
-        short_exit_mom_72h=args.short_exit_mom_72h,
-        short_exit_market_mom_24h=args.short_exit_market_mom_24h,
-        short_exit_market_ma_gap=args.short_exit_market_ma_gap,
         exclude_pairs=args.exclude_pairs,
         candidate_state=args.candidate_state,
         recompute_corr=not args.no_corr_recompute,
@@ -305,17 +191,21 @@ def cmd_rank_backtest(args):
 def cmd_factor_pnl(args):
     from agent_market.factor_lab.factor_pnl import run_factor_pnl
 
+    if not getattr(args, "start", None) or not getattr(args, "end", None):
+        raise SystemExit("factor-pnl requires explicit --start and --end")
     report = run_factor_pnl(
         tag=args.tag, expressions_file=args.expressions_file, candidate_state=args.candidate_state,
         capital_usd=args.capital_usd, min_notional_usd=args.min_notional_usd, venue=args.venue,
         timeframe=args.timeframe, data_venue=args.data_venue, pairs=args.pairs, n=args.n,
         risk_profile=args.risk_profile, start=args.start, end=args.end, fee_rate=args.fee_rate,
-        slippage=args.slippage, out_dir=args.out_dir, top_k=args.top_k, gross_cap=args.gross_cap,
-        net_cap=args.net_cap, single_pair_cap=args.single_pair_cap, side_mode=args.side_mode,
-        min_abs_score_z=args.score_threshold, hold_score_threshold=args.hold_score_threshold,
-        hold_buffer_k=args.hold_buffer_k, stop_mode=args.stop_mode,
+        slippage=args.slippage, out_dir=args.out_dir, gross_cap=args.gross_cap,
+        net_cap=args.net_cap, single_pair_cap=args.single_pair_cap,
         rebalance_hours=args.rebalance_hours, rebalance_minutes=args.rebalance_minutes,
         leverage_cap=args.leverage_cap,
+        basis=getattr(args, "basis", "lean_k2"),
+        weighting=getattr(args, "weighting", "top_k_2"),
+        ewma_lambda=getattr(args, "ewma_lambda", 0.0),
+        horizon_mode=getattr(args, "horizon_mode", "mh_decay_roll_4h_12h_24h"),
     )
     p = report["portfolio"]
     print(f"portfolio net ${p['net_pnl_usd']:,.2f} = gross ${p['gross_pnl_usd']:,.2f} - fee ${p['fee_usd']:,.2f} "
@@ -328,10 +218,9 @@ def cmd_factor_pnl(args):
     print(f"-> {report['output']}")
 
 def cmd_rank_sweep(args):
+    if not getattr(args, "start", None) or not getattr(args, "end", None):
+        raise SystemExit("rank-sweep requires explicit --start and --end")
     gross_caps = [float(x) for x in str(args.gross_caps).split(",") if str(x).strip()]
-    top_ks = [int(x) for x in str(args.top_ks).split(",") if str(x).strip()]
-    side_modes = [str(x).strip() for x in str(args.side_modes).split(",") if str(x).strip()]
-    score_thresholds = [float(x) for x in str(args.score_thresholds).split(",") if str(x).strip()]
     rebalance_hours_values = [int(x) for x in str(args.rebalance_hours_values).split(",") if str(x).strip()]
     rebalance_minutes_values = [int(x) for x in str(args.rebalance_minutes_values).split(",") if str(x).strip()] if args.rebalance_minutes_values else None
     result = rank_portfolio.rank_sweep(
@@ -345,44 +234,11 @@ def cmd_rank_sweep(args):
         start=args.start,
         end=args.end,
         gross_caps=gross_caps,
-        top_ks=top_ks,
         net_cap=args.net_cap,
-        side_modes=side_modes,
-        score_thresholds=score_thresholds,
         rebalance_hours_values=rebalance_hours_values,
         rebalance_minutes_values=rebalance_minutes_values,
-        risk_per_trade=args.risk_per_trade,
         leverage_cap=args.leverage_cap,
         single_pair_cap=args.single_pair_cap,
-        edge_mode=args.edge_mode,
-        edge_lookback_hours=args.edge_lookback_hours,
-        edge_min_periods=args.edge_min_periods,
-        edge_deadband=args.edge_deadband,
-        pair_edge_leverage=args.pair_edge_leverage,
-        pair_edge_deadband=args.pair_edge_deadband,
-        pair_edge_strong_ic=args.pair_edge_strong_ic,
-        pair_edge_very_strong_ic=args.pair_edge_very_strong_ic,
-        pair_edge_weak_cap=args.pair_edge_weak_cap,
-        pair_edge_min_entry_ic=args.pair_edge_min_entry_ic,
-        pair_edge_min_hold_ic=args.pair_edge_min_hold_ic,
-        regime_mode=args.regime_mode,
-        regime_min_edge_ic=args.regime_min_edge_ic,
-        regime_min_pair_edge_ic=args.regime_min_pair_edge_ic,
-        regime_min_pair_count=args.regime_min_pair_count,
-        regime_short_max_market_mom_24h=args.regime_short_max_market_mom_24h,
-        regime_short_max_market_mom_72h=args.regime_short_max_market_mom_72h,
-        regime_max_market_atr_pct=args.regime_max_market_atr_pct,
-        short_max_mom_24h=args.short_max_mom_24h,
-        short_max_mom_72h=args.short_max_mom_72h,
-        long_min_mom_24h=args.long_min_mom_24h,
-        max_entry_atr_pct=args.max_entry_atr_pct,
-        short_max_market_mom_24h=args.short_max_market_mom_24h,
-        short_max_market_mom_72h=args.short_max_market_mom_72h,
-        short_max_market_ma_gap=args.short_max_market_ma_gap,
-        short_exit_mom_24h=args.short_exit_mom_24h,
-        short_exit_mom_72h=args.short_exit_mom_72h,
-        short_exit_market_mom_24h=args.short_exit_market_mom_24h,
-        short_exit_market_ma_gap=args.short_exit_market_ma_gap,
         exclude_pairs=args.exclude_pairs,
         candidate_state=args.candidate_state,
         recompute_corr=not args.no_corr_recompute,

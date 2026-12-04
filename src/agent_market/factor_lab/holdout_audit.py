@@ -10,15 +10,21 @@
 """
 from __future__ import annotations
 
+import contextvars
 import json
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
 
+from agent_market import paths as repo_paths
+
 from . import fitness as F
-from . import fmz_gate, mining, validation
+from . import fmz_gate, mining, paths, validation
+from .cache import stable_hash
 from .mining_state import CandidateRecord, MiningConfig
 from .purification import residual_exposure_r2
 from .timeframes import timeframe_minutes
@@ -30,8 +36,36 @@ STATUS_FAILED = "failed"
 RANDOM_BASELINE_N = 20  # random expressions behind the holdout IC-lift baseline
 
 
-def _ts(value: str) -> pd.Timestamp:
-    return pd.Timestamp(value, tz="UTC")
+def _ts(value: Any) -> pd.Timestamp:
+    ts = pd.Timestamp(value)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+_SUPPRESS_LOOK_DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar("holdout_audit_suppress_look", default=0)
+
+
+@contextmanager
+def _suppress_sub_looks():
+    token = _SUPPRESS_LOOK_DEPTH.set(_SUPPRESS_LOOK_DEPTH.get() + 1)
+    try:
+        yield
+    finally:
+        _SUPPRESS_LOOK_DEPTH.reset(token)
+
+
+def _should_record_look() -> bool:
+    return _SUPPRESS_LOOK_DEPTH.get() == 0
+
+
+def resolve_window_role(window_start: Any, window_end: Any, requested_role: str = "window") -> str:
+    role = str(requested_role or "window").strip().lower() or "window"
+    ws = _ts(window_start)
+    we = _ts(window_end)
+    s0 = _ts(paths.SEALED_REAL_TEST3[0])
+    s1 = _ts(paths.SEALED_REAL_TEST3[1])
+    if ws < s1 and we > s0:
+        return "real_test3"
+    return role
 
 
 def _write_json(path: Path, payload: Any) -> None:
@@ -39,10 +73,87 @@ def _write_json(path: Path, payload: Any) -> None:
     path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
 
 
+def record_window_look(
+    tag: str,
+    window_start: Any,
+    window_end: Any,
+    *,
+    source: str,
+    fingerprint_payload: Mapping[str, Any] | None = None,
+    window_role: str = "window",
+    top_level: bool = True,
+) -> Dict[str, Any]:
+    """Append a structured window-look record to ``artifacts_root()/factor_lab/holdout_looks.jsonl``."""
+    ws = _ts(window_start)
+    we = _ts(window_end)
+    if we <= ws:
+        raise ValueError(f"window_start must be before window_end: ({window_start!r}, {window_end!r})")
+    ws_iso = ws.isoformat()
+    we_iso = we.isoformat()
+    role = resolve_window_role(ws, we, requested_role=window_role)
+    payload = (
+        dict(fingerprint_payload)
+        if fingerprint_payload is not None
+        else {"tag": str(tag), "source": str(source), "window": [ws_iso, we_iso], "window_role": role}
+    )
+    fp = stable_hash(payload)
+    path = repo_paths.artifacts_root() / "factor_lab" / "holdout_looks.jsonl"
+    row: Dict[str, Any] = {
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "tag": str(tag),
+        "source": str(source),
+        "window_start": ws_iso,
+        "window_end": we_iso,
+        "window": [ws_iso, we_iso],
+        "window_role": role,
+        "top_level": bool(top_level),
+        "fingerprint": fp,
+    }
+    if role == "real_test3":
+        row["real_test3"] = [ws_iso, we_iso]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, default=str) + "\n")
+
+    def _row_window(rec: Mapping[str, Any]) -> List[Any]:
+        return list(rec.get("window") or rec.get("real_test3") or [rec.get("window_start"), rec.get("window_end")])
+
+    def _row_role(rec: Mapping[str, Any]) -> str:
+        if "window_role" in rec:
+            return str(rec.get("window_role") or "window").strip().lower()
+        return "real_test3" if "real_test3" in rec else "window"
+
+    seen = [
+        r for r in map(json.loads, path.read_text(encoding="utf-8").splitlines())
+        if r.get("top_level", True) is True
+        and _row_role(r) == role
+        and _row_window(r) == [ws_iso, we_iso]
+    ]
+    return {
+        "look": len({(tuple(_row_window(r)), r["fingerprint"]) for r in seen}),
+        "rows": len(seen),
+        "fingerprint": fp,
+        "ledger": str(path),
+        "window_start": ws_iso,
+        "window_end": we_iso,
+        "window_role": role,
+        "top_level": bool(top_level),
+        "source": str(source),
+    }
+
+
 def check_windows(cfg: MiningConfig) -> None:
     """Raise ValueError when any search window reaches into REAL_TEST3."""
+    if (
+        not isinstance(cfg.real_test3, (tuple, list))
+        or len(cfg.real_test3) != 2
+        or not cfg.real_test3[0]
+        or not cfg.real_test3[1]
+    ):
+        raise ValueError(f"real_test3 must be a non-empty (start, end) tuple, got {cfg.real_test3!r}")
     rt0 = _ts(cfg.real_test3[0])
-    if _ts(cfg.real_test3[1]) <= rt0:
+    rt1 = _ts(cfg.real_test3[1])
+    if pd.isna(rt0) or pd.isna(rt1) or rt1 <= rt0:
         raise ValueError(f"real_test3 start must be before end: {cfg.real_test3}")
     windows = [("train3", cfg.train3), ("val3", cfg.val3)]
     windows += [(f"val_windows[{i}]", w) for i, w in enumerate(cfg.val_windows)]
@@ -134,12 +245,23 @@ def audit_factors(
     member is dropped or reordered on REAL_TEST3 results.
     """
     rt0, rt1 = _ts(cfg.real_test3[0]), _ts(cfg.real_test3[1])
+    if _should_record_look():
+        record_window_look(
+            "audit_factors",
+            cfg.real_test3[0],
+            cfg.real_test3[1],
+            source="holdout_audit.audit_factors",
+            fingerprint_payload={"window": list(cfg.real_test3), "expressions": [c.expression for c in candidates]},
+            window_role="real_test3",
+            top_level=True,
+        )
     big = _cut_panel(big, rt1, int(cfg.label_period))  # nothing at or after real_test3[1], prices or labels
     exprs = [{"name": f"f{i + 1:03d}", "expression": c.expression} for i, c in enumerate(candidates)]
-    val = validation.validate_panel(
-        big, exprs, real_test3=cfg.real_test3, label_col="__fwd_ret__",
-        base_feats=base_feats, n_random=max(RANDOM_BASELINE_N, len(exprs)),
-    )
+    with _suppress_sub_looks():
+        val = validation.validate_panel(
+            big, exprs, real_test3=cfg.real_test3, label_col="__fwd_ret__",
+            base_feats=base_feats, n_random=max(RANDOM_BASELINE_N, len(exprs)),
+        )
     _write_json(out_dir / "holdout_validation.json", val)
     random_ic = float(val.get("random_mean_ic") or 0.0)
     # No random expression gave a usable IC: there is nothing to beat, so the lift is 0 and the check fails.
@@ -219,7 +341,17 @@ def run_portfolio_gate(
     out_dir: Path,
 ) -> Dict[str, Any]:
     """Run the mandatory FMZ portfolio gate on REAL_TEST3 and write portfolio_gate.json."""
-    gates = {"fmz": fmz_gate.run_gate(cfg, panel, selected, out_dir=out_dir)}
+    gates = {
+        "fmz": fmz_gate.run_gate(
+            cfg,
+            panel,
+            selected,
+            out_dir=out_dir,
+            window_start=cfg.real_test3[0],
+            window_end=cfg.real_test3[1],
+            window_role="real_test3",
+        )
+    }
     failed = [name for name, gate in gates.items() if gate.get("status") != STATUS_PASSED]
     payload = {
         "mode": "fmz",

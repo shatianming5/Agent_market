@@ -1,4 +1,4 @@
-"""factor_lab CLI handlers: data, features, validate, reports, cache, memory audit, backtest, deploy, rl, combo, hub."""
+"""factor_lab CLI handlers: data, features, validate, deploy, hub."""
 from __future__ import annotations
 
 import json
@@ -6,9 +6,7 @@ import os
 from pathlib import Path
 
 from agent_market import paths as repo_paths
-from agent_market.factor_lab import data, features, validation, backtest, deploy, combo_ga, rl, reporting, okx_universe
-from agent_market.factor_lab.cache import cache_inventory, clear_cache
-from agent_market.factor_memory import audit_factor_memory_path
+from agent_market.factor_lab import data, features, validation, deploy, okx_universe
 
 ROOT = repo_paths.REPO_ROOT  # same repo root scripts/factor_lab.py computes from its own path
 
@@ -151,7 +149,7 @@ def cmd_features(args):
             pairs=args.pairs,
             data_dir=args.data_dir,
             cg_dir=getattr(args, "cg_dir", None),
-            timeframe=getattr(args, "timeframe", "1h") or "1h",
+            timeframe=getattr(args, "timeframe", "4h") or "4h",
             include_mtf4h=not getattr(args, "no_cg_mtf4h", False),
         )
         for k, v in r.items(): print(f"  {k}: {v}")
@@ -162,7 +160,7 @@ def cmd_features(args):
             pairs=args.pairs,
             data_dir=args.data_dir,
             lsr_dir=getattr(args, "lsr_dir", None),
-            timeframe=getattr(args, "timeframe", "1h") or "1h",
+            timeframe=getattr(args, "timeframe", "4h") or "4h",
             max_staleness_hours=getattr(args, "lsr_max_staleness_hours", 12.0),
         )
         for k, v in r.items(): print(f"  {k}: {v}")
@@ -180,117 +178,11 @@ def cmd_features(args):
         print(out)
 
 
-def cmd_features_restore(args):
-    tf = getattr(args, "timeframe", "1h") or "1h"
-    if args.kind == "cg":
-        from agent_market.factor_lab import coinglass_history
-        print(json.dumps(coinglass_history.restore_coinglass_backup(pairs=args.pairs, data_dir=args.data_dir, timeframe=tf), indent=2))
-        return
-    if args.kind == "lsr":
-        from agent_market.factor_lab import lsr_collector
-        print(json.dumps(lsr_collector.restore_lsr_backup(pairs=args.pairs, data_dir=args.data_dir, timeframe=tf), indent=2))
-        return
-    features.restore_backups(kind=args.kind, pairs=args.pairs, data_dir=args.data_dir)
-
-
 def cmd_validate(args):
-    r = validation.validate(Path(args.factors))
+    if not getattr(args, "start", None) or not getattr(args, "end", None):
+        raise SystemExit("validate requires explicit --start and --end")
+    r = validation.validate(Path(args.factors), start=args.start, end=args.end)
     print(f"\nValidation JSON: {json.dumps(r, indent=2)}")
-
-
-def cmd_factor_report(args):
-    result = reporting.factor_report(
-        tag=args.tag,
-        n=args.n,
-        purify_mode=args.purify_mode,
-        purify_winsor=args.purify_winsor,
-        purify_standardize=args.purify_standardize,
-        purify_neutralize=args.purify_neutralize,
-        purify_exposures=args.purify_exposures,
-        timeframe=args.timeframe,
-        label_bars=args.label_bars,
-        label_mode=args.label_mode,
-        pair_reference=args.pair_reference,
-        data_dir=args.data_dir,
-        data_venue=args.data_venue,
-        pairs=args.pairs,
-        score_mode=args.score_mode,
-        cache_dir=args.cache_dir,
-        no_cache=args.no_cache,
-    )
-    print(json.dumps(result, indent=2))
-
-
-def cmd_exposure_report(args):
-    result = reporting.exposure_report(
-        tag=args.tag,
-        n=args.n,
-        purify_mode=args.purify_mode,
-        purify_winsor=args.purify_winsor,
-        purify_standardize=args.purify_standardize,
-        purify_neutralize=args.purify_neutralize,
-        purify_exposures=args.purify_exposures,
-        timeframe=args.timeframe,
-        label_bars=args.label_bars,
-        label_mode=args.label_mode,
-        pair_reference=args.pair_reference,
-        data_dir=args.data_dir,
-        data_venue=args.data_venue,
-        pairs=args.pairs,
-        score_mode=args.score_mode,
-        cache_dir=args.cache_dir,
-        no_cache=args.no_cache,
-        attribution_mode=args.attribution_mode,
-        attribution_max_dates=args.attribution_max_dates,
-        attribution_max_exposures=args.attribution_max_exposures,
-    )
-    print(json.dumps(result, indent=2))
-
-
-def cmd_cache(args):
-    if args.action == "stats":
-        print(json.dumps(cache_inventory(args.cache_dir), indent=2))
-    elif args.action == "clear":
-        print(json.dumps(clear_cache(args.cache_dir), indent=2))
-
-
-def cmd_memory_audit(args):
-    path = repo_paths.resolve_repo_path(args.path) if args.path else repo_paths.global_factor_memory_path()
-    result = audit_factor_memory_path(path, write_tags=bool(args.write_tags))
-    print(json.dumps(result, indent=2, default=str))
-
-
-def cmd_backtest(args):
-    from datetime import datetime as _dt
-    anchor = _dt.strptime(args.anchor, "%Y-%m-%d") if args.anchor else None
-    data_start = _dt.strptime(args.data_start, "%Y-%m-%d") if args.data_start else None
-    data_end = _dt.strptime(args.data_end, "%Y-%m-%d") if args.data_end else None
-    kwargs = {}
-    if data_start is not None: kwargs["data_start"] = data_start
-    if data_end is not None: kwargs["data_end"] = data_end
-    model_params = None
-    if args.n_estimators > 0:
-        # Use default LGB params but override the tree count knobs
-        base = json.loads(json.dumps(backtest.DEFAULT_BASE_CFG))
-        model_params = dict(base['model']['params'])
-        model_params['n_estimators'] = args.n_estimators
-        model_params['num_boost_round'] = args.n_estimators
-    results = backtest.run_walkforward(
-        tag=args.tag, train_months=args.train_months,
-        strategy=args.strategy, ft_config=args.ft_config,
-        model_name=args.model,
-        model_params=model_params,
-        test_start_anchor=anchor,
-        num_windows=args.num_windows if args.num_windows > 0 else None,
-        expressions_file=args.expressions_file,
-        exit_label_period=(args.exit_label_period if args.exit_label_period > 0 else None),
-        datadir=args.datadir,
-        **kwargs,
-    )
-    out = ROOT / "artifacts" / f"walkforward_{args.tag}.json"
-    out.parent.mkdir(exist_ok=True)
-    out.write_text(json.dumps(results, indent=2))
-    print(f"\nResults saved: {out}")
 
 
 def cmd_deploy(args):
@@ -306,68 +198,6 @@ def cmd_deploy(args):
         print(f"Deployed {r['n_factors']} factors from {r['deployed_from']}")
     elif args.action == "describe":
         print(json.dumps(deploy.describe(args.name), indent=2, default=str))
-
-
-def cmd_rl(args):
-    pairs = args.pairs.split(",") if args.pairs else None
-    if args.action == "bc-pretrain":
-        from agent_market.factor_lab import rl_bc
-        summary = rl_bc.pretrain(
-            tag=args.tag, expressions_file=args.expressions,
-            timeframe=args.timeframe, epochs=args.bc_epochs,
-        )
-        print(json.dumps(summary, indent=2, default=str))
-        return
-    if args.action == "bc-eval":
-        from agent_market.factor_lab import rl_bc
-        summary = rl_bc.evaluate_bc(
-            tag=args.tag, timerange_start=args.timerange_start,
-            timerange_end=args.timerange_end,
-            expressions_file=args.expressions, timeframe=args.timeframe,
-        )
-        print(json.dumps(summary, indent=2, default=str))
-        return
-    if args.action == "train":
-        summary = rl.train(
-            tag=args.tag,
-            expressions_file=args.expressions,
-            timeframe=args.timeframe,
-            total_timesteps=args.timesteps,
-            window_size=args.window_size,
-            reward_profile=args.reward_profile,
-            env_class=args.env_class,
-            algo_class=args.algo_class,
-            pairs=pairs,
-            policy=args.policy,
-        )
-    else:
-        summary = rl.evaluate(
-            tag=args.tag,
-            timerange_start=args.timerange_start,
-            timerange_end=args.timerange_end,
-            expressions_file=args.expressions,
-            timeframe=args.timeframe,
-            window_size=args.window_size,
-            reward_profile=args.reward_profile,
-            env_class=args.env_class,
-        )
-    print()
-    print(json.dumps(summary, indent=2, default=str))
-
-
-def cmd_combo(args):
-    summary = combo_ga.run(
-        combo_size=args.combo_size, pool_size=args.pool_size,
-        min_abs_ic=args.min_abs_ic,
-        population=args.population, generations=args.generations,
-        novelty_gate=args.jaccard_gate, dedupe_gate=args.dedupe_gate,
-        timeframe=args.timeframe,
-        seed=args.seed,
-        tag=args.tag, export_top_n=args.top_n,
-        require_clean=not args.include_snooped,
-    )
-    print()
-    print(json.dumps(summary, indent=2, default=str)[:800])
 
 
 def cmd_hub(args):

@@ -1,18 +1,15 @@
-"""FMZ strategy of the `mine` REAL_TEST3 portfolio gate: replays target weights computed in the repo.
+"""FMZ strategy of the explicit-window portfolio gate: replays target weights computed in the repo.
 
 ``fmz_gate.build_source`` puts the data pack into ``PACK_B64`` and sends this file to FMZ's backtester with the
 request; it is never saved as an FMZ strategy. Everything above ``main()`` is plain Python and is tested locally;
 ``main()`` needs the FMZ runtime.
 
-After each signal bar closes, in this order: ``LogProfit``; liquidation and stop check on that bar; new targets
-when the pack has the bar; a stopped side is let back in when the bar is a rebalance bar; account risk; market
-rebalance to target weight x equity, smallest target first (exits before entries). Signal bars open on UTC
-multiples of their period, as the pack's keys do.
+After each signal bar closes, in this order: ``LogProfit``; liquidation check on that bar; new targets when the
+pack has the bar; market rebalance to target weight x equity, smallest target first (exits before entries).
+Signal bars open on UTC multiples of their period, as the pack's keys do.
 """
 import base64
-import datetime
 import json
-import time
 import zlib
 
 PACK_B64 = "__FMZ_GATE_PACK__"
@@ -28,42 +25,8 @@ def load_pack(b64):
     return json.loads(zlib.decompress(base64.b64decode(b64)).decode("utf-8"))
 
 
-class Controller:
-    """AccountRiskController without realized-P&L pauses (the ledger never passes realized_pnl)."""
-
-    def __init__(self, daily_loss, weekly_loss, drawdown_safe):
-        self.daily_loss, self.weekly_loss, self.drawdown_safe = daily_loss, weekly_loss, drawdown_safe
-        self.day = self.week = None
-        self.day_eq = self.week_eq = self.high = 0.0
-
-    def update(self, t_ms, equity):
-        g = time.gmtime(t_ms / 1000)
-        equity = max(equity, 1e-12)
-        day, week = (g.tm_year, g.tm_yday), datetime.date(g.tm_year, g.tm_mon, g.tm_mday).isocalendar()[:2]
-        if day != self.day:
-            self.day, self.day_eq = day, equity
-        if week != self.week:
-            self.week, self.week_eq = week, equity
-        self.high = max(self.high, equity)
-        if (self.day_eq - equity) / self.day_eq >= self.daily_loss:
-            return "daily_halt", 0.0
-        if (self.week_eq - equity) / self.week_eq >= self.weekly_loss:
-            return "weekly_safe", 1.0
-        if (self.high - equity) / self.high >= self.drawdown_safe:
-            return "drawdown_safe", 1.0
-        return "normal", None
-
-
-def apply_status(w, status, cap):
-    if status == "daily_halt":
-        return {}
-    gross = sum(abs(v) for v in w.values())
-    return {c: v * cap / gross for c, v in w.items()} if cap is not None and gross > cap else dict(w)
-
-
 def stop_hit(side, bar, pct):
-    """True when the closed bar moved against the position by ``pct`` (stop or liquidation distance) or more from
-    its own open."""
+    """True when the closed bar moved against the position by ``pct`` (liquidation distance) or more from its own open."""
     o = float(bar["Open"])
     if o <= 0 or not pct > 0:
         return False
@@ -82,22 +45,20 @@ def closed_bar(rows, sig, bar_ms):
 
 def main():  # FMZ runtime only: exchange, Log, LogProfit, Sleep, UnixNano, EnableLog, PERIOD_*
     pack = load_pack(PACK_B64)
-    bar_ms, risk, plan, rebalances = int(pack["bar_sec"]) * 1000, pack["risk"], pack["targets"], set(pack["rebalances"])
+    bar_ms, risk, plan = int(pack["bar_sec"]) * 1000, pack["risk"], pack["targets"]
     period = eval(PERIODS[int(pack["bar_sec"])])
-    use_stops, min_notional = risk["stop_mode"] != "none", float(risk["min_notional_usd"])
+    min_notional = float(risk["min_notional_usd"])
     EnableLog(False)  # keep engine order logs out of the runtime log
     exchange.SetContractType("swap")
     markets = exchange.GetMarkets()
     mk = {c: markets[c + ".swap"] for c in pack["coins"] if c + ".swap" in markets}
     for c in mk:
         exchange.SetMarginLevel(c + ".swap", int(risk["leverage"]))
-    ctrl = Controller(float(risk["daily_loss_limit"]), float(risk["weekly_loss_limit"]),
-                      float(risk["drawdown_safe_mode"]))
-    # coin -> [weight, stop_pct, liq_distance]; coin -> stopped side; coin -> traded weight
-    targets, latched, applied = {}, {}, {}
+    # coin -> [weight, liq_distance]; coin -> traded weight
+    targets, applied = {}, {}
     pos = {c: 0.0 for c in mk}  # signed contracts
     missing = set()  # coins of the current targets that could not be traded
-    st = {"bars": 0, "target_bars": 0, "trades": 0, "stop_exits": 0, "liquidations": 0, "missed_targets": 0}
+    st = {"bars": 0, "target_bars": 0, "trades": 0, "liquidations": 0, "missed_targets": 0}
     init_eq = eq = t0 = last_sig = None
 
     def fill(c, side, qty):
@@ -147,24 +108,15 @@ def main():  # FMZ runtime only: exchange, Log, LogProfit, Sleep, UnixNano, Enab
                 new = plan.get(str(sig))
                 bars = {c: b for c, b in ((c, closed_bar(recs[c], sig, bar_ms)) for c in mk) if b}  # just closed
                 for c in [c for c, q in pos.items() if q and c in bars]:
-                    _, stop_pct, liq = targets.get(c, [0.0, 0.0, 0.0])
+                    _, liq = targets.get(c, [0.0, 0.0])
                     if stop_hit(pos[c], bars[c], liq):  # the local ledger books a liquidation and ends the book
                         st["liquidations"] += 1
-                    elif use_stops and stop_hit(pos[c], bars[c], stop_pct):
-                        latched[c] = 1 if pos[c] > 0 else -1
-                        fill(c, "closebuy" if pos[c] > 0 else "closesell", abs(pos[c]))
-                        applied.pop(c, None)
-                        st["stop_exits"] += 1
                 if st["liquidations"]:
                     break
                 if new is not None:
                     targets, missing = new, set()
                     st["target_bars"] += 1
-                if str(sig) in rebalances:  # as the ledger: a stopped side stays out until the next rebalance bar
-                    latched = {}
-                status, cap = ctrl.update(sig, eq)
-                want = apply_status({c: v[0] for c, v in targets.items()
-                                     if latched.get(c) != (1 if v[0] > 0 else -1)}, status, cap)
+                want = {c: v[0] for c, v in targets.items()}
                 for c in sorted(set(want) | set(applied), key=lambda c: abs(want.get(c, 0.0))):  # exits first
                     w = want.get(c, 0.0)
                     if abs(w - applied.get(c, 0.0)) <= 1e-12:

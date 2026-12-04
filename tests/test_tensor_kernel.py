@@ -47,7 +47,7 @@ def _cfg(**kw) -> MiningConfig:
         eval_mode="composite", purify_mode="neutralized", no_cache=True, cache_dir="",
         train3=("2024-01-01", "2024-04-10"), val3=("2024-04-10", "2024-09-01"),
         val_windows=(("2024-04-10", "2024-05-28"), ("2024-05-28", "2024-07-15"), ("2024-07-15", "2024-09-01")),
-        sign_gate=5, purify_exposures="market,pair,volatility,liquidity,funding,mtf,micro",
+        sign_gate=5,
     )
     base.update(kw)
     return MiningConfig(**base)
@@ -148,11 +148,12 @@ def test_kernel_matches_reference_on_saved_pre_holdout_panel() -> None:
     from agent_market.factor_lab.agent_probe import config_from_dict, load_panel
 
     cfg = config_from_dict(json.loads((REAL_DIR / "prepare.json").read_text())["config"])
+    cfg.purify_basis = "lean_k2"
     panel = load_panel(REAL_DIR / "pre_holdout_panel.feather")
     exprs, mats = _candidates(panel, [
         'ops.xs_rank(-ops.roll_std(ops.pct_change(raw["close"], 1), p["w"]))',
         'np.sign(ops.diff(raw["funding_rate"], p["w"]))',
     ], {"w": 24})
     kernel = tk.TensorKernel(panel, cfg)
-    assert len(kernel.cols) == 62
+    assert kernel.cols == ["beta_btc_72"]
     _assert_equivalent(panel, cfg, exprs, mats, kernel)
