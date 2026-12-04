@@ -27,7 +27,7 @@ from .paths import (BINANCE_FUTURES_DIR, BYBIT_FUTURES_DIR, KUCOIN_DIR, OKX_FUTU
 from . import fitness as F
 from . import tensor_factor
 from .cache import CACHE_VERSION, DEFAULT_CACHE_DIR, file_fingerprint, get_cache, panel_fingerprint, stable_hash
-from .purification import DEFAULT_EXPOSURE_GROUPS, apply_purification
+from .purification import apply_purification
 from .timeframes import (
     normalize_lane,
     parse_label_horizons,
@@ -46,7 +46,6 @@ from .mining_state import (  # noqa: F401
     _hub_event,
     MiningConfig,
     CandidateRecord,
-    current_config_keys,
     FUTURES_PORTFOLIO_GATE_VENUES,
     _effective_portfolio_gate_venue,
     _portfolio_gate_rank_kwargs,
@@ -79,7 +78,6 @@ from .mining_eval import (  # noqa: F401
     mining_lane_manifest,
     _effective_purify_sign_gate,
     _eval_factor_by_pair,
-    _legacy_metrics_for_series,
     _merge_purification_metrics,
     _blend_selected_metrics,
     _pure_residual_rejection_reasons,
@@ -121,58 +119,6 @@ from .mining_diversity import (  # noqa: F401
     _family_distribution,
     _select_diverse_export,
 )
-
-
-def _hub_register(hub, cand: "CandidateRecord", cfg: "MiningConfig",
-                  tag: str, loop_idx: int) -> None:
-    if hub is None: return
-    try:
-        annotate_diversity(cand)
-        sub_origin = cand.origin or "unknown"
-        category = "mined"
-        if "llm" in sub_origin:   category = "llm_mined"
-        if "seed" in sub_origin:  category = "seed"
-        if "py" in sub_origin:    category = "composition"
-        # Prefix origin so a consumer can filter by `origin LIKE '%mining%'`
-        # without losing the sub-origin detail.
-        origin = f"mining:{tag}:{sub_origin}"
-        # composite/portfolio eval modes never touch REAL_TEST3 — tag as clean.
-        # legacy mode uses DEFAULT_OOS as IC gate → tag as oos_snooped.
-        snoop_level = "clean" if _is_composite_eval_mode(cfg) else "oos_snooped"
-        fid = hub.propose(
-            expression=cand.expression,
-            name=f"{tag}_loop{loop_idx:04d}_{len(cand.expression)%10000}",
-            category=category, origin=origin,
-            status="candidate", source_lib=f"mining:{tag}",
-            metadata={"train_ic": cand.train_ic, "oos_ic": cand.oos_ic,
-                      "sign_agree": cand.sign_agree, "combined": cand.combined,
-                      "loop_found": cand.loop_found, "mining_tag": tag,
-                      "sub_origin": sub_origin,
-                      "eval_mode": cfg.eval_mode,
-                      "purify_mode": cand.purify_mode,
-                      "raw_ic": cand.raw_ic,
-                      "clean_ic": cand.clean_ic,
-                      "neutralized_ic": cand.neutralized_ic,
-                      "residual_ic_ratio": cand.residual_ic_ratio,
-                      "exposure_r2": cand.exposure_r2,
-                      "max_exposure_corr": cand.max_exposure_corr,
-                      "snoop_level": snoop_level,
-                      "timeframe": cfg.timeframe,
-                      "primary_family": cand.primary_family,
-                      "family_tags": list(cand.family_tags),
-                      "canonical_signature": cand.canonical_signature,
-                      "max_corr_to_kept": cand.max_corr_to_kept},
-        )
-        hub.add_evaluation(fid, eval_type="ic", metric_name="oos_ic",
-                           metric_value=cand.oos_ic,
-                           period_start=cfg.oos[0], period_end=cfg.oos[1],
-                           sign_agree=cand.sign_agree,
-                           notes=f"mining:{tag} loop {loop_idx}",
-                           metadata={"train_ic": cand.train_ic,
-                                     "combined": cand.combined,
-                                     "origin": sub_origin})
-    except Exception as exc:  # noqa: BLE001
-        print(f"[mining] factor-hub register failed: {exc!s:.120}")
 
 
 # ============================================================
@@ -466,82 +412,6 @@ def factor_versions(big: pd.DataFrame, expr: str, cfg: MiningConfig) -> Dict[str
     return versions
 
 
-def _eval_legacy_purified(big: pd.DataFrame, expr: str, cfg: MiningConfig,
-                          return_oos_series: bool) -> Dict:
-    versions = factor_versions(big, expr, cfg)
-    raw_m = _legacy_metrics_for_series(big, versions["raw"], cfg, return_oos_series=False)
-    clean_m = _legacy_metrics_for_series(big, versions["clean"], cfg, return_oos_series=False)
-    neutral_m = _legacy_metrics_for_series(big, versions["neutralized"], cfg, return_oos_series=return_oos_series)
-
-    metrics = {"raw": raw_m, "clean": clean_m, "neutralized": neutral_m}
-    mode = _effective_purify_mode(cfg)
-    if _pure_residual_enabled(cfg):
-        out = _merge_purification_metrics(neutral_m, raw_m, clean_m, neutral_m, versions["diagnostics"], "neutralized")
-        out["eval_mode"] = "legacy"
-        out = _apply_pure_residual_objective(out, cfg)
-    elif mode == "blend":
-        if clean_m.get("status") != "ok" and neutral_m.get("status") != "ok":
-            return {"status": "insufficient"}
-        out = _blend_selected_metrics(raw_m, clean_m, neutral_m, versions["diagnostics"])
-    else:
-        selected_name = "neutralized" if mode == "neutralized" else "clean"
-        selected = metrics[selected_name]
-        if selected.get("status") != "ok":
-            return selected
-        out = _merge_purification_metrics(selected, raw_m, clean_m, neutral_m, versions["diagnostics"], mode)
-
-    if not _pure_residual_enabled(cfg):
-        out["eval_mode"] = "legacy"
-        out["passes"] = (
-            out.get("status") == "ok"
-            and abs(float(out.get("oos_ic", 0.0) or 0.0)) >= cfg.ic_gate
-            and int(out.get("sign_agree", 0) or 0) >= _effective_purify_sign_gate(big, cfg)
-            and float(out.get("fitness", out.get("combined", 0.0)) or 0.0) > 0.0
-        )
-    if return_oos_series and "oos_series" not in out:
-        selected_series = versions["selected"] if mode != "clean" else versions["clean"]
-        oo = _legacy_metrics_for_series(big, selected_series, cfg, return_oos_series=True)
-        if "oos_series" in oo:
-            out["oos_series"] = oo["oos_series"]
-    out["factor_cache_key"] = str(versions.get("cache_key", ""))
-    out["factor_cache_hit"] = bool(versions.get("cache_hit", False))
-    return out
-
-
-def _eval_legacy(big: pd.DataFrame, expr: str, cfg: MiningConfig,
-                 return_oos_series: bool) -> Dict:
-    """Backwards-compatible path: Spearman IC on train + OOS two sections."""
-    if _purification_enabled(cfg):
-        return _eval_legacy_purified(big, expr, cfg, return_oos_series)
-    ics_tr, ics_oo = [], []
-    oos_chunks: List[np.ndarray] = []
-    whole = tensor_factor.factor_values(big, expr) if tensor_factor.is_tensor(expr) else None  # (T, N): once
-    for _, indexer, sub in _iter_pair_frames(big):
-        series = safe_eval_expression(expr, sub) if whole is None else whole.iloc[indexer]
-        m_tr = ((sub["date"] >= pd.Timestamp(cfg.train[0], tz="UTC"))
-                & (sub["date"] < pd.Timestamp(cfg.train[1], tz="UTC")))
-        m_oo = ((sub["date"] >= pd.Timestamp(cfg.oos[0], tz="UTC"))
-                & (sub["date"] < pd.Timestamp(cfg.oos[1], tz="UTC")))
-        ic_t = spearman(series[m_tr.values], sub.loc[m_tr, "__fwd_ret__"])
-        ic_o = spearman(series[m_oo.values], sub.loc[m_oo, "__fwd_ret__"])
-        if not np.isnan(ic_t): ics_tr.append(ic_t)
-        if not np.isnan(ic_o): ics_oo.append(ic_o)
-        if return_oos_series:
-            oos_chunks.append(np.asarray(series[m_oo.values], dtype=np.float64))
-    if not ics_tr or not ics_oo:
-        return {"status": "insufficient"}
-    tr = float(np.mean(ics_tr)); oo = float(np.mean(ics_oo))
-    sig = sum(1 for ic in ics_oo if ic * oo > 0)
-    passes = abs(oo) >= cfg.ic_gate and sig >= cfg.sign_gate
-    result = {"status": "ok", "train_ic": tr, "oos_ic": oo, "sign_agree": sig,
-              "n_pairs": len(ics_oo),
-              "combined": abs(oo) * sig / 10.0, "fitness": abs(oo) * sig / 10.0,
-              "passes": passes, "eval_mode": "legacy"}
-    if return_oos_series and oos_chunks:
-        result["oos_series"] = np.concatenate(oos_chunks)
-    return result
-
-
 def _eval_composite_purified(big: pd.DataFrame, expr: str, cfg: MiningConfig,
                              return_oos_series: bool) -> Dict:
     versions = factor_versions(big, expr, cfg)
@@ -722,6 +592,8 @@ def _eval_composite(big: pd.DataFrame, expr: str, cfg: MiningConfig,
 
 def eval_ic(big: pd.DataFrame, expr: str, cfg: MiningConfig,
             return_oos_series: bool = False) -> Dict:
+    if not _is_composite_eval_mode(cfg):
+        raise ValueError(f"unsupported eval_mode={getattr(cfg, 'eval_mode', None)!r}; expected 'composite' or 'portfolio'")
     cache = _cache_for_cfg(cfg)
     cache_key = stable_hash(_eval_payload(big, expr, cfg))
     if _cache_enabled(cfg):
@@ -729,10 +601,7 @@ def eval_ic(big: pd.DataFrame, expr: str, cfg: MiningConfig,
         if cached is not None:
             return cached
     try:
-        if _is_composite_eval_mode(cfg):
-            out = _eval_composite(big, expr, cfg, return_oos_series)
-        else:
-            out = _eval_legacy(big, expr, cfg, return_oos_series)
+        out = _eval_composite(big, expr, cfg, return_oos_series)
     except Exception as e:
         out = {"status": "error", "error": str(e)[:200]}
     out["cache_key"] = cache_key
@@ -927,7 +796,7 @@ def load_state_config(tag: str) -> Dict[str, Any]:
     except Exception:
         return {}
     cfg = d.get("config")
-    return current_config_keys(cfg) if isinstance(cfg, dict) else {}
+    return dict(cfg) if isinstance(cfg, dict) else {}
 
 
 def load_state(tag: str) -> Optional[Tuple[int, List[CandidateRecord], set]]:
@@ -947,184 +816,3 @@ def mine(cfg: MiningConfig, tag: str = "default", resume: bool = True) -> List[C
     from .workflow import run_agentic_factor_workflow
 
     return run_agentic_factor_workflow(cfg, tag=tag, resume=resume)
-
-
-def export_top(
-    tag: str,
-    n: int = 30,
-    out_name: str = None,
-    *,
-    diverse: bool = False,
-    corr_gate: float = 0.65,
-    score_mode: str = "combined",
-    family_max: int = 6,
-    timeframe: str = "1h",
-    evaluation_lane: str = "auto",
-    data_venue: str = "auto",
-    label_horizons: Sequence[int] | str | None = None,
-    eval_mode: str = "legacy",
-    label_mode: str = "forward_return",
-    pair_reference: str = "BTC/USDT",
-    data_dir: Optional[str] = None,
-    pairs: str = "auto",
-    purify_mode: str = "off",
-    purify_winsor: str = "mad",
-    purify_standardize: str = "zscore",
-    purify_neutralize: str = "ridge",
-    purify_exposures: str = ",".join(DEFAULT_EXPOSURE_GROUPS),
-    cache_dir: Optional[str | Path] = DEFAULT_CACHE_DIR,
-    no_cache: bool = False,
-) -> Path:
-    """Export survivors from checkpoint to user_data/freqai_expressions_<tag>.json.
-
-    Refused when that file is the gated export of an agentic tag: only ``mine`` writes it, after its gates pass.
-    """
-    out_name = out_name or f"freqai_expressions_{tag}{'_diverse' if diverse else ''}.json"
-    sd = state_dir(tag)
-    # The tag whose gated export this file name is: `tag` itself, or another tag the name collides with
-    # (`--diverse` on tag `a` writes the file of a tag named `a_diverse`).
-    owner = LAB_STATE / "mining" / out_name.removeprefix("freqai_expressions_").removesuffix(".json")
-    if (owner / "workflow").is_dir():
-        # Checkpoint survivors never went through the gates.
-        summary = owner / "workflow_summary.json"
-        status = (json.loads(summary.read_text(encoding="utf-8")).get("status") if summary.exists()
-                  else "unfinished (no workflow_summary.json)")
-        raise RuntimeError(
-            f"tag `{owner.name}` was mined by the agentic workflow (status: {status}); user_data/{out_name} is "
-            "written only by `mine` itself, after every gate passes, so mine-export does not write it ("
-            + ("re-run `mine` for a gated export; `--diverse` writes ungated survivors to a file of its own"
-               if owner.name == tag else f"the export name of tag `{tag}` collides with that tag's gated file")
-            + ")"
-        )
-    default_cache_dir = str(DEFAULT_CACHE_DIR)
-    cache_dir_str = str(cache_dir) if cache_dir is not None else ""
-    state = load_state(tag)
-    if not state:
-        raise FileNotFoundError(f"no state for tag={tag}")
-    _, survivors, _ = state
-    survivors = [annotate_diversity(c) for c in survivors]
-    run_cfg = load_state_config(tag)
-    if run_cfg:
-        if timeframe == "1h":
-            timeframe = str(run_cfg.get("timeframe") or timeframe)
-        if eval_mode == "legacy":
-            eval_mode = str(run_cfg.get("eval_mode") or eval_mode)
-        if label_mode == "forward_return":
-            label_mode = str(run_cfg.get("label_mode") or label_mode)
-        if pair_reference == "BTC/USDT":
-            pair_reference = str(run_cfg.get("pair_reference") or pair_reference)
-        if data_dir is None and run_cfg.get("data_dir") is not None:
-            data_dir = str(run_cfg.get("data_dir"))
-        if pairs == "auto":
-            pairs = str(run_cfg.get("pairs") or pairs)
-        if purify_mode == "off":
-            purify_mode = str(run_cfg.get("purify_mode") or purify_mode)
-        if purify_winsor == "mad":
-            purify_winsor = str(run_cfg.get("purify_winsor") or purify_winsor)
-        if purify_standardize == "zscore":
-            purify_standardize = str(run_cfg.get("purify_standardize") or purify_standardize)
-        if purify_neutralize == "ridge":
-            purify_neutralize = str(run_cfg.get("purify_neutralize") or purify_neutralize)
-        if purify_exposures == ",".join(DEFAULT_EXPOSURE_GROUPS):
-            purify_exposures = str(run_cfg.get("purify_exposures") or purify_exposures)
-        if cache_dir_str == default_cache_dir and run_cfg.get("cache_dir"):
-            cache_dir = str(run_cfg.get("cache_dir"))
-            cache_dir_str = str(cache_dir)
-        if not no_cache:
-            no_cache = bool(run_cfg.get("no_cache", no_cache))
-    cfg_kwargs = {f.name: run_cfg[f.name] for f in fields(MiningConfig) if f.name in run_cfg}
-    export_cfg = MiningConfig(**cfg_kwargs) if cfg_kwargs else MiningConfig()
-    lane_raw = str(evaluation_lane or getattr(export_cfg, "evaluation_lane", "auto") or "auto").strip().lower()
-    if lane_raw not in {"", "auto", "1h"} and str(timeframe or "1h").strip().lower() == "1h":
-        lane = normalize_lane(lane_raw)
-        timeframe = lane.timeframe
-    else:
-        lane = normalize_lane(lane_raw, timeframe=timeframe)
-    export_cfg.timeframe = timeframe
-    export_cfg.evaluation_lane = lane.lane
-    export_cfg.label_horizons = parse_label_horizons(label_horizons, default=lane.label_horizons) if label_horizons not in (None, "") else parse_label_horizons(getattr(export_cfg, "label_horizons", ()), default=lane.label_horizons)
-    export_cfg.label_period = primary_label_horizon(export_cfg.label_horizons, default=lane.label_horizons)
-    export_cfg.embargo_bars = int(getattr(export_cfg, "embargo_bars", 0) or lane.embargo_bars)
-    if str(data_venue or "auto").lower() == "auto":
-        export_cfg.data_venue = str(getattr(export_cfg, "data_venue", "kucoin") or "kucoin")
-    else:
-        export_cfg.data_venue = str(data_venue)
-    export_cfg.eval_mode = eval_mode
-    export_cfg.label_mode = label_mode
-    export_cfg.pair_reference = pair_reference
-    export_cfg.data_dir = data_dir
-    export_cfg.pairs = pairs
-    export_cfg.purify_mode = purify_mode
-    export_cfg.purify_winsor = purify_winsor
-    export_cfg.purify_standardize = purify_standardize
-    export_cfg.purify_neutralize = purify_neutralize
-    export_cfg.purify_exposures = purify_exposures
-    export_cfg.cache_dir = cache_dir_str
-    export_cfg.no_cache = bool(no_cache)
-    if _pure_residual_enabled(export_cfg):
-        survivors = [
-            cand for cand in survivors
-            if not _candidate_pure_residual_rejection_reasons(cand, export_cfg)
-        ]
-    from .paths import USER_DATA
-
-    report: Optional[Dict[str, Any]] = None
-    if diverse:
-        cfg = export_cfg
-        print(f"[export] recomputing OOS rank series for {len(survivors)} survivors...")
-        big, _ = build_big(
-            timeframe=timeframe,
-            label_bars=int(export_cfg.label_period),
-            label_mode=label_mode,
-            pair_reference=pair_reference,
-            data_dir=data_dir,
-            data_venue=export_cfg.data_venue,
-            pairs=pairs,
-            cache_dir=cache_dir,
-            no_cache=no_cache,
-        )
-        rank_cache: Dict[str, np.ndarray] = {}
-        eval_errors: List[Dict[str, str]] = []
-        for cand in survivors:
-            metrics = eval_ic(big, cand.expression, cfg, return_oos_series=True)
-            if metrics.get("status") == "ok" and "oos_series" in metrics:
-                ranks = _series_to_ranks(metrics["oos_series"])
-                if ranks is not None:
-                    rank_cache[cand.expression] = ranks
-                    continue
-            eval_errors.append({"expression": cand.expression, "status": str(metrics.get("status")), "error": str(metrics.get("error", ""))})
-        top, report = _select_diverse_export(
-            survivors,
-            rank_cache,
-            n=n,
-            corr_gate=corr_gate,
-            score_mode=score_mode,
-            family_max=family_max,
-        )
-        report.update({
-            "version": f"lab-{tag}-diverse",
-            "tag": tag,
-            "ranked_survivors": len(rank_cache),
-            "eval_errors": eval_errors[:100],
-            "timestamp": time.time(),
-        })
-        report_path = USER_DATA / f"factor_diversity_report_{tag}.json"
-        report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    else:
-        top = sorted(survivors, key=lambda c: _portfolio_key(c, score_mode), reverse=True)[:n]
-
-    out = USER_DATA / out_name
-    manifest = mining_lane_manifest(export_cfg)
-    out.write_text(json.dumps({
-        "version": f"lab-{tag}{'-diverse' if diverse else ''}",
-        "diverse": bool(diverse),
-        "corr_gate": corr_gate if diverse else None,
-        "score_mode": score_mode,
-        **manifest,
-        "intraday": manifest,
-        "expressions": [
-            _candidate_export_row(s, i)
-            for i, s in enumerate(top)
-        ],
-    }, indent=2), encoding="utf-8")
-    return out

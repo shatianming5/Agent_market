@@ -35,18 +35,12 @@ from agent_market.factor_lab.cache import DEFAULT_CACHE_DIR
 from .commands_data import (
     cmd_data,
     cmd_features,
-    cmd_features_restore,
     cmd_validate,
-    cmd_factor_report,
-    cmd_exposure_report,
-    cmd_cache,
-    cmd_memory_audit,
 )
 from .commands_mining import (
     cmd_mine,
-    cmd_mine_export,
 )
-from .common import FUTURES_VENUE_CHOICES, DATA_VENUE_CHOICES, MINING_DATA_VENUE_CHOICES
+from .common import FUTURES_VENUE_CHOICES, MINING_DATA_VENUE_CHOICES
 from .commands_coinglass import add_coinglass_parsers
 from .commands_fmz_basket import add_fmz_basket_parsers
 from .parser_strategy import add_strategy_parsers
@@ -123,17 +117,8 @@ def build_parser():
                    help="optional prefix for merged columns (default: none)")
     f.set_defaults(func=cmd_features)
 
-    fr = sub.add_parser("features-restore", help="restore feather backups")
-    fr.add_argument("kind", choices=["mtf", "xs", "pair", "funding", "micro", "ohlcv_micro", "microstructure", "cg", "lsr"])
-    fr.add_argument("--timeframe", default="4h", choices=["1m", "5m", "15m", "1h", "4h", "1d"])
-    fr.add_argument("--data-dir", default=None,
-                    help="directory containing OHLCV feathers")
-    fr.add_argument("--pairs", default="auto",
-                    help="comma-separated pairs, 'auto' to discover from data-dir, or 'default'")
-    fr.set_defaults(func=cmd_features_restore)
-
     # mine
-    m = sub.add_parser("mine", help="iterative factor mining")
+    m = sub.add_parser("mine", help="iterative factor mining", allow_abbrev=False)
     m.add_argument("--tag", default="default", help="run identifier for checkpointing")
     m.add_argument("--rounds", type=int, default=50)
     m.add_argument("--top-k", type=int, default=40)
@@ -161,10 +146,6 @@ def build_parser():
                     help="comma-separated forward label horizons in bars; defaults from --lane")
     m.add_argument("--embargo-bars", type=int, default=0,
                     help="purged split embargo bars recorded in artifacts; 0 uses lane default")
-    m.add_argument("--train", default=None,
-                    help="[split] legacy train window as START:END, e.g. 2023-05-15:2025-10-01")
-    m.add_argument("--oos", default=None,
-                    help="[split] legacy OOS window as START:END")
     m.add_argument("--train3", default=None,
                     help="[split] composite train window as START:END")
     m.add_argument("--val3", default=None,
@@ -180,8 +161,8 @@ def build_parser():
                    help="directory containing OHLCV feathers")
     m.add_argument("--pairs", default="auto",
                    help="comma-separated pairs, 'auto' to discover from data-dir, or 'default'")
-    m.add_argument("--eval-mode", default="legacy", choices=["legacy", "composite", "portfolio"],
-                    help="legacy=train/OOS IC; composite/portfolio=turnover+multi-window+XS")
+    m.add_argument("--eval-mode", default="composite", choices=["composite", "portfolio"],
+                    help="composite/portfolio=turnover+multi-window+XS")
     m.add_argument("--xs-weight", type=float, default=0.0,
                     help="[composite] weight of cross-sectional IC (0=pure TS, 1=pure XS)")
     m.add_argument("--turnover-weight", type=float, default=1.0,
@@ -210,9 +191,9 @@ def build_parser():
                     choices=["minimal", "low", "medium", "high", "xhigh", "max"],
                     help="[llm] optional reasoning effort for compatible models/gateways")
     m.add_argument("--purify-mode", default="off", choices=["off", "clean", "neutralized", "blend"],
-                    help="optional purification score mode; off preserves legacy behavior")
+                    help="optional purification score mode; off skips purification")
     m.add_argument("--purify-basis", default="lean_k2",
-                    choices=["lean_k2", "lean_k1", "lean_k3", "raw", "k0", "n8"],
+                    choices=["lean_k2", "lean_k1", "lean_k3", "raw"],
                     help="[purify] cross-sectional neutralization basis (default: lean_k2)")
     m.add_argument("--purify-winsor", default="mad", choices=["mad", "quantile", "iqr", "none"],
                     help="[purify] cross-sectional winsorization method")
@@ -221,8 +202,6 @@ def build_parser():
                     help="[purify] cross-sectional factor normalization")
     m.add_argument("--purify-neutralize", default="ridge", choices=["none", "ols", "ridge"],
                     help="[purify] residualize clean factor against exposure columns")
-    m.add_argument("--purify-exposures", default="market,pair,volatility,liquidity,funding,mtf,micro",
-                    help="[purify] comma-separated exposure groups to neutralize")
     m.add_argument("--alpha-objective", default="blend", choices=["blend", "pure_residual"],
                     help="ranking/gate objective; pure_residual gates on neutralized residual alpha")
     m.add_argument("--llm-min-feature-coverage", type=float, default=0.60,
@@ -277,119 +256,6 @@ def build_parser():
     m.add_argument("--run-holdout", "--no-stop-before-holdout", dest="stop_before_holdout", action="store_false",
                     help="[agentic] also run REAL_TEST3 factor audit, dollar bill and FMZ portfolio gate")
     m.set_defaults(func=cmd_mine)
-
-    me = sub.add_parser("mine-export", help="export top-N from a mining checkpoint; never writes the gated "
-                                                   "freqai_expressions_<tag>.json of an agentic tag")
-    me.add_argument("--tag", required=True)
-    me.add_argument("--n", type=int, default=30)
-    me.add_argument("--diverse", action="store_true",
-                    help="cluster by OOS rank correlation and export a low-correlation library")
-    me.add_argument("--corr-gate", type=float, default=0.65,
-                    help="[--diverse] abs Spearman rank-correlation cluster/selection gate")
-    me.add_argument("--score-mode", default="combined", choices=["combined", "fitness", "portfolio"],
-                    help="[--diverse] ranking mode; portfolio uses combined/stability/sign_agree")
-    me.add_argument("--family-max", type=int, default=6,
-                    help="[--diverse] maximum factors from one primary family")
-    me.add_argument("--timeframe", default="1h", choices=["1m", "5m", "15m", "1h", "4h", "1d"],
-                    help="[--diverse] timeframe used to recompute OOS rank series")
-    me.add_argument("--lane", default="auto", choices=["auto", "1h", "4h", "15m_intraday", "5m_micro", "1m_micro"],
-                    help="[--diverse] factor evaluation lane")
-    me.add_argument("--data-venue", default="auto", choices=DATA_VENUE_CHOICES,
-                    help="[--diverse] data file convention; auto inherits checkpoint config")
-    me.add_argument("--label-horizons", default=None,
-                    help="[--diverse] comma-separated label horizons in bars; auto inherits lane/checkpoint")
-    me.add_argument("--data-dir", default=None,
-                    help="[--diverse] directory containing spot OHLCV feathers")
-    me.add_argument("--pairs", default="auto",
-                    help="[--diverse] comma-separated pairs, 'auto' to discover from data-dir, or 'default'")
-    me.add_argument("--eval-mode", default="legacy", choices=["legacy", "composite", "portfolio"],
-                    help="[--diverse] eval window mode used to recompute OOS rank series")
-    me.add_argument("--label-mode", default="forward_return",
-                    choices=["forward_return", "pair_spread_btc", "pair_beta_resid_btc"],
-                    help="[--diverse] target mode used to recompute OOS rank series")
-    me.add_argument("--pair-reference", default="BTC/USDT",
-                    help="[--diverse] reference pair for pair_* target modes")
-    me.add_argument("--purify-mode", default="off", choices=["off", "clean", "neutralized", "blend"],
-                    help="[--diverse] purification mode used to recompute rank series")
-    me.add_argument("--purify-winsor", default="mad", choices=["mad", "quantile", "iqr", "none"])
-    me.add_argument("--purify-standardize", default="zscore",
-                    choices=["zscore", "rank", "rank_gaussianize", "none"])
-    me.add_argument("--purify-neutralize", default="ridge", choices=["none", "ols", "ridge"])
-    me.add_argument("--purify-exposures", default="market,pair,volatility,liquidity,funding,mtf,micro")
-    me.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR),
-                    help="persistent FactorLab cache directory")
-    me.add_argument("--no-cache", action="store_true",
-                    help="disable persistent panel/exposure/eval cache")
-    me.set_defaults(func=cmd_mine_export)
-
-    # factor-report
-    frep = sub.add_parser("factor-report", help="generate IC/turnover/decay diagnostics for mined factors")
-    frep.add_argument("--tag", required=True)
-    frep.add_argument("--n", type=int, default=200)
-    frep.add_argument("--score-mode", default="portfolio", choices=["combined", "fitness", "portfolio"])
-    frep.add_argument("--timeframe", default="1h", choices=["1m", "5m", "15m", "1h", "4h", "1d"])
-    frep.add_argument("--label-bars", type=int, default=None,
-                      help="forward-return label horizon in bars; default inherits mining tag config")
-    frep.add_argument("--data-dir", default=None)
-    frep.add_argument("--data-venue", default="auto", choices=MINING_DATA_VENUE_CHOICES + ["auto"])
-    frep.add_argument("--pairs", default="auto")
-    frep.add_argument("--label-mode", default="forward_return",
-                      choices=["forward_return", "pair_spread_btc", "pair_beta_resid_btc"])
-    frep.add_argument("--pair-reference", default="BTC/USDT")
-    frep.add_argument("--purify-mode", default="off", choices=["off", "clean", "neutralized", "blend"])
-    frep.add_argument("--purify-winsor", default="mad", choices=["mad", "quantile", "iqr", "none"])
-    frep.add_argument("--purify-standardize", default="zscore",
-                      choices=["zscore", "rank", "rank_gaussianize", "none"])
-    frep.add_argument("--purify-neutralize", default="ridge", choices=["none", "ols", "ridge"])
-    frep.add_argument("--purify-exposures", default="market,pair,volatility,liquidity,funding,mtf,micro")
-    frep.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR),
-                      help="persistent FactorLab cache directory")
-    frep.add_argument("--no-cache", action="store_true",
-                      help="disable persistent panel/exposure/factor cache")
-    frep.set_defaults(func=cmd_factor_report)
-
-    erep = sub.add_parser("exposure-report", help="attribute long-short factor returns to exposure groups")
-    erep.add_argument("--tag", required=True)
-    erep.add_argument("--n", type=int, default=200)
-    erep.add_argument("--score-mode", default="portfolio", choices=["combined", "fitness", "portfolio"])
-    erep.add_argument("--timeframe", default="1h", choices=["1m", "5m", "15m", "1h", "4h", "1d"])
-    erep.add_argument("--label-bars", type=int, default=None,
-                      help="forward-return label horizon in bars; default inherits mining tag config")
-    erep.add_argument("--data-dir", default=None)
-    erep.add_argument("--data-venue", default="auto", choices=MINING_DATA_VENUE_CHOICES + ["auto"])
-    erep.add_argument("--pairs", default="auto")
-    erep.add_argument("--label-mode", default="forward_return",
-                      choices=["forward_return", "pair_spread_btc", "pair_beta_resid_btc"])
-    erep.add_argument("--pair-reference", default="BTC/USDT")
-    erep.add_argument("--purify-mode", default="blend", choices=["off", "clean", "neutralized", "blend"])
-    erep.add_argument("--purify-winsor", default="mad", choices=["mad", "quantile", "iqr", "none"])
-    erep.add_argument("--purify-standardize", default="zscore",
-                      choices=["zscore", "rank", "rank_gaussianize", "none"])
-    erep.add_argument("--purify-neutralize", default="ridge", choices=["none", "ols", "ridge"])
-    erep.add_argument("--purify-exposures", default="market,pair,volatility,liquidity,funding,mtf,micro")
-    erep.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR),
-                      help="persistent FactorLab cache directory")
-    erep.add_argument("--no-cache", action="store_true",
-                      help="disable persistent panel/exposure/factor cache")
-    erep.add_argument("--attribution-mode", default="fast", choices=["fast", "exact"],
-                      help="fast samples dates/exposures; exact runs the full attribution loop")
-    erep.add_argument("--attribution-max-dates", type=int, default=128,
-                      help="[fast] deterministic maximum sampled dates")
-    erep.add_argument("--attribution-max-exposures", type=int, default=12,
-                      help="[fast] maximum exposure columns used per factor")
-    erep.set_defaults(func=cmd_exposure_report)
-
-    cch = sub.add_parser("cache", help="inspect or clear persistent FactorLab cache")
-    cch.add_argument("action", choices=["stats", "clear"])
-    cch.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
-    cch.set_defaults(func=cmd_cache)
-
-    ma = sub.add_parser("memory-audit", help="audit factor memory coverage, snoop labels, duplicates, and tradeability")
-    ma.add_argument("--path", default=None,
-                    help="factor_memory.json path (default: global factor memory)")
-    ma.add_argument("--write-tags", action="store_true",
-                    help="write memory_status/audit_missing_fields/quality_gate labels back to the memory store")
-    ma.set_defaults(func=cmd_memory_audit)
 
     # validate
     v = sub.add_parser("validate", help="validate a factor library")

@@ -356,7 +356,7 @@ def compute_ensemble_scores(
     used = 0
     z_grids: List[Tuple[float, np.ndarray]] = []
     total_w = sum(max(0.0, float(f.weight)) for f in factors)
-    use_mad = basis_norm not in {"raw", "k0", "off", "none"} or horizon_norm not in {"single_4h", "single"}
+    use_mad = basis_norm not in {"raw", "off", "none"} or horizon_norm not in {"single_4h", "single"}
 
     for factor in factors:
         w = float(factor.weight) / total_w if total_w > 0 else (1.0 / max(1, len(factors)))
@@ -366,7 +366,7 @@ def compute_ensemble_scores(
             mat = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
             mat[t_codes, p_codes] = directed
             mat = np.where(active_2d & np.isfinite(mat), mat, np.nan)
-            if basis_norm not in {"raw", "k0", "off", "none"}:
+            if basis_norm not in {"raw", "off", "none"}:
                 mat = purification.neutralize_xs(
                     mat,
                     exposures_3d=exposures_3d,
@@ -403,7 +403,7 @@ def compute_ensemble_scores(
     out["rp_score"] = combined_2d[t_codes, p_codes]
     out["rp_score_z"] = score_z_2d[t_codes, p_codes]
     out["rp_failclosed_halt"] = halt_bars[t_codes]
-    out.attrs["rp_purified"] = basis_norm not in {"raw", "k0", "off", "none"}
+    out.attrs["rp_purified"] = basis_norm not in {"raw", "off", "none"}
     out.attrs["rp_horizon_applied"] = horizon_norm not in {"single_4h", "single"}
     return out, {
         "factor_count": len(factors),
@@ -641,7 +641,7 @@ def compute_target_weights(
     scores = np.where(mask & np.isfinite(scores), scores, np.nan)
 
     basis_norm = str(basis or "lean_k2").strip().lower()
-    if neutralize_scores and basis_norm not in {"raw", "k0", "off", "none"}:
+    if neutralize_scores and basis_norm not in {"raw", "off", "none"}:
         exp_3d = exposures
         if exp_3d is None and close_prices is not None and pairs is not None and basis_norm in {"lean_k2", "lean_k3"}:
             exp_3d, _ = purification.build_lean_exposures(

@@ -418,7 +418,7 @@ def _weighted_scores(
             mat = np.full((t_cnt, n_cnt), np.nan, dtype=np.float64)
             mat[t_codes, p_codes] = directed
             mat = np.where(active_2d & np.isfinite(mat), mat, np.nan)
-            if basis not in {"raw", "k0", "off", "none"}:
+            if basis not in {"raw", "off", "none"}:
                 mat = purification.neutralize_xs(
                     mat,
                     exposures_3d=exposures_3d,
@@ -440,7 +440,7 @@ def _score_signals(panel: pd.DataFrame, venue: pd.DataFrame, score: pd.Series, c
     frame = panel[["date", "__pair__"]].copy()
     frame["rp_score"] = score.replace([np.inf, -np.inf], np.nan)
     frame["rp_score_z"] = _xs_z(frame["rp_score"], frame["date"])
-    frame.attrs["rp_purified"] = str(getattr(cfg, "basis", "lean_k2")).lower() not in {"raw", "k0", "off", "none"}
+    frame.attrs["rp_purified"] = str(getattr(cfg, "basis", "lean_k2")).lower() not in {"raw", "off", "none"}
     frame.attrs["rp_horizon_applied"] = str(getattr(cfg, "horizon_mode", "mh_decay_roll_4h_12h_24h")).lower() not in {"single_4h", "single"}
     return build_rank_signals(frame, venue, cfg, trading_start=trading_start)[0]
 

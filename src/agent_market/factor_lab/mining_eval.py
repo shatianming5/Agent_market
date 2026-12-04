@@ -15,7 +15,7 @@ from . import fitness as F
 from . import tensor_factor
 from .cache import CACHE_VERSION, get_cache, panel_fingerprint, stable_hash
 from .mining_state import CandidateRecord, MiningConfig, _record_rejection
-from .purification import PurifyConfig, normalize_basis, parse_exposure_groups
+from .purification import PurifyConfig, normalize_basis
 from .timeframes import lane_manifest, normalize_lane, parse_label_horizons
 
 
@@ -69,7 +69,7 @@ def _pairs_in_big(big: pd.DataFrame) -> List[str]:
 
 
 def _is_composite_eval_mode(cfg: MiningConfig) -> bool:
-    return str(cfg.eval_mode or "legacy").lower() in {"composite", "portfolio"}
+    return str(getattr(cfg, "eval_mode", "composite") or "composite").strip().lower() in {"composite", "portfolio"}
 
 
 def _alpha_objective(cfg: MiningConfig) -> str:
@@ -103,7 +103,6 @@ def _purify_config(cfg: MiningConfig) -> PurifyConfig:
         winsor=str(cfg.purify_winsor or "mad").lower(),
         standardize=str(cfg.purify_standardize or "zscore").lower(),
         neutralize=str(cfg.purify_neutralize or "ridge").lower(),
-        exposures=parse_exposure_groups(cfg.purify_exposures),
         ridge_alpha=float(cfg.purify_ridge_alpha),
         cache_dir=str(cfg.cache_dir) if getattr(cfg, "cache_dir", None) else None,
         no_cache=bool(getattr(cfg, "no_cache", False)),
@@ -130,7 +129,6 @@ def _purify_config_for_panel(big: pd.DataFrame, cfg: MiningConfig) -> PurifyConf
         winsor=base.winsor,
         standardize=base.standardize,
         neutralize=base.neutralize,
-        exposures=base.exposures,
         ridge_alpha=base.ridge_alpha,
         cache_dir=base.cache_dir,
         no_cache=base.no_cache,
@@ -146,7 +144,6 @@ def _purify_payload(pcfg: PurifyConfig) -> Dict[str, Any]:
         "winsor": pcfg.winsor,
         "standardize": pcfg.standardize,
         "neutralize": pcfg.neutralize,
-        "exposures": list(pcfg.exposures),
         "ridge_alpha": float(pcfg.ridge_alpha),
     }
 
@@ -160,9 +157,7 @@ def _eval_payload(big: pd.DataFrame, expr: str, cfg: MiningConfig) -> Dict[str, 
         "evaluation_lane": str(cfg.evaluation_lane),
         "label_horizons": list(_effective_label_horizons(cfg)),
         "embargo_bars": int(cfg.embargo_bars or 0),
-        "eval_mode": "composite" if _is_composite_eval_mode(cfg) else "legacy",
-        "train": list(cfg.train),
-        "oos": list(cfg.oos),
+        "eval_mode": "composite",
         "train3": list(cfg.train3),
         "val3": list(cfg.val3),
         "val_windows": [list(w) for w in cfg.val_windows],
@@ -229,47 +224,6 @@ def _eval_factor_by_pair(big: pd.DataFrame, expr: str) -> pd.Series:
         values = safe_eval_expression(expr, sub)
         out.iloc[indexer] = np.asarray(values, dtype=np.float64)
     return out.replace([np.inf, -np.inf], np.nan)
-
-
-def _legacy_metrics_for_series(
-    big: pd.DataFrame,
-    factor: pd.Series,
-    cfg: MiningConfig,
-    return_oos_series: bool = False,
-) -> Dict:
-    ics_tr, ics_oo = [], []
-    oos_chunks: List[np.ndarray] = []
-    series = pd.Series(factor, index=big.index, dtype="float64").replace([np.inf, -np.inf], np.nan)
-    for _, _, sub in _iter_pair_frames(big):
-        s_pair = series.loc[sub.index]
-        m_tr = ((sub["date"] >= pd.Timestamp(cfg.train[0], tz="UTC"))
-                & (sub["date"] < pd.Timestamp(cfg.train[1], tz="UTC")))
-        m_oo = ((sub["date"] >= pd.Timestamp(cfg.oos[0], tz="UTC"))
-                & (sub["date"] < pd.Timestamp(cfg.oos[1], tz="UTC")))
-        ic_t = spearman(s_pair[m_tr.values], sub.loc[m_tr, "__fwd_ret__"])
-        ic_o = spearman(s_pair[m_oo.values], sub.loc[m_oo, "__fwd_ret__"])
-        if not np.isnan(ic_t): ics_tr.append(ic_t)
-        if not np.isnan(ic_o): ics_oo.append(ic_o)
-        if return_oos_series:
-            oos_chunks.append(np.asarray(s_pair[m_oo.values], dtype=np.float64))
-    if not ics_tr or not ics_oo:
-        return {"status": "insufficient"}
-    tr = float(np.mean(ics_tr)); oo = float(np.mean(ics_oo))
-    sig = sum(1 for ic in ics_oo if ic * oo > 0)
-    result = {
-        "status": "ok",
-        "train_ic": tr,
-        "oos_ic": oo,
-        "sign_agree": sig,
-        "n_pairs": len(ics_oo),
-        "combined": abs(oo) * sig / 10.0,
-        "fitness": abs(oo) * sig / 10.0,
-        "passes": abs(oo) >= cfg.ic_gate and sig >= cfg.sign_gate,
-        "eval_mode": "legacy",
-    }
-    if return_oos_series and oos_chunks:
-        result["oos_series"] = np.concatenate(oos_chunks)
-    return result
 
 
 def _merge_purification_metrics(

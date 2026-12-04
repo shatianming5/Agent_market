@@ -108,10 +108,13 @@ def _synthetic_wide_panel(
 
 def test_group_a_lean_k2_construction_causality_and_dof_conditioning() -> None:
     assert mining.MiningConfig().purify_basis == "lean_k2"
-    assert purification.normalize_basis("k0") == "raw"
+    assert purification.normalize_basis("raw") == "raw"
     assert purification.normalize_basis("lean_k1") == "lean_k1"
     assert purification.normalize_basis("Lean_K2") == "lean_k2"
     assert purification.normalize_basis("lean_k3") == "lean_k3"
+    for retired_basis in ("k0", "n8", "n8_ridge"):
+        with pytest.raises(ValueError, match="unknown purification basis"):
+            purification.normalize_basis(retired_basis)
 
     panel = _synthetic_wide_panel(n_bars=260, n_pairs=16, seed=11)
     dates = np.sort(panel["date"].unique())

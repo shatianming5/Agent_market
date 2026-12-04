@@ -230,7 +230,7 @@ def _prune_vampires(panel: Any, selected: List[CandidateRecord], cfg: MiningConf
 LOOK_FIELDS = (
     "timeframe", "data_venue", "label_period", "label_mode", "pair_reference",
     "holdout_min_lift", "holdout_min_pass_rate", "pure_residual_exposure_r2_gate",
-    "purify_basis", "purify_winsor", "purify_standardize", "purify_neutralize", "purify_exposures", "purify_ridge_alpha",
+    "purify_basis", "purify_winsor", "purify_standardize", "purify_neutralize", "purify_ridge_alpha",
     "llm_filter_low_coverage", "llm_min_feature_coverage", "llm_min_feature_rows",
     "portfolio_gate_venue", "portfolio_gate_min_final_equity", "portfolio_gate_max_drawdown_pct", "portfolio_gate_min_trades",
     "capital_usd", "min_notional_usd",

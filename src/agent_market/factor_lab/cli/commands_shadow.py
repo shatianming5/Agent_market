@@ -111,7 +111,7 @@ def add_shadow_parsers(sub) -> None:
     ss.add_argument("--tau-funding-hours", type=float, default=None)
     ss.add_argument("--failclosed-policy", default=None, choices=["hold_freeze", "flatten_zero"])
     ss.add_argument("--strict-sidecar-failclosed", action="store_true", default=None)
-    ss.add_argument("--basis", default=None, choices=["lean_k2", "raw", "k0", "lean_k1", "lean_k3", "n8"])
+    ss.add_argument("--basis", default=None, choices=["lean_k2", "raw", "lean_k1", "lean_k3"])
     ss.add_argument("--weighting", default=None, choices=["top_k_2", "full_universe"])
     ss.add_argument("--ewma-lambda", type=float, default=None)
     ss.add_argument("--horizon-mode", default=None, choices=["mh_decay_roll_4h_12h_24h", "mh_equal_roll_4h_12h_24h", "single_4h"])

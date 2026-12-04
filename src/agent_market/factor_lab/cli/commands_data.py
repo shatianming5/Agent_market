@@ -1,4 +1,4 @@
-"""factor_lab CLI handlers: data, features, validate, reports, cache, memory audit, deploy, hub."""
+"""factor_lab CLI handlers: data, features, validate, deploy, hub."""
 from __future__ import annotations
 
 import json
@@ -6,9 +6,7 @@ import os
 from pathlib import Path
 
 from agent_market import paths as repo_paths
-from agent_market.factor_lab import data, features, validation, deploy, reporting, okx_universe
-from agent_market.factor_lab.cache import cache_inventory, clear_cache
-from agent_market.factor_memory import audit_factor_memory_path
+from agent_market.factor_lab import data, features, validation, deploy, okx_universe
 
 ROOT = repo_paths.REPO_ROOT  # same repo root scripts/factor_lab.py computes from its own path
 
@@ -180,86 +178,11 @@ def cmd_features(args):
         print(out)
 
 
-def cmd_features_restore(args):
-    tf = getattr(args, "timeframe", "1h") or "1h"
-    if args.kind == "cg":
-        from agent_market.factor_lab import coinglass_history
-        print(json.dumps(coinglass_history.restore_coinglass_backup(pairs=args.pairs, data_dir=args.data_dir, timeframe=tf), indent=2))
-        return
-    if args.kind == "lsr":
-        from agent_market.factor_lab import lsr_collector
-        print(json.dumps(lsr_collector.restore_lsr_backup(pairs=args.pairs, data_dir=args.data_dir, timeframe=tf), indent=2))
-        return
-    features.restore_backups(kind=args.kind, pairs=args.pairs, data_dir=args.data_dir)
-
-
 def cmd_validate(args):
     if not getattr(args, "start", None) or not getattr(args, "end", None):
         raise SystemExit("validate requires explicit --start and --end")
     r = validation.validate(Path(args.factors), start=args.start, end=args.end)
     print(f"\nValidation JSON: {json.dumps(r, indent=2)}")
-
-
-def cmd_factor_report(args):
-    result = reporting.factor_report(
-        tag=args.tag,
-        n=args.n,
-        purify_mode=args.purify_mode,
-        purify_winsor=args.purify_winsor,
-        purify_standardize=args.purify_standardize,
-        purify_neutralize=args.purify_neutralize,
-        purify_exposures=args.purify_exposures,
-        timeframe=args.timeframe,
-        label_bars=args.label_bars,
-        label_mode=args.label_mode,
-        pair_reference=args.pair_reference,
-        data_dir=args.data_dir,
-        data_venue=args.data_venue,
-        pairs=args.pairs,
-        score_mode=args.score_mode,
-        cache_dir=args.cache_dir,
-        no_cache=args.no_cache,
-    )
-    print(json.dumps(result, indent=2))
-
-
-def cmd_exposure_report(args):
-    result = reporting.exposure_report(
-        tag=args.tag,
-        n=args.n,
-        purify_mode=args.purify_mode,
-        purify_winsor=args.purify_winsor,
-        purify_standardize=args.purify_standardize,
-        purify_neutralize=args.purify_neutralize,
-        purify_exposures=args.purify_exposures,
-        timeframe=args.timeframe,
-        label_bars=args.label_bars,
-        label_mode=args.label_mode,
-        pair_reference=args.pair_reference,
-        data_dir=args.data_dir,
-        data_venue=args.data_venue,
-        pairs=args.pairs,
-        score_mode=args.score_mode,
-        cache_dir=args.cache_dir,
-        no_cache=args.no_cache,
-        attribution_mode=args.attribution_mode,
-        attribution_max_dates=args.attribution_max_dates,
-        attribution_max_exposures=args.attribution_max_exposures,
-    )
-    print(json.dumps(result, indent=2))
-
-
-def cmd_cache(args):
-    if args.action == "stats":
-        print(json.dumps(cache_inventory(args.cache_dir), indent=2))
-    elif args.action == "clear":
-        print(json.dumps(clear_cache(args.cache_dir), indent=2))
-
-
-def cmd_memory_audit(args):
-    path = repo_paths.resolve_repo_path(args.path) if args.path else repo_paths.global_factor_memory_path()
-    result = audit_factor_memory_path(path, write_tags=bool(args.write_tags))
-    print(json.dumps(result, indent=2, default=str))
 
 
 def cmd_deploy(args):

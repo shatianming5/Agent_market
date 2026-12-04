@@ -138,9 +138,8 @@ def assert_raw_ohlcv(
             f"  contaminated examples: {contaminated[:3]}\n"
             "  cause: `factor_lab features mtf|xs|pair|funding|micro` writes "
             "engineered features back into the raw OHLCV path.\n"
-            "  fix: run `python scripts/factor_lab.py features-restore "
-            "{mtf|xs|pair|funding|micro|ohlcv_micro|microstructure}` to roll "
-            "back from the .pre_<kind>.bak sidecars, or strip to 6 cols.\n"
+            "  fix: re-download clean 6-col OHLCV via `python scripts/factor_lab.py data ...`, "
+            "restore from the `.pre_<kind>.bak` sidecars, or strip to 6 cols.\n"
             f"  override (per-shell): `export {skip_env}=1`."
         )
 

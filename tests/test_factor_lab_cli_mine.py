@@ -25,10 +25,6 @@ def test_mine_cli_passes_explicit_split_windows(monkeypatch: pytest.MonkeyPatch)
         "1",
         "--llm-per-loop",
         "0",
-        "--train",
-        "2023-05-15:2025-10-01",
-        "--oos",
-        "2025-10-01:2025-12-01",
         "--train3",
         "2023-05-15:2025-09-01",
         "--val3",
@@ -44,8 +40,7 @@ def test_mine_cli_passes_explicit_split_windows(monkeypatch: pytest.MonkeyPatch)
     cfg = captured["cfg"]
     assert captured["tag"] == "unit_clean_split"
     assert captured["resume"] is False
-    assert cfg.train == ("2023-05-15", "2025-10-01")
-    assert cfg.oos == ("2025-10-01", "2025-12-01")
+    assert cfg.eval_mode == "composite"
     assert cfg.train3 == ("2023-05-15", "2025-09-01")
     assert cfg.val3 == ("2025-09-01", "2025-12-01")
     assert cfg.real_test3 == ("2025-12-01", "2026-04-01")
@@ -87,8 +82,8 @@ def test_mine_cli_rejects_reversed_split_window() -> None:
     from scripts import factor_lab
 
     parser = factor_lab.build_parser()
-    args = parser.parse_args(["mine", "--train", "2025-12-01:2025-10-01"])
-    with pytest.raises(SystemExit, match="--train start must be before end"):
+    args = parser.parse_args(["mine", "--train3", "2025-12-01:2025-10-01"])
+    with pytest.raises(SystemExit, match="--train3 start must be before end"):
         args.func(args)
 
 
@@ -157,11 +152,27 @@ def test_mine_cli_rejects_removed_subcommands_and_legacy_switch() -> None:
     from scripts import factor_lab
 
     parser = factor_lab.build_parser()
-    for subcmd in ("backtest", "rl", "combo", "strategy-loop"):
+    for subcmd in (
+        "backtest", "rl", "combo", "strategy-loop",
+        "mine-export", "factor-report", "exposure-report", "memory-audit", "features-restore", "cache",
+    ):
         with pytest.raises(SystemExit):
             parser.parse_args([subcmd])
-    with pytest.raises(SystemExit):
-        parser.parse_args(["mine", "--legacy-loop"])
+    for legacy_argv in (
+        ["mine", "--legacy-loop"],
+        ["mine", "--train", "2025-01-01:2025-06-01"],
+        ["mine", "--oos", "2025-06-01:2025-09-01"],
+        ["mine", "--eval-mode", "legacy"],
+        ["mine", "--purify-exposures", "market"],
+        ["mine", "--purify-basis", "n8"],
+        ["mine", "--purify-basis", "k0"],
+        ["factor-pnl", "--start", "2025-01-01", "--end", "2025-02-01", "--basis", "n8"],
+        ["factor-pnl", "--start", "2025-01-01", "--end", "2025-02-01", "--basis", "k0"],
+        ["shadow-step", "--basis", "n8"],
+        ["shadow-step", "--basis", "k0"],
+    ):
+        with pytest.raises(SystemExit):
+            parser.parse_args(legacy_argv)
 
 
 def test_mine_cli_takes_the_portfolio_gate_options_and_rejects_their_old_names(
@@ -183,14 +194,14 @@ def test_mine_cli_takes_the_portfolio_gate_options_and_rejects_their_old_names(
     with pytest.raises(SystemExit):
         parser.parse_args(["mine", "--help"])
     help_text = capsys.readouterr().out
-    assert len(suffixes) == 15 and all(f"--portfolio-gate-{s}" in help_text.split() for s in suffixes)
+    assert len(suffixes) == 10 and all(f"--portfolio-gate-{s}" in help_text.split() for s in suffixes)
     assert "lean-gate" not in help_text and "LEAN_GATE" not in help_text
     # The old spellings are no aliases and prefix-match nothing: argument parsing fails on each.
     for s in suffixes:
         with pytest.raises(SystemExit):
             parser.parse_args(["mine", f"--lean-gate-{s}", "1"])
         assert f"unrecognized arguments: --lean-gate-{s} 1" in capsys.readouterr().err
-    # The --portfolio-gate option removed earlier stays an error: it is a prefix of all 15, so it matches none.
+    # The --portfolio-gate option removed earlier stays an error under allow_abbrev=False.
     with pytest.raises(SystemExit):
         parser.parse_args(["mine", "--portfolio-gate", "rank"])
-    assert "ambiguous option: --portfolio-gate could match" in capsys.readouterr().err
+    assert "unrecognized arguments: --portfolio-gate rank" in capsys.readouterr().err

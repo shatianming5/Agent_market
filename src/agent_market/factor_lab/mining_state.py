@@ -5,15 +5,13 @@ Split out of mining.py; mining re-exports every name here.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
-from .paths import (DEFAULT_TRAIN, DEFAULT_OOS,
-                    DEFAULT_TRAIN3, DEFAULT_VAL3, DEFAULT_REAL_TEST3,
+from .paths import (DEFAULT_TRAIN3, DEFAULT_VAL3, DEFAULT_REAL_TEST3,
                     DEFAULT_VAL_WINDOWS, DEFAULT_LABEL_PERIOD,
                     DEFAULT_CLASS_THRESHOLD)
 from .cache import DEFAULT_CACHE_DIR
 from .fitness import ProductionPromotionGateDefaults
-from .purification import DEFAULT_EXPOSURE_GROUPS
 
 
 # ============================================================
@@ -53,9 +51,6 @@ class MiningConfig:
     max_same_family_in_top40: int = 8
     max_same_signature: int = 2
     label_period: int = DEFAULT_LABEL_PERIOD
-    # Legacy two-section windows (kept for backward compat when eval_mode="legacy")
-    train: Tuple[str, str] = DEFAULT_TRAIN
-    oos: Tuple[str, str] = DEFAULT_OOS
     # Three-section windows for composite fitness path
     train3: Tuple[str, str] = DEFAULT_TRAIN3
     val3: Tuple[str, str] = DEFAULT_VAL3
@@ -73,7 +68,7 @@ class MiningConfig:
     llm_max_tokens: int = 0
     llm_reasoning_effort: str = ""
     # Composite-fitness knobs
-    eval_mode: str = "legacy"          # "legacy" | "composite"
+    eval_mode: str = "composite"       # "composite" | "portfolio"
     xs_weight: float = 0.0             # 0 = pure TS; 1.0 = pure XS
     turnover_weight: float = 1.0       # 0 = disable cost penalty
     stability_mode: str = "min_abs"    # "min_abs" | "mean" | "median"
@@ -84,13 +79,12 @@ class MiningConfig:
     pair_reference: str = "BTC/USDT"
     data_dir: Optional[str] = None
     pairs: str = "auto"
-    # Optional cross-sectional purification. Defaults keep legacy behavior.
+    # Optional cross-sectional purification.
     purify_mode: str = "off"  # off | clean | neutralized | blend
-    purify_basis: str = "lean_k2"  # lean_k2 | lean_k1 | lean_k3 | raw | k0 | n8
+    purify_basis: str = "lean_k2"  # lean_k2 | lean_k1 | lean_k3 | raw
     purify_winsor: str = "mad"  # mad | quantile | iqr | none
     purify_standardize: str = "zscore"  # zscore | rank | rank_gaussianize | none
     purify_neutralize: str = "ridge"  # none | ols | ridge
-    purify_exposures: str = ",".join(DEFAULT_EXPOSURE_GROUPS)
     purify_ridge_alpha: float = 1e-3
     max_warmup_bars: int = 360
     nw_maxlags: int = 12
@@ -106,7 +100,6 @@ class MiningConfig:
     cache_dir: str = str(DEFAULT_CACHE_DIR)
     no_cache: bool = False
     # FMZ portfolio gate thresholds and the rank-portfolio risk settings behind it (fmz_gate.py, factor_pnl.py).
-    # Saved configs may still call them lean_gate_*: see current_config_keys.
     portfolio_gate_venue: str = "auto"
     portfolio_gate_min_final_equity: float = 1.0
     portfolio_gate_max_drawdown_pct: float = 10.0
@@ -134,20 +127,6 @@ class MiningConfig:
     factor_kind: str = "dsl"  # "dsl" | "tensor" (restricted-Python (T, N) functions, agentic workflow only)
     stop_before_holdout: bool = True  # B2: default stop after VAL3 pruning; no REAL_TEST3 audit, bill or export
     promotion_gates: ProductionPromotionGateDefaults = field(default_factory=ProductionPromotionGateDefaults)
-
-
-# The portfolio_gate_* fields were lean_gate_* until the LEAN backtest gate was removed. Without this map a loader
-# would drop the old keys of a saved config as unknown and quietly run the gate on default thresholds.
-_OLD_CONFIG_KEYS = {f"lean_gate_{name}": f"portfolio_gate_{name}" for name in (
-    "venue", "min_final_equity", "max_drawdown_pct", "min_trades", "gross_cap", "net_cap",
-    "single_pair_cap", "rebalance_hours", "rebalance_minutes", "leverage_cap")}
-
-
-def current_config_keys(raw: Mapping[str, Any]) -> Dict[str, Any]:
-    """A saved MiningConfig dict (checkpoint, prepare.json, candidate state) under today's field names. Every
-    loader that builds a MiningConfig reads through this; a key saved under both names keeps the new name's value."""
-    return {**{_OLD_CONFIG_KEYS[k]: v for k, v in raw.items() if k in _OLD_CONFIG_KEYS},
-            **{k: v for k, v in raw.items() if k not in _OLD_CONFIG_KEYS}}
 
 
 @dataclass

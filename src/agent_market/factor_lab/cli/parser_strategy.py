@@ -91,7 +91,7 @@ def add_strategy_parsers(sub):
     fp.add_argument("--risk-profile", default="unified", choices=["unified"])
     fp.add_argument("--start", required=True, help="explicit evaluation start date YYYY-MM-DD")
     fp.add_argument("--end", required=True, help="explicit evaluation end date YYYY-MM-DD")
-    fp.add_argument("--basis", default="lean_k2", choices=["lean_k2", "lean_k1", "lean_k3", "raw", "k0", "n8"])
+    fp.add_argument("--basis", default="lean_k2", choices=["lean_k2", "lean_k1", "lean_k3", "raw"])
     fp.add_argument("--weighting", default="top_k_2", choices=["top_k_2", "full_universe"])
     fp.add_argument("--ewma-lambda", type=float, default=0.0)
     fp.add_argument("--horizon-mode", default="mh_decay_roll_4h_12h_24h",

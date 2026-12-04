@@ -40,13 +40,11 @@ DEFAULT_PAIRS = [
     "DOGE/USDT", "ADA/USDT", "AVAX/USDT", "LINK/USDT", "DOT/USDT",
 ]
 
-# Legacy default training/OOS/three-section window constants (label_period=12h).
+# Legacy default three-section window constants (label_period=12h).
 # NOTE: These historical constants are NOT the sealed Phase-2/Phase-3 REAL_TEST3
 # holdout window (`2026-06-15..2026-10-23`, pre-holdout cut `2026-06-12 20:00 UTC`).
 # Evaluation/audit entrypoints require explicit (start, end) parameters and must
 # never silently fall back to these legacy constants.
-DEFAULT_TRAIN = ("2023-05-15", "2025-11-01")  # 2.5 years
-DEFAULT_OOS = ("2025-11-01", "2026-04-12")     # 5.5 months — legacy two-section
 DEFAULT_TRAIN3 = ("2023-05-15", "2025-07-01")    # legacy fit region (~2.1 years)
 DEFAULT_VAL3   = ("2025-07-01", "2025-12-01")    # legacy miner's holdout (~5 months)
 DEFAULT_REAL_TEST3 = ("2025-12-01", "2026-04-12")# legacy hold-out (~4.4 months)

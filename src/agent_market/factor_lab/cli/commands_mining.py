@@ -1,4 +1,4 @@
-"""factor_lab CLI handlers: mine, mine-export, rank-export/backtest/sweep, factor-pnl."""
+"""factor_lab CLI handlers: mine, rank-export/backtest/sweep, factor-pnl."""
 from __future__ import annotations
 
 import json
@@ -51,8 +51,6 @@ def cmd_mine(args):
     fee_rate = bps_to_rate(args.fee_bps) if args.fee_bps is not None else float(args.fee_rate)
     slippage = bps_to_rate(args.slippage_bps) if args.slippage_bps is not None else float(args.slippage)
     label_period = primary_label_horizon(label_horizons, default=lane.label_horizons)
-    train = _parse_date_range_arg(args.train, name="--train")
-    oos = _parse_date_range_arg(args.oos, name="--oos")
     train3 = _parse_date_range_arg(args.train3, name="--train3")
     val3 = _parse_date_range_arg(args.val3, name="--val3")
     real_test3 = _parse_date_range_arg(args.real_test3, name="--real-test3")
@@ -70,8 +68,6 @@ def cmd_mine(args):
         soft_corr_penalty_start=args.soft_corr_penalty_start,
         max_same_family_in_top40=args.max_same_family_in_top40,
         max_same_signature=args.max_same_signature,
-        **({"train": train} if train is not None else {}),
-        **({"oos": oos} if oos is not None else {}),
         **({"train3": train3} if train3 is not None else {}),
         **({"val3": val3} if val3 is not None else {}),
         **({"real_test3": real_test3} if real_test3 is not None else {}),
@@ -101,7 +97,6 @@ def cmd_mine(args):
         purify_winsor=args.purify_winsor,
         purify_standardize=args.purify_standardize,
         purify_neutralize=args.purify_neutralize,
-        purify_exposures=args.purify_exposures,
         alpha_objective=args.alpha_objective,
         llm_filter_low_coverage=not args.llm_no_feature_filter,
         llm_min_feature_coverage=args.llm_min_feature_coverage,
@@ -142,37 +137,6 @@ def cmd_mine(args):
             )
         else:
             print(f"  #{i+1} ic={s.oos_ic:+.3f} sig={s.sign_agree}/10 [{s.origin}]  {s.expression[:80]}")
-
-
-def cmd_mine_export(args):
-    out = mining.export_top(
-        tag=args.tag,
-        n=args.n,
-        diverse=args.diverse,
-        corr_gate=args.corr_gate,
-        score_mode=args.score_mode,
-        family_max=args.family_max,
-        timeframe=args.timeframe,
-        evaluation_lane=args.lane,
-        data_venue=args.data_venue,
-        label_horizons=args.label_horizons,
-        eval_mode=args.eval_mode,
-        label_mode=args.label_mode,
-        pair_reference=args.pair_reference,
-        data_dir=args.data_dir,
-        pairs=args.pairs,
-        purify_mode=args.purify_mode,
-        purify_winsor=args.purify_winsor,
-        purify_standardize=args.purify_standardize,
-        purify_neutralize=args.purify_neutralize,
-        purify_exposures=args.purify_exposures,
-        cache_dir=args.cache_dir,
-        no_cache=args.no_cache,
-    )
-    print(f"Wrote {out}")
-    if args.diverse:
-        from agent_market.factor_lab.paths import USER_DATA
-        print(f"Wrote {USER_DATA / f'factor_diversity_report_{args.tag}.json'}")
 
 
 def cmd_rank_export(args):

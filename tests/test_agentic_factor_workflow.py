@@ -17,18 +17,16 @@ import pytest
 from fmz_fake import FakeFmz, bars_from_panel
 
 from agent_market.factor_hub import db as hub_db
-from agent_market.factor_lab import agent_miner, agent_probe, factor_pnl, holdout_audit, live_evaluator, mining, workflow
+from agent_market.factor_lab import agent_miner, agent_probe, factor_pnl, holdout_audit, live_evaluator, mining, purification, workflow
 from agent_market.factor_lab.fmz_basket import backtest as fmz_backtest
 from agent_market.factor_lab.rank_portfolio import _candidate_from_row, select_factor_records
 
-# 24 pairs: the per-date exposure regression has 11 regressors, so 12 pairs would leave ~1 dof and
-# strip most of any factor's IC (residual_ic_ratio < the rank portfolio's 0.8 selection gate).
 TOKENS = ["BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "LINK", "AVAX", "DOT", "LTC", "BCH", "TRX",
           "ATOM", "NEAR", "APT", "ARB", "OP", "FIL", "ETC", "UNI", "AAVE", "SUI", "INJ", "TIA"]
 GOOD = "alpha_sig"
-# Momentum-dominated mix: exposure_r2 ~0.99 > 0.90 gate, so it is rejected; its residual edge makes it a
+# BTC-beta-dominated mix: exposure_r2 > 0.90 gate under Lean_K2, so it is rejected; its residual edge makes it a
 # near-miss, which triggers exactly one directed repair turn.
-BAD = "alpha_sig + 1000 * pct_change(close, 24)"
+BAD = "alpha_sig + 25 * btc_beta_72"
 REPAIR = "noise_a"  # the fake agent's "repair": honest noise, must be rejected too
 FLIP = "flip_sig"  # weaker edge than GOOD before real_test3[0], sign-flipped inside REAL_TEST3
 # 4h lane (horizon 3 bars, embargo 2) keeps the suite fast; every window holds >= 200 bars per pair.
@@ -42,11 +40,6 @@ WINDOWS = {
 # MiningConfig fields until the opencode / hermes channels were removed: configs saved earlier still carry them.
 REMOVED_AGENT_FIELDS = {"opencode_mode": "cli", "hermes_provider": "", "hermes_reasoning_effort": "",
                         "hermes_toolsets": "terminal,file", "hermes_yolo": False, "allow_unsandboxed_agent": True}
-
-# MiningConfig's portfolio_gate_* fields by suffix, none at its default. Until the rename the prefix was lean_gate_.
-GATE_SETTINGS = {"venue": "binance", "min_final_equity": 1.2, "max_drawdown_pct": 11.0, "min_trades": 7,
-                 "gross_cap": 1.5, "net_cap": 1.25, "single_pair_cap": 0.75, "rebalance_hours": 4,
-                 "rebalance_minutes": 30, "leverage_cap": 3.0}
 
 # Installed as `claude`: that channel passes an allowlisted environment, hence the AGENT_MARKET_ names.
 FAKE_AGENT = """#!{python}
@@ -85,22 +78,35 @@ def _write_market(root: Path) -> Path:
     n = int((dates >= "2023-12-01").sum())
     out = root / "data" / "okx" / "futures"
     out.mkdir(parents=True)
+    frames: list[tuple[str, pd.DataFrame]] = []
     for i, token in enumerate(TOKENS):
         pre = np.random.default_rng(1000 + i)
         draw = lambda f, *a: np.concatenate([f(pre)(*a, len(dates) - n), f(rng)(*a, n)])  # noqa: E731
         steps = draw(lambda g: g.normal, 0, 0.004)
         close = 100 * (1 + i * 0.1) * np.exp(np.cumsum(steps) - steps[:len(dates) - n].sum())
         fwd = pd.Series(close).shift(-3).to_numpy() / close - 1.0
-        pd.DataFrame({
-            "date": dates, "open": close, "high": close * 1.001, "low": close * 0.999, "close": close,
-            "volume": draw(lambda g: g.uniform, 1e3, 2e3),
-            # Synthetic genuine edge: noisy view of the 3-bar forward return (the label horizon).
-            "alpha_sig": np.nan_to_num(fwd / 0.007) + draw(lambda g: g.normal, 0, 2.0),
-            **{f"noise_{c}": draw(lambda g: g.normal, 0, 1) for c in "abcdefgh"},
-            # Own generator so the columns above keep their values.
-            FLIP: np.nan_to_num(fwd / 0.007) * np.where(dates >= WINDOWS["real_test3"][0], -1.0, 1.0)
-            + np.concatenate([pre.normal(0, 3.0, len(dates) - n), np.random.default_rng(100 + i).normal(0, 3.0, n)]),
-        }).to_feather(out / f"{token}_USDT_USDT-4h-futures.feather")
+        frames.append((
+            token,
+            pd.DataFrame({
+                "date": dates, "open": close, "high": close * 1.001, "low": close * 0.999, "close": close,
+                "volume": draw(lambda g: g.uniform, 1e3, 2e3),
+                # Synthetic genuine edge: noisy view of the 3-bar forward return (the label horizon).
+                "alpha_sig": np.nan_to_num(fwd / 0.007) + draw(lambda g: g.normal, 0, 2.0),
+                **{f"noise_{c}": draw(lambda g: g.normal, 0, 1) for c in "abcdefgh"},
+                # Own generator so the columns above keep their values.
+                FLIP: np.nan_to_num(fwd / 0.007) * np.where(dates >= WINDOWS["real_test3"][0], -1.0, 1.0)
+                + np.concatenate([pre.normal(0, 3.0, len(dates) - n), np.random.default_rng(100 + i).normal(0, 3.0, n)]),
+            }),
+        ))
+    # Causal 72-bar BTC beta column matching Lean_K2's exposure basis (computed after all RNG draws above).
+    sorted_idx = sorted(range(len(frames)), key=lambda idx: f"{frames[idx][0]}/USDT")
+    close_sorted = np.column_stack([frames[idx][1]["close"].to_numpy() for idx in sorted_idx])
+    pairs_sorted = [f"{frames[idx][0]}/USDT" for idx in sorted_idx]
+    b1_std, _ = purification.build_lean_exposures(close_sorted, pairs_sorted)
+    for col_pos, orig_idx in enumerate(sorted_idx):
+        token, df = frames[orig_idx]
+        df["btc_beta_72"] = b1_std[:, col_pos, 0]
+        df.to_feather(out / f"{token}_USDT_USDT-4h-futures.feather")
     return out
 
 
@@ -252,7 +258,7 @@ def test_agent_probe_refuses_a_panel_the_prepare_stage_did_not_write(env: dict, 
 
 
 def test_agent_probe_cli_scores_on_pre_holdout_panel_only(env: dict, market: dict) -> None:
-    cfg, _, ctx, _ = _probe_run(env, market, purify_basis="n8")
+    cfg, _, ctx, _ = _probe_run(env, market)
     proc = subprocess.run(
         [sys.executable, "-m", "agent_market.factor_lab.agent_probe", "--context", str(ctx),
          "--expr", GOOD, "--expr", BAD, "--expr", "missing_col + 1"],
@@ -457,7 +463,7 @@ def test_workflow_fails_closed_without_export(env: dict, market: dict, monkeypat
     for i, (overrides, call, reason) in enumerate(cases):
         monkeypatch.setattr(fmz_backtest, "call_tool", call)
         with pytest.raises(RuntimeError, match="portfolio_fmz"):
-            workflow.run_agentic_factor_workflow(_cfg(market, purify_basis="n8", stop_before_holdout=False, **overrides), tag="unit", resume=i > 0)
+            workflow.run_agentic_factor_workflow(_cfg(market, stop_before_holdout=False, **overrides), tag="unit", resume=i > 0)
 
         summary = json.loads((env["state"] / "workflow_summary.json").read_text())
         assert summary["status"] == "gate_failed" and summary["failed_gates"] == ["portfolio_fmz"]
@@ -479,7 +485,7 @@ def test_workflow_fails_closed_without_export(env: dict, market: dict, monkeypat
 def test_workflow_publishes_and_failure_memory_reaches_next_round_and_resume_skips_agent(
     env: dict, market: dict,
 ) -> None:
-    passed = workflow.run_agentic_factor_workflow(_cfg(market, rounds=2, purify_basis="n8", stop_before_holdout=False), tag="unit", resume=False)
+    passed = workflow.run_agentic_factor_workflow(_cfg(market, rounds=2, stop_before_holdout=False), tag="unit", resume=False)
 
     assert [c.expression for c in passed] == [GOOD]
     _assert_published(env)
@@ -497,7 +503,7 @@ def test_workflow_publishes_and_failure_memory_reaches_next_round_and_resume_ski
     assert [(r["expression"], r["status"], r["probe"]["rejection_reasons"]) for r in loop2] == [
         ("zscore(noise_a)", "rejected", ["lookahead"])]
 
-    passed = workflow.run_agentic_factor_workflow(_cfg(market, rounds=2, purify_basis="n8", stop_before_holdout=False), tag="unit", resume=True)
+    passed = workflow.run_agentic_factor_workflow(_cfg(market, rounds=2, stop_before_holdout=False), tag="unit", resume=True)
 
     assert [c.expression for c in passed] == [GOOD]
     assert len(_calls(env["log"])) == 3  # both loops were checkpointed; no new agent turns
@@ -662,12 +668,9 @@ def test_frozen_selection_passes_or_fails_as_a_whole_and_memory_keeps_search_per
     examples_after_failure = agent_miner.memory_examples(FactorMemoryStore(_memory_path(env)), _cfg(market))
 
     # The tag as a run before the opencode / hermes channels were removed left it: their fields in both saved
-    # configs, the gate fields under the lean_gate_* names they had then, and the mark of an agent that ran without
-    # confinement.
+    # configs, and the mark of an agent that ran without confinement.
     for path, mark in ((env["state"] / "latest.json", {}), (wdir / "prepare.json", {"agent_sandboxed": False})):
         saved = json.loads(path.read_text())
-        saved["config"] = {k.replace("portfolio_gate_", "lean_gate_"): v for k, v in saved["config"].items()}
-        assert sum(k.startswith("lean_gate_") for k in saved["config"]) == len(GATE_SETTINGS)
         saved["config"].update(REMOVED_AGENT_FIELDS)
         path.write_text(json.dumps({**saved, **mark}), encoding="utf-8")
 
@@ -791,7 +794,7 @@ def test_holdout_look_ledger_counts_distinct_fingerprints_per_window(
     assert look("b", cfg, [down]) == (2, 4)  # same expression, opposite direction
     loose = mining.MiningConfig(real_test3=("2024-03-25 00:00", "2024-05-20"), portfolio_gate_min_trades=1)
     assert look("b", loose, [down]) == (3, 5)  # a changed gate threshold; the window is the same instant
-    changes = ({"portfolio_gate_gross_cap": 1.5}, {"timeframe": "1h"}, {"purify_exposures": "market"},
+    changes = ({"portfolio_gate_gross_cap": 1.5}, {"timeframe": "1h"}, {"purify_basis": "lean_k3"},
                {"pair_reference": "ETH/USDT"}, {"llm_min_feature_coverage": 0.9})
     for n, other in enumerate(changes, start=1):
         changed = mining.MiningConfig(real_test3=("2024-03-25", "2024-05-20"), portfolio_gate_min_trades=1, **other)
@@ -943,41 +946,10 @@ def test_configs_saved_with_the_removed_agent_fields_still_load(tmp_path: Path, 
     assert loaded == mining.MiningConfig(**plain) and not set(REMOVED_AGENT_FIELDS) & set(asdict(loaded))
 
 
-def test_configs_saved_under_the_old_gate_names_load_with_their_values(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from dataclasses import asdict
-
-    from agent_market.factor_lab import rank_portfolio_selection
-
-    def gate(cfg: mining.MiningConfig) -> dict:
-        return {k: getattr(cfg, f"portfolio_gate_{k}") for k in GATE_SETTINGS}
-
-    assert all(gate(mining.MiningConfig())[k] != v for k, v in GATE_SETTINGS.items())  # a dropped key would show
-    plain = json.loads(json.dumps(asdict(mining.MiningConfig(timeframe="4h", **WINDOWS))))
-    new = {f"portfolio_gate_{k}": v for k, v in GATE_SETTINGS.items()}
-    # As a build before the rename saved it: every gate field under its old name, none under the new one.
-    old = {**{k: v for k, v in plain.items() if k not in new}, **{f"lean_gate_{k}": v for k, v in GATE_SETTINGS.items()}}
-    monkeypatch.setattr(mining, "LAB_STATE", tmp_path)
-    checkpoint = tmp_path / "mining" / "old" / "latest.json"
-    checkpoint.parent.mkdir(parents=True)
-    candidate_state = tmp_path / "holdout_candidates.json"
-
-    def from_checkpoint(saved: dict) -> mining.MiningConfig:
-        checkpoint.write_text(json.dumps({"config": saved}), encoding="utf-8")
-        return rank_portfolio_selection._mining_config_from_tag("old")  # noqa: SLF001
-
-    def from_candidate_state(saved: dict) -> mining.MiningConfig:
-        candidate_state.write_text(json.dumps({"config": saved, "survivors": []}), encoding="utf-8")
-        return rank_portfolio_selection._mining_config_from_candidate_state(candidate_state, tag="absent")  # noqa: SLF001
-
-    # config_from_dict reads a loop's context/prepare.json.
-    for load in (agent_probe.config_from_dict, from_checkpoint, from_candidate_state):
-        assert gate(load(old)) == GATE_SETTINGS, load
-        # Saved under both names, the new key first so that a last-key-wins loader would fail here: the new one counts.
-        assert gate(load({"portfolio_gate_min_trades": 3, **old})) == {**GATE_SETTINGS, "min_trades": 3}, load
-    checkpoint.write_text(json.dumps({"config": old}), encoding="utf-8")
-    assert mining.load_state_config("old") == {**plain, **new}  # what the export and the resume check read
+def test_retired_lean_gate_config_keys_are_ignored_not_aliased() -> None:
+    assert not hasattr(mining, "current_config_keys")
+    cfg = agent_probe.config_from_dict({"lean_gate_min_trades": 7, "lean_gate_venue": "binance"})
+    assert (cfg.portfolio_gate_min_trades, cfg.portfolio_gate_venue) == (80, "auto")
 
 
 def test_claude_agent_command_is_least_privilege(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1245,43 +1217,6 @@ def test_val3_dollar_ledger_prunes_fee_vampire_before_freeze_and_holdout_bill_is
     assert "_usd" not in json.dumps(_memory(env))
 
 
-# Gate fixes: mine-export on an agentic tag, empty random baseline ------------------------------------
-
-def test_mine_export_refuses_the_gated_path_for_an_agentic_tag(
-    env: dict, market: dict, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from agent_market.factor_lab import paths as factor_paths
-
-    class Stop(Exception):
-        pass
-
-    def stop(**_):
-        raise Stop
-
-    monkeypatch.setattr(factor_paths, "USER_DATA", env["tmp"])
-    survivors = [mining.CandidateRecord(expression="close", origin="seed", oos_ic=0.1)]
-    mining.save_state("legacy", 1, survivors, set())
-    assert mining.export_top("legacy") == env["tmp"] / "freqai_expressions_legacy.json"  # legacy-loop tag: as before
-
-    # A real stage-1 start that stops before any gate: from here on the tag is an agentic one.
-    monkeypatch.setattr(mining, "build_big", stop)
-    with pytest.raises(Stop):
-        workflow.run_agentic_factor_workflow(_cfg(market, stop_before_holdout=False), tag="unit", resume=False)
-    mining.save_state("unit", 1, survivors, set())
-    for status in ("unfinished", "gate_failed", "passed"):
-        if status != "unfinished":
-            (env["state"] / "workflow_summary.json").write_text(json.dumps({"status": status}), encoding="utf-8")
-        with pytest.raises(RuntimeError, match=f"status: {status}.*written only by `mine`"):
-            mining.export_top("unit")
-    assert not (env["tmp"] / "freqai_expressions_unit.json").exists()
-    with pytest.raises(Stop):  # --diverse writes another file: not refused, it goes on to load data
-        mining.export_top("unit", diverse=True)
-    # ... unless that other file is the gated export of an agentic tag named `unit_diverse`.
-    (mining.state_dir("unit_diverse") / "workflow").mkdir()
-    with pytest.raises(RuntimeError, match="tag `unit_diverse` was mined by the agentic workflow.*tag `unit` collides"):
-        mining.export_top("unit", diverse=True)
-
-
 def test_audit_ledger_gate_and_export_read_the_one_frozen_direction(env: dict, market: dict) -> None:
     cfg = _cfg(market)
     workflow._prepare_config(cfg)  # noqa: SLF001
@@ -1331,7 +1266,7 @@ def test_search_rounds_and_near_miss_repair_never_see_val3(env: dict, market: di
     """Two rounds plus a near-miss repair: every file the agent or FactorMemory gets ends at the search cut."""
     import re
 
-    cfg = _cfg(market, rounds=2, purify_basis="n8", stop_before_holdout=True)
+    cfg = _cfg(market, rounds=2, stop_before_holdout=True)
     workflow.run_agentic_factor_workflow(cfg, tag="unit", resume=False)
 
     cut = holdout_audit.search_cut(cfg)

@@ -65,6 +65,12 @@ def _restore_saved_risk_config(
             f"unsupported legacy shadow weighting {saved_weighting!r} in saved shadow_state.json; "
             "pass --reset or start a new shadow_id"
         )
+    saved_basis = str(raw.get("basis") or "lean_k2").strip().lower()
+    if saved_basis not in {"lean_k2", "lean_k1", "lean_k3", "raw", "k1", "k2", "k3"}:
+        raise ValueError(
+            f"unsupported legacy shadow basis {saved_basis!r} in saved shadow_state.json; "
+            "pass --reset or start a new shadow_id"
+        )
     if (
         str(raw.get("stop_mode") or "none").strip().lower() not in {"", "none", "off"}
         or str(raw.get("edge_mode") or "off").strip().lower() != "off"

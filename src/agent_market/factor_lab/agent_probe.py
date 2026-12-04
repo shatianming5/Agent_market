@@ -41,7 +41,7 @@ from .mining_diversity import canonical_ast_body_key
 from .rank_portfolio_signals import _effective_top_k, factor_warmup_bars
 from .rank_portfolio_models import RiskConfig
 from .timeframes import timeframe_minutes
-from .mining_state import MiningConfig, current_config_keys
+from .mining_state import MiningConfig
 
 PROBE_VERSION = "factor-agent-probe-v2"
 PROBE_BASIS = "lean_k2"
@@ -58,7 +58,7 @@ TENSOR_TABLE_KEYS = (
     "damped_net_pnl_usd", "warmup_bars", "exposure_r2", "sign_agree", "turnover", "active_frac",
     "active_coverage_frac", "max_corr_to_pool", "collision_expression", "canonical_ast_key", "detail",
 )
-_TUPLE_FIELDS = {"train", "oos", "train3", "val3", "real_test3", "label_horizons"}
+_TUPLE_FIELDS = {"train3", "val3", "real_test3", "label_horizons"}
 # Probe reasons -> factor_memory repair-recipe vocabulary.
 _MEMORY_REASON = {
     "low_feature_coverage": "nan_ratio",
@@ -111,7 +111,7 @@ def config_from_dict(raw: Mapping[str, Any]) -> MiningConfig:
     allowed = {f.name for f in fields(MiningConfig)}
     gate_fields = {f.name for f in fields(ProductionPromotionGateDefaults)}
     kwargs: Dict[str, Any] = {}
-    for key, value in current_config_keys(raw).items():
+    for key, value in raw.items():
         if key not in allowed:
             continue
         if key in _TUPLE_FIELDS and isinstance(value, list):
