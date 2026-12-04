@@ -35,13 +35,8 @@ class RiskConfig:
     fee_buffer: float = 0.003
     fee_rate: float = 0.0004
     slippage: float = 0.0003
-    top_k: int = 2
     min_pairs_for_top_k: int = 8
     low_pair_top_k: int = 2
-    side_mode: str = "both"
-    min_abs_score_z: float = 0.0
-    hold_score_threshold: Optional[float] = None
-    hold_buffer_k: int = 0
     rebalance_hours: int = 12
     rebalance_bars: Optional[int] = None
     timeframe: str = "4h"
@@ -69,14 +64,9 @@ class RiskConfig:
         *,
         gross_cap: Optional[float] = None,
         net_cap: Optional[float] = None,
-        top_k: Optional[int] = None,
         min_pairs_for_top_k: Optional[int] = None,
         low_pair_top_k: Optional[int] = None,
         single_pair_cap: Optional[float] = None,
-        side_mode: Optional[str] = None,
-        min_abs_score_z: Optional[float] = None,
-        hold_score_threshold: Optional[float] = None,
-        hold_buffer_k: Optional[int] = None,
         rebalance_hours: Optional[int] = None,
         rebalance_minutes: Optional[int] = None,
         rebalance_bars: Optional[int] = None,
@@ -102,25 +92,12 @@ class RiskConfig:
             cfg.gross_cap = float(gross_cap)
         if net_cap is not None:
             cfg.net_cap = float(net_cap)
-        if top_k is not None:
-            cfg.top_k = int(top_k)
         if min_pairs_for_top_k is not None:
             cfg.min_pairs_for_top_k = int(min_pairs_for_top_k)
         if low_pair_top_k is not None:
             cfg.low_pair_top_k = int(low_pair_top_k)
         if single_pair_cap is not None:
             cfg.single_pair_cap = float(single_pair_cap)
-        if side_mode is not None:
-            sm = str(side_mode).strip().lower()
-            if sm not in {"both", "long", "short"}:
-                raise ValueError(f"side_mode must be 'both', 'long', or 'short', got {side_mode!r}")
-            cfg.side_mode = sm
-        if min_abs_score_z is not None:
-            cfg.min_abs_score_z = float(min_abs_score_z)
-        if hold_score_threshold is not None:
-            cfg.hold_score_threshold = float(hold_score_threshold)
-        if hold_buffer_k is not None:
-            cfg.hold_buffer_k = max(0, int(hold_buffer_k))
         if basis is not None:
             cfg.basis = str(basis).strip().lower()
         if weighting is not None:

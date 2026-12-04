@@ -69,6 +69,7 @@ def _restore_saved_risk_config(
         str(raw.get("stop_mode") or "none").strip().lower() not in {"", "none", "off"}
         or str(raw.get("edge_mode") or "off").strip().lower() != "off"
         or str(raw.get("regime_mode") or "off").strip().lower() != "off"
+        or str(raw.get("side_mode") or "both").strip().lower() != "both"
     ):
         raise ValueError(
             "unsupported legacy Arm1 shadow state in saved shadow_state.json; "
@@ -407,14 +408,9 @@ def run_shadow_step(
     risk_profile: str = RISK_PROFILE_UNIFIED,
     rebalance_hours: Optional[int] = None,
     rebalance_anchor: Optional[str] = None,
-    side_mode: Optional[str] = None,
-    top_k: Optional[int] = None,
     gross_cap: Optional[float] = None,
     net_cap: Optional[float] = None,
     single_pair_cap: Optional[float] = None,
-    score_threshold: Optional[float] = None,
-    hold_score_threshold: Optional[float] = None,
-    hold_buffer_k: Optional[int] = None,
     leverage_cap: Optional[float] = None,
     tau_cg_cgpro_hours: Optional[float] = None,
     tau_funding_hours: Optional[float] = None,
@@ -690,16 +686,11 @@ def run_shadow_step(
             rebalance_minutes=eff_rebal_minutes,
             rebalance_bars=eff_rebal_bars,
             rebalance_anchor=eff_rebalance_anchor,
-            side_mode=_cfg_or(side_mode, "side_mode", str),
-            top_k=_cfg_or(top_k, "top_k", int),
             min_pairs_for_top_k=_cfg_or(None, "min_pairs_for_top_k", int),
             low_pair_top_k=_cfg_or(None, "low_pair_top_k", int),
             gross_cap=_cfg_or(gross_cap, "gross_cap", float),
             net_cap=_cfg_or(net_cap, "net_cap", float),
             single_pair_cap=_cfg_or(single_pair_cap, "single_pair_cap", float),
-            min_abs_score_z=_cfg_or(score_threshold, "score_threshold", float),
-            hold_score_threshold=_cfg_or(hold_score_threshold, "hold_score_threshold", float),
-            hold_buffer_k=_cfg_or(hold_buffer_k, "hold_buffer_k", int),
             leverage_cap=_cfg_or(leverage_cap, "leverage_cap", float),
             basis=_cfg_or(basis, "basis", str),
             weighting=_cfg_or(weighting, "weighting", str),
@@ -759,13 +750,8 @@ def run_shadow_step(
         "gross_cap": float(risk_cfg.gross_cap),
         "net_cap": float(risk_cfg.net_cap),
         "single_pair_cap": float(risk_cfg.single_pair_cap),
-        "top_k": int(risk_cfg.top_k),
         "min_pairs_for_top_k": int(risk_cfg.min_pairs_for_top_k),
         "low_pair_top_k": int(risk_cfg.low_pair_top_k),
-        "side_mode": str(risk_cfg.side_mode),
-        "score_threshold": float(risk_cfg.min_abs_score_z),
-        "hold_score_threshold": risk_cfg.hold_score_threshold,
-        "hold_buffer_k": int(risk_cfg.hold_buffer_k),
         "rebalance_minutes": risk_cfg.rebalance_minutes,
         "rebalance_bars": risk_cfg.rebalance_bars,
         "rebalance_anchor": eff_rebalance_anchor,

@@ -254,11 +254,8 @@ def test_live_evaluator_enriches_sidecars_without_contaminating_raw_ohlcv(tmp_pa
         gross_cap=2.0,
         net_cap=1.0,
         single_pair_cap=1.0,
-        top_k=1,
-        min_pairs_for_top_k=4,
+        min_pairs_for_top_k=8,
         low_pair_top_k=1,
-        side_mode="both",
-        min_abs_score_z=0.0,
         rebalance_hours=4,
         timeframe="1h",
     )
@@ -359,7 +356,6 @@ def test_strategy_auto_falls_back_from_stale_static_to_live_evaluation(tmp_path:
                 "cg_dir": str(fx["cg_dir"]),
                 "lsr_dir": str(fx["lsr_dir"]),
                 "funding_dir": str(fx["fund_dir"]),
-                "score_threshold": 0.0,
                 "rebalance_minutes": 60,
             },
         }
@@ -415,12 +411,9 @@ def test_shadow_step_incremental_idempotence_and_zero_drift_reconcile(
         trading_start=t_start,
         as_of=t_mid,
         rebalance_hours=2,
-        side_mode="both",
-        top_k=1,
         gross_cap=1.5,
         net_cap=1.5,
         single_pair_cap=1.0,
-        score_threshold=0.0,
         refresh_lsr=True,
         refresh_consensus_brake=True,
         shadow_root=shadow_root,
@@ -496,12 +489,9 @@ def test_shadow_reconcile_detects_non_causal_full_sample_z_lookahead(
         trading_start=fx["dates"][20].isoformat(),
         as_of=fx["dates"][-1].isoformat(),
         rebalance_hours=1,
-        side_mode="both",
-        top_k=1,
         gross_cap=1.0,
         net_cap=1.0,
         single_pair_cap=1.0,
-        score_threshold=0.0,
         shadow_root=shadow_root,
     )
     rec = reconcile_shadow_vs_backtest("leaky_test", tolerance_usd=0.01, shadow_root=shadow_root)
@@ -539,12 +529,9 @@ def test_shadow_step_holds_back_incomplete_leading_bar_and_preserves_overlays(
         funding_dir=fx["fund_dir"],
         trading_start=fx["dates"][40].isoformat(),
         rebalance_hours=1,
-        side_mode="both",
-        top_k=1,
         gross_cap=1.5,
         net_cap=1.0,
         single_pair_cap=1.0,
-        score_threshold=0.0,
         consensus_brake_file=brake_file,
         shadow_root=shadow_root,
     )
@@ -597,7 +584,6 @@ def test_arm3_16coin_config_defaults_causal_brake_history_and_funding_snap(
     assert scfg["weighting"] == "top_k_2"
     assert scfg["ewma_lambda"] == pytest.approx(0.0)
     assert scfg["horizon_mode"] == "mh_decay_roll_4h_12h_24h"
-    assert scfg["score_threshold"] == pytest.approx(0.0)
     assert scfg["leverage_cap"] == pytest.approx(1.0)
     assert scfg["strict_sidecar_failclosed"] is True
     assert scfg["apply_lsr_crowding"] is False
@@ -611,7 +597,7 @@ def test_arm3_16coin_config_defaults_causal_brake_history_and_funding_snap(
     assert snap_funding_timestamp("2026-11-29T15:59:58Z") == pd.Timestamp("2026-11-29T16:00:00Z")
     assert snap_funding_timestamp("2026-11-29T09:00:00Z") == pd.Timestamp("2026-11-29T09:00:00Z")
 
-    # 3. Config-driven defaults + score_threshold/leverage_cap plumbing + causal brake history + --reset
+    # 3. Config-driven defaults + gross_cap/leverage_cap plumbing + causal brake history + --reset
     fx = _make_synthetic_fixture(tmp_path, timeframe="1h", n_bars=56)
     monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(fx["udir"]))
     # Stamp funding rows with +1s Gate-style jitter and distinct rate so snapping is exercised
@@ -631,13 +617,10 @@ def test_arm3_16coin_config_defaults_causal_brake_history_and_funding_snap(
         "lsr_dir": str(fx["lsr_dir"]),
         "funding_dir": str(fx["fund_dir"]),
         "rebalance_hours": 2,
-        "side_mode": "both",
-        "top_k": 1,
         "gross_cap": 1.2,
         "net_cap": 1.0,
         "single_pair_cap": 0.6,
         "leverage_cap": 3.0,
-        "score_threshold": 1.1,
         "apply_lsr_crowding": False,
         "consensus_brake_file": str(brake_path),
     }
@@ -656,7 +639,7 @@ def test_arm3_16coin_config_defaults_causal_brake_history_and_funding_snap(
         as_of=t_mid,
         shadow_root=shadow_root,
     )
-    assert s1["risk_config"]["min_abs_score_z"] == pytest.approx(1.1)
+    assert s1["risk_config"]["gross_cap"] == pytest.approx(1.2)
     assert s1["risk_config"]["leverage_cap"] == pytest.approx(3.0)
     assert s1["apply_lsr_crowding"] is False
 
@@ -785,8 +768,8 @@ def test_unilateral_lsr_crowding_permanently_closed_across_live_shadow_cli_and_s
     }
     rcfg = RiskConfig(
         gross_cap=1.0, net_cap=1.0, single_pair_cap=1.0,
-        top_k=1, min_pairs_for_top_k=4, low_pair_top_k=1, side_mode="both",
-        min_abs_score_z=0.0, rebalance_hours=4, timeframe="1h",
+        min_pairs_for_top_k=8, low_pair_top_k=1,
+        rebalance_hours=4, timeframe="1h",
     )
 
     # 1. live_evaluator fails closed on apply_lsr_crowding=True
@@ -824,7 +807,7 @@ def test_unilateral_lsr_crowding_permanently_closed_across_live_shadow_cli_and_s
     run_shadow_step(
         shadow_id="stale_state", ft_config=fx["cfg_path"], expressions_file=fx["expr_path"],
         trading_start=fx["dates"][40].isoformat(), as_of=fx["dates"][45].isoformat(),
-        rebalance_hours=2, score_threshold=0.0, shadow_root=shadow_root,
+        rebalance_hours=2, shadow_root=shadow_root,
     )
     state_path = shadow_root / "stale_state" / "shadow_state.json"
     st = json.loads(state_path.read_text(encoding="utf-8"))
@@ -844,7 +827,7 @@ def test_unilateral_lsr_crowding_permanently_closed_across_live_shadow_cli_and_s
     dp = _ShadowDataProvider(ohlcv_by_pair, "1h")
     strat_env = StrategyCls({"dry_run": True, "dry_run_wallet": 10000, "timeframe": "1h", "factor_lab_shadow": {
         "signal_mode": "live", "timeframe": "1h",
-        "expressions_file": str(fx["expr_path"]), "rebalance_hours": 2, "score_threshold": 0.0,
+        "expressions_file": str(fx["expr_path"]), "rebalance_hours": 2,
         "apply_lsr_crowding": False,
     }})
     strat_env.timeframe = "1h"
@@ -856,7 +839,7 @@ def test_unilateral_lsr_crowding_permanently_closed_across_live_shadow_cli_and_s
 
     strat_cfg = StrategyCls({"dry_run": True, "dry_run_wallet": 10000, "timeframe": "1h", "factor_lab_shadow": {
         "signal_mode": "live", "timeframe": "1h",
-        "expressions_file": str(fx["expr_path"]), "rebalance_hours": 2, "score_threshold": 0.0,
+        "expressions_file": str(fx["expr_path"]), "rebalance_hours": 2,
         "apply_lsr_crowding": True,
     }})
     strat_cfg.timeframe = "1h"
@@ -939,13 +922,10 @@ def test_shadow_unified_profile_and_7pct_daily_drawdown_non_daily_halt_parity(
             "rebalance_hours": 8,
             "rebalance_bars": 2,
             "rebalance_anchor": "utc_epoch",
-            "side_mode": "both",
-            "top_k": 1,
             "gross_cap": 1.0,
             "net_cap": 1.0,
             "single_pair_cap": 0.5,
             "leverage_cap": 1.0,
-            "score_threshold": 0.0,
             "strict_sidecar_failclosed": True,
             "apply_lsr_crowding": False,
         }
@@ -1069,12 +1049,9 @@ def test_shadow_step_and_reconcile_pin_fixed_contracts_against_holding_mode_env_
         trading_start=fx["dates"][40].isoformat(),
         as_of=fx["dates"][55].isoformat(),
         rebalance_hours=4,
-        side_mode="both",
-        top_k=1,
         gross_cap=1.5,
         net_cap=1.5,
         single_pair_cap=1.0,
-        score_threshold=0.0,
         min_notional_usd=0.0,
         shadow_root=shadow_root,
     )
@@ -1142,6 +1119,11 @@ def test_shadow_resume_and_reconcile_handle_pre_s4_saved_risk_config(
             "edge_lookback_hours": 168,
             "pair_edge_leverage": False,
             "regime_mode": "off",
+            "side_mode": "both",
+            "top_k": 2,
+            "min_abs_score_z": 0.0,
+            "hold_score_threshold": None,
+            "hold_buffer_k": 0,
         }
     )
     state_path.write_text(json.dumps(saved, indent=2), encoding="utf-8")
@@ -1157,11 +1139,18 @@ def test_shadow_resume_and_reconcile_handle_pre_s4_saved_risk_config(
     saved2 = json.loads(state_path.read_text(encoding="utf-8"))
     saved2["risk_config"]["stop_mode"] = "none"
     saved2["risk_config"]["edge_mode"] = "off"
+    saved2["risk_config"]["side_mode"] = "both"
     state_path.write_text(json.dumps(saved2, indent=2), encoding="utf-8")
     rec = reconcile_shadow_vs_backtest("pre_s4_unified", tolerance_usd=1e-6, shadow_root=shadow_root)
     assert rec["reconciled"] is True
 
-    # Retired Arm1 ("aggressive" / legacy weighting / LSR crowding) states fail closed unless --reset is passed
+    # Non-symmetric side_mode ("short") and retired Arm1 ("aggressive") states fail closed unless --reset is passed
+    saved_short = json.loads(state_path.read_text(encoding="utf-8"))
+    saved_short["risk_config"]["side_mode"] = "short"
+    state_path.write_text(json.dumps(saved_short, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="unsupported legacy Arm1 shadow state"):
+        run_shadow_step(shadow_id="pre_s4_unified", ft_config=fx["cfg_path"], shadow_root=shadow_root)
+
     saved_arm1 = json.loads(state_path.read_text(encoding="utf-8"))
     saved_arm1["risk_config"]["profile"] = "aggressive"
     saved_arm1["risk_config"]["stop_mode"] = "stateful"

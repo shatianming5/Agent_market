@@ -42,14 +42,9 @@ def cmd_shadow_step(args) -> None:
         min_notional_usd=args.min_notional_usd,
         risk_profile=args.risk_profile,
         rebalance_hours=args.rebalance_hours,
-        side_mode=args.side_mode,
-        top_k=args.top_k,
         gross_cap=args.gross_cap,
         net_cap=args.net_cap,
         single_pair_cap=args.single_pair_cap,
-        score_threshold=args.score_threshold,
-        hold_score_threshold=args.hold_score_threshold,
-        hold_buffer_k=args.hold_buffer_k,
         leverage_cap=args.leverage_cap,
         tau_cg_cgpro_hours=args.tau_cg_cgpro_hours,
         tau_funding_hours=args.tau_funding_hours,
@@ -108,14 +103,9 @@ def add_shadow_parsers(sub) -> None:
     ss.add_argument("--min-notional-usd", type=float, default=10.0)
     ss.add_argument("--risk-profile", default="unified", choices=["unified"])
     ss.add_argument("--rebalance-hours", type=int, default=None)
-    ss.add_argument("--side-mode", default=None, choices=["both", "long", "short"])
-    ss.add_argument("--top-k", type=int, default=None)
     ss.add_argument("--gross-cap", type=float, default=None)
     ss.add_argument("--net-cap", type=float, default=None)
     ss.add_argument("--single-pair-cap", type=float, default=None)
-    ss.add_argument("--score-threshold", type=float, default=None)
-    ss.add_argument("--hold-score-threshold", type=float, default=None)
-    ss.add_argument("--hold-buffer-k", type=int, default=None)
     ss.add_argument("--leverage-cap", type=float, default=None)
     ss.add_argument("--tau-cg-cgpro-hours", type=float, default=None)
     ss.add_argument("--tau-funding-hours", type=float, default=None)

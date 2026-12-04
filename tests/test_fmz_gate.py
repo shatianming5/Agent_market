@@ -50,8 +50,7 @@ def panel() -> pd.DataFrame:
 
 
 def _cfg(**overrides) -> mining.MiningConfig:
-    base = dict(timeframe="4h", data_venue="okx", real_test3=(START, END), portfolio_gate_side_mode="both",
-                portfolio_gate_score_threshold=0.5, portfolio_gate_min_trades=5)
+    base = dict(timeframe="4h", data_venue="okx", real_test3=(START, END), portfolio_gate_min_trades=5)
     base.update(overrides)
     return mining.MiningConfig(**base)
 

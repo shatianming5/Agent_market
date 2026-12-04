@@ -483,7 +483,7 @@ def test_group_d_tier1_compute_target_weights_and_multi_caller_l1_parity(
 
     rcfg = RiskConfig.from_profile(
         "unified", timeframe="4h",
-        rebalance_hours=48, rebalance_bars=12, min_abs_score_z=0.0, strict_sidecar_failclosed=True,
+        rebalance_hours=48, rebalance_bars=12, strict_sidecar_failclosed=True,
         rebalance_anchor="utc_epoch",
     )
     sf = SelectedFactor(
@@ -530,7 +530,7 @@ def test_group_d_tier1_compute_target_weights_and_multi_caller_l1_parity(
         "factor_lab_shadow": {
             "expressions_file": str(expr_p), "basis": "lean_k2", "weighting": "top_k_2",
             "rebalance_hours": 48, "rebalance_bars": 12,
-            "score_threshold": 0.0, "strict_sidecar_failclosed": True,
+            "strict_sidecar_failclosed": True,
         },
     }), encoding="utf-8")
     monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(udir))
@@ -545,7 +545,7 @@ def test_group_d_tier1_compute_target_weights_and_multi_caller_l1_parity(
         "signal_mode": "live", "timeframe": "4h",
         "expressions_file": str(expr_p), "basis": "lean_k2", "weighting": "top_k_2",
         "rebalance_hours": 48, "rebalance_bars": 12,
-        "score_threshold": 0.0, "strict_sidecar_failclosed": True, "trading_start": ts_start.isoformat(),
+        "strict_sidecar_failclosed": True, "trading_start": ts_start.isoformat(),
     }})
     strat.timeframe = "4h"
     strat.dp = SimpleNamespace(
@@ -580,7 +580,7 @@ def test_cross_slice_utc_epoch_rebalance_alignment_across_all_callers(
     )
     rcfg = RiskConfig.from_profile(
         "unified", timeframe="4h",
-        rebalance_hours=48, rebalance_bars=12, min_abs_score_z=0.0, strict_sidecar_failclosed=True,
+        rebalance_hours=48, rebalance_bars=12, strict_sidecar_failclosed=True,
     )
     assert rcfg.rebalance_anchor == "utc_epoch"
 
@@ -630,7 +630,7 @@ def test_cross_slice_utc_epoch_rebalance_alignment_across_all_callers(
             "factor_lab_shadow": {
                 "expressions_file": str(expr_p), "basis": "lean_k2", "weighting": "top_k_2",
                 "rebalance_hours": 48, "rebalance_bars": 12,
-                "score_threshold": 0.0, "strict_sidecar_failclosed": True,
+                "strict_sidecar_failclosed": True,
             },
         }), encoding="utf-8")
         monkeypatch.setenv("AGENT_MARKET_USER_DATA_ROOT", str(udir))
@@ -646,7 +646,7 @@ def test_cross_slice_utc_epoch_rebalance_alignment_across_all_callers(
             "signal_mode": "live", "timeframe": "4h",
             "expressions_file": str(expr_p), "basis": "lean_k2", "weighting": "top_k_2",
             "rebalance_hours": 48, "rebalance_bars": 12,
-            "score_threshold": 0.0, "strict_sidecar_failclosed": True, "trading_start": ts_offset.isoformat(),
+            "strict_sidecar_failclosed": True, "trading_start": ts_offset.isoformat(),
         }})
         strat.timeframe = "4h"
         strat.dp = SimpleNamespace(
@@ -715,8 +715,6 @@ def test_group_d_tier2_factor_pnl_vs_fake_fmz_continuous_and_okx_lot_parity(
         data_venue="okx",
         purify_basis="lean_k2",
         portfolio_gate_rebalance_hours=48,
-        portfolio_gate_side_mode="both",
-        portfolio_gate_score_threshold=0.0,
         portfolio_gate_min_trades=2,
         portfolio_gate_min_final_equity=0.5,
         portfolio_gate_max_drawdown_pct=50.0,
@@ -831,7 +829,7 @@ def test_group_d_tier3_offline_freqtrade_trade_lifecycle_and_failclosed_g1_g5(
         "signal_mode": "live", "timeframe": "4h",
         "expressions_file": str(expr_t3), "basis": "lean_k2", "weighting": "top_k_2",
         "rebalance_hours": 48, "rebalance_bars": 12,
-        "score_threshold": 0.0, "strict_sidecar_failclosed": True, "trading_start": ts_t3.isoformat(),
+        "strict_sidecar_failclosed": True, "trading_start": ts_t3.isoformat(),
     }})
     strat.timeframe = "4h"
     strat.dp = SimpleNamespace(
@@ -1364,7 +1362,7 @@ def test_rank_backtest_and_sweep_require_explicit_window_and_audit_holdout_looks
     rank_portfolio.rank_sweep(
         tag="rb_unit", venue="okx", timeframe="1h", data_venue="okx",
         pairs=pairs_l, start="2026-01-01", end="2026-01-01T18:00:00Z",
-        gross_caps=(1.0,), top_ks=(1,), score_thresholds=(0.0,), rebalance_hours_values=(4,), recompute_corr=False,
+        gross_caps=(1.0,), rebalance_hours_values=(4,), recompute_corr=False,
     )
     ledger = tmp_path / "artifacts" / "factor_lab" / "holdout_looks.jsonl"
     sources = {json.loads(line)["source"] for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()}
@@ -1695,7 +1693,6 @@ def test_m2_rolling_window_rebalance_phase_invariant_on_utc_epoch_grid(
             "weighting": "top_k_2",
             "rebalance_hours": 48,
             "rebalance_bars": 12,
-            "score_threshold": 0.0,
             "strict_sidecar_failclosed": True,
         },
     })

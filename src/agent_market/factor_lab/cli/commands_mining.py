@@ -112,14 +112,9 @@ def cmd_mine(args):
         portfolio_gate_min_final_equity=args.portfolio_gate_min_final_equity,
         portfolio_gate_max_drawdown_pct=args.portfolio_gate_max_drawdown_pct,
         portfolio_gate_min_trades=args.portfolio_gate_min_trades,
-        portfolio_gate_rank_top_k=args.portfolio_gate_rank_top_k,
         portfolio_gate_gross_cap=args.portfolio_gate_gross_cap,
         portfolio_gate_net_cap=args.portfolio_gate_net_cap,
         portfolio_gate_single_pair_cap=args.portfolio_gate_single_pair_cap,
-        portfolio_gate_side_mode=args.portfolio_gate_side_mode,
-        portfolio_gate_score_threshold=args.portfolio_gate_score_threshold,
-        portfolio_gate_hold_score_threshold=args.portfolio_gate_hold_score_threshold,
-        portfolio_gate_hold_buffer_k=args.portfolio_gate_hold_buffer_k,
         portfolio_gate_rebalance_hours=args.portfolio_gate_rebalance_hours,
         portfolio_gate_rebalance_minutes=args.portfolio_gate_rebalance_minutes,
         portfolio_gate_leverage_cap=args.portfolio_gate_leverage_cap,
@@ -190,14 +185,9 @@ def cmd_rank_export(args):
         data_venue=args.data_venue,
         start=args.start,
         end=args.end,
-        top_k=args.top_k,
         gross_cap=args.gross_cap,
         net_cap=args.net_cap,
         single_pair_cap=args.single_pair_cap,
-        side_mode=args.side_mode,
-        min_abs_score_z=args.score_threshold,
-        hold_score_threshold=args.hold_score_threshold,
-        hold_buffer_k=args.hold_buffer_k,
         rebalance_hours=args.rebalance_hours,
         rebalance_minutes=args.rebalance_minutes,
         leverage_cap=args.leverage_cap,
@@ -217,7 +207,6 @@ def cmd_rank_backtest(args):
         timeframe=args.timeframe,
         data_venue=args.data_venue,
         pairs=args.pairs,
-        top_k=args.top_k,
         gross_cap=args.gross_cap,
         net_cap=args.net_cap,
         single_pair_cap=args.single_pair_cap,
@@ -225,10 +214,6 @@ def cmd_rank_backtest(args):
         n=args.n,
         start=args.start,
         end=args.end,
-        side_mode=args.side_mode,
-        min_abs_score_z=args.score_threshold,
-        hold_score_threshold=args.hold_score_threshold,
-        hold_buffer_k=args.hold_buffer_k,
         rebalance_hours=args.rebalance_hours,
         rebalance_minutes=args.rebalance_minutes,
         leverage_cap=args.leverage_cap,
@@ -249,10 +234,8 @@ def cmd_factor_pnl(args):
         capital_usd=args.capital_usd, min_notional_usd=args.min_notional_usd, venue=args.venue,
         timeframe=args.timeframe, data_venue=args.data_venue, pairs=args.pairs, n=args.n,
         risk_profile=args.risk_profile, start=args.start, end=args.end, fee_rate=args.fee_rate,
-        slippage=args.slippage, out_dir=args.out_dir, top_k=args.top_k, gross_cap=args.gross_cap,
-        net_cap=args.net_cap, single_pair_cap=args.single_pair_cap, side_mode=args.side_mode,
-        min_abs_score_z=args.score_threshold, hold_score_threshold=args.hold_score_threshold,
-        hold_buffer_k=args.hold_buffer_k,
+        slippage=args.slippage, out_dir=args.out_dir, gross_cap=args.gross_cap,
+        net_cap=args.net_cap, single_pair_cap=args.single_pair_cap,
         rebalance_hours=args.rebalance_hours, rebalance_minutes=args.rebalance_minutes,
         leverage_cap=args.leverage_cap,
         basis=getattr(args, "basis", "lean_k2"),
@@ -274,9 +257,6 @@ def cmd_rank_sweep(args):
     if not getattr(args, "start", None) or not getattr(args, "end", None):
         raise SystemExit("rank-sweep requires explicit --start and --end")
     gross_caps = [float(x) for x in str(args.gross_caps).split(",") if str(x).strip()]
-    top_ks = [int(x) for x in str(args.top_ks).split(",") if str(x).strip()]
-    side_modes = [str(x).strip() for x in str(args.side_modes).split(",") if str(x).strip()]
-    score_thresholds = [float(x) for x in str(args.score_thresholds).split(",") if str(x).strip()]
     rebalance_hours_values = [int(x) for x in str(args.rebalance_hours_values).split(",") if str(x).strip()]
     rebalance_minutes_values = [int(x) for x in str(args.rebalance_minutes_values).split(",") if str(x).strip()] if args.rebalance_minutes_values else None
     result = rank_portfolio.rank_sweep(
@@ -290,10 +270,7 @@ def cmd_rank_sweep(args):
         start=args.start,
         end=args.end,
         gross_caps=gross_caps,
-        top_ks=top_ks,
         net_cap=args.net_cap,
-        side_modes=side_modes,
-        score_thresholds=score_thresholds,
         rebalance_hours_values=rebalance_hours_values,
         rebalance_minutes_values=rebalance_minutes_values,
         leverage_cap=args.leverage_cap,

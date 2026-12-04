@@ -244,17 +244,9 @@ def build_parser():
                     help="[FMZ gate] maximum drawdown percent")
     m.add_argument("--portfolio-gate-min-trades", type=int, default=80,
                     help="[FMZ gate] minimum trade count; the agentic FMZ gate counts entries from flat")
-    m.add_argument("--portfolio-gate-rank-top-k", type=int, default=2,
-                    help="[FMZ gate] rank portfolio active factor count")
     m.add_argument("--portfolio-gate-gross-cap", type=float, default=1.0)
     m.add_argument("--portfolio-gate-net-cap", type=float, default=1.0)
     m.add_argument("--portfolio-gate-single-pair-cap", type=float, default=1.0)
-    m.add_argument("--portfolio-gate-side-mode", default="both", choices=["both", "long", "short"])
-    m.add_argument("--portfolio-gate-score-threshold", type=float, default=0.0)
-    m.add_argument("--portfolio-gate-hold-score-threshold", type=float, default=None,
-                    help="[FMZ gate] minimum same-side score z to retain an already-held pair")
-    m.add_argument("--portfolio-gate-hold-buffer-k", type=int, default=0,
-                    help="[FMZ gate] rank buffer beyond top-k within which held pairs are retained")
     m.add_argument("--portfolio-gate-rebalance-hours", type=int, default=48)
     m.add_argument("--portfolio-gate-rebalance-minutes", type=int, default=0,
                     help="[FMZ gate] wall-clock rebalance minutes; 0 uses hours")

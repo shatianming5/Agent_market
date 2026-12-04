@@ -111,14 +111,9 @@ class MiningConfig:
     portfolio_gate_min_final_equity: float = 1.0
     portfolio_gate_max_drawdown_pct: float = 10.0
     portfolio_gate_min_trades: int = 80
-    portfolio_gate_rank_top_k: int = 2
     portfolio_gate_gross_cap: float = 1.0
     portfolio_gate_net_cap: float = 1.0
     portfolio_gate_single_pair_cap: float = 1.0
-    portfolio_gate_side_mode: str = "both"
-    portfolio_gate_score_threshold: float = 0.0
-    portfolio_gate_hold_score_threshold: Optional[float] = None
-    portfolio_gate_hold_buffer_k: int = 0
     portfolio_gate_rebalance_hours: int = 48
     portfolio_gate_rebalance_minutes: int = 0
     portfolio_gate_leverage_cap: float = 1.0
@@ -144,9 +139,8 @@ class MiningConfig:
 # The portfolio_gate_* fields were lean_gate_* until the LEAN backtest gate was removed. Without this map a loader
 # would drop the old keys of a saved config as unknown and quietly run the gate on default thresholds.
 _OLD_CONFIG_KEYS = {f"lean_gate_{name}": f"portfolio_gate_{name}" for name in (
-    "venue", "min_final_equity", "max_drawdown_pct", "min_trades", "rank_top_k", "gross_cap", "net_cap",
-    "single_pair_cap", "side_mode", "score_threshold", "hold_score_threshold", "hold_buffer_k",
-    "rebalance_hours", "rebalance_minutes", "leverage_cap")}
+    "venue", "min_final_equity", "max_drawdown_pct", "min_trades", "gross_cap", "net_cap",
+    "single_pair_cap", "rebalance_hours", "rebalance_minutes", "leverage_cap")}
 
 
 def current_config_keys(raw: Mapping[str, Any]) -> Dict[str, Any]:
@@ -208,14 +202,9 @@ def _effective_portfolio_gate_venue(cfg: MiningConfig) -> str:
 
 def _portfolio_gate_rank_kwargs(cfg: MiningConfig) -> Dict[str, Any]:
     return {
-        "top_k": int(getattr(cfg, "portfolio_gate_rank_top_k", 2) or 2),
         "gross_cap": float(getattr(cfg, "portfolio_gate_gross_cap", 1.0)),
         "net_cap": float(getattr(cfg, "portfolio_gate_net_cap", 1.0)),
         "single_pair_cap": float(getattr(cfg, "portfolio_gate_single_pair_cap", 1.0)),
-        "side_mode": str(getattr(cfg, "portfolio_gate_side_mode", "both") or "both"),
-        "min_abs_score_z": float(getattr(cfg, "portfolio_gate_score_threshold", 0.0) or 0.0),
-        "hold_score_threshold": getattr(cfg, "portfolio_gate_hold_score_threshold", None),
-        "hold_buffer_k": int(getattr(cfg, "portfolio_gate_hold_buffer_k", 0) or 0),
         "rebalance_hours": int(getattr(cfg, "portfolio_gate_rebalance_hours", 48) or 48),
         "rebalance_minutes": (
             int(getattr(cfg, "portfolio_gate_rebalance_minutes", 0))

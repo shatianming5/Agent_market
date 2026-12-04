@@ -357,8 +357,7 @@ def _holding_mode_isolation_panel() -> tuple[pd.DataFrame, mining.MiningConfig, 
         timeframe="4h", data_venue="okx", pairs=",".join(pairs),
         train3=("2025-10-15", "2025-11-01"), val3=("2025-11-01", "2025-11-16"),
         val_windows=(("2025-11-01", "2025-11-16"),), real_test3=("2025-11-16", "2025-11-20"),
-        portfolio_gate_side_mode="both", portfolio_gate_rank_top_k=2,
-        portfolio_gate_rebalance_hours=12, portfolio_gate_score_threshold=0.0,
+        portfolio_gate_rebalance_hours=12,
         capital_usd=10_000.0, min_notional_usd=0.0,
     )
     cands = [

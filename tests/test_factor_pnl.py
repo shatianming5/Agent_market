@@ -119,7 +119,7 @@ def _factor(name: str, expression: str) -> SelectedFactor:
 
 def test_churn_factor_is_a_fee_vampire_and_good_factor_is_core(tmp_path: Path) -> None:
     panel, venue = _good_churn_market()
-    cfg = RiskConfig(timeframe="1h", top_k=2, rebalance_hours=1, basis="raw", horizon_mode="single_4h")
+    cfg = RiskConfig(timeframe="1h", rebalance_hours=1, basis="raw", horizon_mode="single_4h")
     factors = [_factor("good", "good_sig"), _factor("churn", "churn_sig")]
     report = factor_pnl.evaluate_factor_dollars(panel, venue, factors, cfg, capital_usd=10_000, min_notional_usd=10,
                                                 funding_panel={})
@@ -151,7 +151,7 @@ def test_factor_pnl_cli_on_4h_expressions_file(tmp_path: Path, monkeypatch: pyte
     args = build_parser().parse_args([
         "factor-pnl", "--expressions-file", str(expressions), "--timeframe", "4h", "--venue", "okx",
         "--pairs", ",".join(sorted(panel["__pair__"].unique())), "--start", "2024-01-10", "--end", "2024-01-25",
-        "--side-mode", "both", "--rebalance-hours", "4", "--capital-usd", "5000", "--out-dir", str(out)])
+        "--rebalance-hours", "4", "--capital-usd", "5000", "--out-dir", str(out)])
     args.func(args)
 
     report = json.loads((out / "factor_pnl.json").read_text())
@@ -201,7 +201,7 @@ def test_tag_readers_of_an_agentic_checkpoint_take_the_gate_direction(tmp_path: 
                          pairs=sorted(panel["__pair__"].unique()), recompute_corr=False)
     assert export["signal_warmup"] == report["signal_warmup"]
     sweep = rank_sweep(tag="ftag", venue="okx", timeframe="1h", data_venue="okx", start="2024-01-03", end="2024-03-01",
-                       pairs=sorted(panel["__pair__"].unique()), gross_caps=(1.0,), top_ks=(1,), score_thresholds=(1.5,),
+                       pairs=sorted(panel["__pair__"].unique()), gross_caps=(1.0,),
                        rebalance_hours_values=(8,))
     assert sweep["signal_warmup"]["panel_covers_warmup"] is False
     assert sweep["results"][0]["signal_warmup"] == sweep["signal_warmup"]

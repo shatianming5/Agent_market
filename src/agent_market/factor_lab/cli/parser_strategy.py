@@ -29,17 +29,9 @@ def add_strategy_parsers(sub):
                     help="feature panel venue; auto inherits lane defaults")
     rx.add_argument("--pairs", default=None,
                     help="pair universe: default, auto/all, or comma-separated pairs; default inherits mining tag config")
-    rx.add_argument("--top-k", type=int, default=None)
     rx.add_argument("--gross-cap", type=float, default=None)
     rx.add_argument("--net-cap", type=float, default=None)
     rx.add_argument("--single-pair-cap", type=float, default=None)
-    rx.add_argument("--side-mode", default=None, choices=["both", "long", "short"])
-    rx.add_argument("--score-threshold", type=float, default=None,
-                    help="minimum abs(rp_score_z) required for new entries")
-    rx.add_argument("--hold-score-threshold", type=float, default=None,
-                    help="minimum same-side rp_score_z required to retain an already-held pair")
-    rx.add_argument("--hold-buffer-k", type=int, default=None,
-                    help="extra rank slots beyond --top-k within which already-held pairs stay retained")
     rx.add_argument("--rebalance-hours", type=int, default=None)
     rx.add_argument("--rebalance-minutes", type=int, default=None,
                     help="rebalance cadence in wall-clock minutes; overrides --rebalance-hours")
@@ -62,7 +54,6 @@ def add_strategy_parsers(sub):
                     help="feature panel venue; auto inherits lane defaults")
     rb.add_argument("--pairs", default=None,
                     help="pair universe: default, auto/all, or comma-separated pairs; default inherits mining tag config")
-    rb.add_argument("--top-k", type=int, default=2)
     rb.add_argument("--gross-cap", type=float, default=1.0)
     rb.add_argument("--net-cap", type=float, default=1.0)
     rb.add_argument("--single-pair-cap", type=float, default=1.0)
@@ -70,13 +61,6 @@ def add_strategy_parsers(sub):
     rb.add_argument("--n", type=int, default=50)
     rb.add_argument("--start", required=True, help="explicit evaluation start date YYYY-MM-DD")
     rb.add_argument("--end", required=True, help="explicit evaluation end date YYYY-MM-DD")
-    rb.add_argument("--side-mode", default="both", choices=["both", "long", "short"])
-    rb.add_argument("--score-threshold", type=float, default=0.0,
-                    help="minimum abs(rp_score_z) required for new entries")
-    rb.add_argument("--hold-score-threshold", type=float, default=None,
-                    help="minimum same-side rp_score_z required to retain an already-held pair")
-    rb.add_argument("--hold-buffer-k", type=int, default=None,
-                    help="extra rank slots beyond --top-k within which already-held pairs stay retained")
     rb.add_argument("--rebalance-hours", type=int, default=48)
     rb.add_argument("--rebalance-minutes", type=int, default=None,
                     help="rebalance cadence in wall-clock minutes; overrides --rebalance-hours")
@@ -112,14 +96,9 @@ def add_strategy_parsers(sub):
     fp.add_argument("--ewma-lambda", type=float, default=0.0)
     fp.add_argument("--horizon-mode", default="mh_decay_roll_4h_12h_24h",
                     choices=["mh_decay_roll_4h_12h_24h", "single_4h"])
-    fp.add_argument("--top-k", type=int, default=None)
     fp.add_argument("--gross-cap", type=float, default=None)
     fp.add_argument("--net-cap", type=float, default=None)
     fp.add_argument("--single-pair-cap", type=float, default=None)
-    fp.add_argument("--side-mode", default=None, choices=["both", "long", "short"])
-    fp.add_argument("--score-threshold", type=float, default=None)
-    fp.add_argument("--hold-score-threshold", type=float, default=None)
-    fp.add_argument("--hold-buffer-k", type=int, default=None)
     fp.add_argument("--rebalance-hours", type=int, default=None)
     fp.add_argument("--rebalance-minutes", type=int, default=None)
     fp.add_argument("--leverage-cap", type=float, default=None)
@@ -128,7 +107,7 @@ def add_strategy_parsers(sub):
     fp.add_argument("--out-dir", default=None, help="default artifacts/factor_lab/factor_pnl/<tag>")
     fp.set_defaults(func=cmd_factor_pnl)
 
-    rs = sub.add_parser("rank-sweep", help="sweep rank-portfolio top-k and gross-cap settings")
+    rs = sub.add_parser("rank-sweep", help="sweep rank-portfolio gross-cap and rebalance cadence settings")
     rs.add_argument("--tag", default="gpt54_purealpha_v2_full1000_fix1")
     rs.add_argument("--venue", default="okx", choices=FUTURES_VENUE_CHOICES)
     rs.add_argument("--timeframe", default="4h", choices=["1m", "5m", "15m", "1h", "4h"])
@@ -141,9 +120,6 @@ def add_strategy_parsers(sub):
     rs.add_argument("--start", required=True, help="explicit evaluation start date YYYY-MM-DD")
     rs.add_argument("--end", required=True, help="explicit evaluation end date YYYY-MM-DD")
     rs.add_argument("--gross-caps", default="1")
-    rs.add_argument("--top-ks", default="2")
-    rs.add_argument("--side-modes", default="both")
-    rs.add_argument("--score-thresholds", default="0.0")
     rs.add_argument("--rebalance-hours-values", default="48")
     rs.add_argument("--rebalance-minutes-values", default=None,
                     help="comma-separated rebalance cadences in wall-clock minutes; overrides hours grid")

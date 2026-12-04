@@ -979,7 +979,7 @@ def _verify_group_d() -> Dict[str, Any]:
     )
     rcfg_t1 = RiskConfig.from_profile(
         "unified", timeframe="4h",
-        rebalance_hours=48, rebalance_bars=12, min_abs_score_z=0.0, strict_sidecar_failclosed=True,
+        rebalance_hours=48, rebalance_bars=12, strict_sidecar_failclosed=True,
         rebalance_anchor="utc_epoch",
     )
     sf = SelectedFactor(
@@ -1029,7 +1029,7 @@ def _verify_group_d() -> Dict[str, Any]:
             "factor_lab_shadow": {
                 "expressions_file": str(expr_p), "basis": "lean_k2", "weighting": "top_k_2",
                 "rebalance_hours": 48, "rebalance_bars": 12,
-                "score_threshold": 0.0, "strict_sidecar_failclosed": True,
+                "strict_sidecar_failclosed": True,
             },
         }), encoding="utf-8")
         old_ud = os.environ.get("AGENT_MARKET_USER_DATA_ROOT")
@@ -1048,7 +1048,7 @@ def _verify_group_d() -> Dict[str, Any]:
                 "signal_mode": "live", "timeframe": "4h",
                 "expressions_file": str(expr_p), "basis": "lean_k2", "weighting": "top_k_2",
                 "rebalance_hours": 48, "rebalance_bars": 12,
-                "score_threshold": 0.0, "strict_sidecar_failclosed": True, "trading_start": ts_start.isoformat(),
+                "strict_sidecar_failclosed": True, "trading_start": ts_start.isoformat(),
             }})
             strat.timeframe = "4h"
             strat.dp = SimpleNamespace(
@@ -1088,8 +1088,7 @@ def _verify_group_d() -> Dict[str, Any]:
     panel_t2["sig"] = panel_t2.groupby("__pair__", sort=False)["close"].pct_change().fillna(0.0)
     cfg_t2 = mining.MiningConfig(
         timeframe="4h", data_venue="okx", purify_basis="lean_k2",
-        portfolio_gate_rebalance_hours=48, portfolio_gate_side_mode="both",
-        portfolio_gate_score_threshold=0.0,
+        portfolio_gate_rebalance_hours=48,
         portfolio_gate_min_trades=2, portfolio_gate_min_final_equity=0.5,
         portfolio_gate_max_drawdown_pct=50.0,
     )
@@ -1209,7 +1208,7 @@ def _verify_group_d() -> Dict[str, Any]:
             "signal_mode": "live", "timeframe": "4h",
             "expressions_file": str(expr_t3), "basis": "lean_k2", "weighting": "top_k_2",
             "rebalance_hours": 48, "rebalance_bars": 12,
-            "score_threshold": 0.0, "strict_sidecar_failclosed": True, "trading_start": ts_t3.isoformat(),
+            "strict_sidecar_failclosed": True, "trading_start": ts_t3.isoformat(),
         }})
         strat_t3.timeframe = "4h"
         strat_t3.dp = SimpleNamespace(

@@ -468,9 +468,6 @@ def test_rank_sweep_strict_failclosed_on_stale_or_missing_sidecars(tmp_path, mon
             start=eval_start,
             end=eval_end,
             gross_caps=(1.0,),
-            top_ks=(2,),
-            side_modes=("both",),
-            score_thresholds=(0.0,),
             rebalance_hours_values=(48,),
             candidate_state=state_sidecar,
             recompute_corr=False,
@@ -500,9 +497,6 @@ def test_rank_sweep_strict_failclosed_on_stale_or_missing_sidecars(tmp_path, mon
                 start=eval_start,
                 end=eval_end,
                 gross_caps=(1.0,),
-                top_ks=(2,),
-                side_modes=("both",),
-                score_thresholds=(0.0,),
                 rebalance_hours_values=(48,),
                 candidate_state=state_sidecar,
                 recompute_corr=False,
@@ -520,9 +514,6 @@ def test_rank_sweep_strict_failclosed_on_stale_or_missing_sidecars(tmp_path, mon
             start=eval_start,
             end=eval_end,
             gross_caps=(1.0,),
-            top_ks=(2,),
-            side_modes=("both",),
-            score_thresholds=(0.0,),
             rebalance_hours_values=(48,),
             candidate_state=state_mixed,
             recompute_corr=False,
@@ -533,3 +524,29 @@ def test_rank_sweep_strict_failclosed_on_stale_or_missing_sidecars(tmp_path, mon
         assert any("missing_required_sidecars:cg_oi_usd" in r for r in summary_mixed["scores"]["failclosed_reasons"])
         assert summary_mixed["results"][0]["trades"] == 0
         assert summary_mixed["results"][0]["end_equity"] == pytest.approx(1.0)
+
+
+def test_retired_legacy_selection_cli_flags_rejected() -> None:
+    from scripts.factor_lab import build_parser
+
+    parser = build_parser()
+    for argv in (
+        ["rank-export", "--side-mode", "short"],
+        ["rank-export", "--top-k", "3"],
+        ["rank-export", "--score-threshold", "1.0"],
+        ["rank-export", "--hold-score-threshold", "0.2"],
+        ["rank-export", "--hold-buffer-k", "2"],
+        ["rank-backtest", "--start", "2026-01-01", "--end", "2026-02-01", "--side-mode", "long"],
+        ["factor-pnl", "--start", "2026-01-01", "--end", "2026-02-01", "--top-k", "3"],
+        ["rank-sweep", "--start", "2026-01-01", "--end", "2026-02-01", "--top-ks", "1,2"],
+        ["rank-sweep", "--start", "2026-01-01", "--end", "2026-02-01", "--side-modes", "both,short"],
+        ["rank-sweep", "--start", "2026-01-01", "--end", "2026-02-01", "--score-thresholds", "0,1"],
+        ["shadow-step", "--side-mode", "short"],
+        ["mine", "--portfolio-gate-side-mode", "short"],
+        ["mine", "--portfolio-gate-rank-top-k", "3"],
+        ["mine", "--portfolio-gate-score-threshold", "0.5"],
+        ["mine", "--portfolio-gate-hold-score-threshold", "0.2"],
+        ["mine", "--portfolio-gate-hold-buffer-k", "2"],
+    ):
+        with pytest.raises(SystemExit):
+            parser.parse_args(argv)

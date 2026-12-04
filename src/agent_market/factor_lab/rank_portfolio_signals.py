@@ -478,7 +478,7 @@ def _effective_top_k(
     if valid_count < 4:
         return 0
     if cfg is not None:
-        k_hi = int(cfg.top_k)
+        k_hi = 2
         min_p = int(cfg.min_pairs_for_top_k)
         k_lo = int(cfg.low_pair_top_k)
     else:
@@ -757,11 +757,6 @@ def compute_target_weights(
             prev = np.where(mask[t], prev, 0.0)
         out[t] = prev
     return out
-
-
-def _side_mode(cfg: RiskConfig) -> str:
-    mode = str(getattr(cfg, "side_mode", "both") or "both").strip().lower()
-    return mode if mode in {"both", "long", "short"} else "both"
 
 
 def _coerce_utc_timestamp(value: Any) -> Optional[pd.Timestamp]:

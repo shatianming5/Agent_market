@@ -331,7 +331,7 @@ def _compute_damped_net_pnl_usd(
     else:
         scores = purification.neutralize_xs(factor_values_2d * sign, None, basis="raw", active_mask=active_mask)
 
-    rcfg = RiskConfig(top_k=2, min_pairs_for_top_k=8, low_pair_top_k=2)
+    rcfg = RiskConfig(min_pairs_for_top_k=8, low_pair_top_k=2)
     w_star = np.zeros((t_cnt, n_cnt), dtype=np.float64)
     for t in range(t_cnt):
         row = scores[t]

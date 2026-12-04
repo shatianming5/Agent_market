@@ -131,8 +131,8 @@ def test_startup_candles_cover_derived_column_warmup_and_live_scores_are_nonzero
         close = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, startup)))
         ohlcv[pair] = pd.DataFrame({"date": dates, "open": close, "high": close * 1.01, "low": close * 0.99,
                                     "close": close, "volume": rng.lognormal(10, 1, startup)})
-    risk_cfg = RiskConfig(gross_cap=2.0, net_cap=1.0, single_pair_cap=1.0, top_k=1,
-                          min_pairs_for_top_k=4, low_pair_top_k=1, side_mode="both", min_abs_score_z=0.0,
+    risk_cfg = RiskConfig(gross_cap=2.0, net_cap=1.0, single_pair_cap=1.0,
+                          min_pairs_for_top_k=8, low_pair_top_k=1,
                           rebalance_hours=1, timeframe="1h", basis="raw", horizon_mode="single_4h")
     factors = [_factor("f", expr)]
 

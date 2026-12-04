@@ -211,8 +211,8 @@ def test_coinglass_features_on_futures_feathers_feed_factor_pnl_and_consensus_br
         )
     ]
     risk_cfg = rank_portfolio.RiskConfig(
-        timeframe="1h", top_k=1, min_pairs_for_top_k=2, low_pair_top_k=1,
-        gross_cap=2.0, net_cap=2.0, single_pair_cap=1.0, side_mode="long",
+        timeframe="1h", min_pairs_for_top_k=8, low_pair_top_k=1,
+        gross_cap=2.0, net_cap=2.0, single_pair_cap=1.0,
         rebalance_hours=1, basis="raw", horizon_mode="single_4h",
     )
     bill = factor_pnl.evaluate_factor_dollars(
